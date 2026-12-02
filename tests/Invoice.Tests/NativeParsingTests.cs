@@ -1,0 +1,76 @@
+using Invoice.Core;
+
+namespace Invoice.Tests;
+
+public class NativeParsingTests
+{
+    [Theory]
+    [InlineData(0)]
+    [InlineData(90)]
+    [InlineData(180)]
+    [InlineData(270)]
+    public void PdfiumReadsChineseAndCoordinatesAndRendersRotation(int rotation)
+    {
+        var bytes = PdfFixture.Invoice(rotation: rotation);
+        var pdf = new Pdfium();
+        var document = pdf.Read(bytes, default);
+        Assert.Equal(rotation / 90, document.FirstPage.Rotation);
+        Assert.Contains(document.FirstPage.Glyphs, g => g.Text == "购" && g.Right > g.Left && g.Top > g.Bottom);
+        var preview = pdf.Render(bytes, 0, 750);
+        Assert.Equal(rotation % 180 == 0, preview.Width > preview.Height);
+        Assert.Contains(preview.Bgra, b => b < 100);
+        var result = new NativeRecognizer(pdf).Recognize(bytes, default);
+        Assert.True(result.State == RecognitionState.Native, string.Join(" ", result.Reasons));
+        Assert.Equal(PdfFixture.Number(123), result.Fields.InvoiceNumber);
+        Assert.Equal(new DateOnly(2026, 12, 1), result.Fields.InvoiceDate);
+        Assert.Equal(PdfFixture.Buyer, result.Fields.BuyerTaxId);
+        Assert.Equal(PdfFixture.Seller, result.Fields.SellerTaxId);
+        Assert.Equal(68.90m, result.Fields.TotalAmount);
+        Assert.Equal(65.00m, result.Fields.NetAmount);
+        Assert.Equal(3.90m, result.Fields.TaxAmount);
+        Assert.Contains(result.Evidence, proof => proof.Field == "购买方税号" && proof.Page == 1 && proof.Right > proof.Left);
+    }
+
+    [Fact]
+    public void MakesConservativeDecisionsOnUnreliableLayers()
+    {
+        var parser = new NativeRecognizer(new Pdfium());
+        Assert.Equal(RecognitionState.NeedsOcr, parser.Recognize(PdfFixture.Empty(), default).State);
+        Assert.Equal(RecognitionState.Error, parser.Recognize(new byte[] { 1, 2, 3 }, default).State);
+        Assert.Equal(RecognitionState.Review, parser.Recognize(PdfFixture.Invoice(missingDate: true), default).State);
+        Assert.Equal(RecognitionState.Review, parser.Recognize(PdfFixture.Invoice(ambiguous: true), default).State);
+        Assert.Equal(RecognitionState.Review, parser.Recognize(PdfFixture.Invoice(hidden: true), default).State);
+        Assert.Equal(RecognitionState.Review, parser.Recognize(PdfFixture.Invoice(net: "64.00"), default).State);
+        Assert.Equal(RecognitionState.Review, parser.Recognize(PdfFixture.Invoice(badTransfer: true), default).State);
+        var multiple = parser.Recognize(PdfFixture.Invoice(pages: 2), default);
+        Assert.Equal(Cardinality.Multiple, multiple.Cardinality);
+        Assert.Equal(RecognitionState.Review, multiple.State);
+    }
+
+    [Fact]
+    public void PreservesIncompleteTaxIdAndNegativeAmount()
+    {
+        var parser = new NativeRecognizer(new Pdfium());
+        var result = parser.Recognize(PdfFixture.Invoice(buyer: PdfFixture.Buyer[..^1], seller: PdfFixture.Buyer,
+            total: "-68.90", net: "-65.00", tax: "-3.90"), default);
+        Assert.True(result.State == RecognitionState.Native, string.Join(" ", result.Reasons));
+        Assert.Equal(PdfFixture.Buyer[..^1], result.Fields.BuyerTaxId);
+        Assert.Equal(PdfFixture.Buyer, result.Fields.SellerTaxId);
+        Assert.Equal(-68.90m, result.Fields.TotalAmount);
+    }
+
+    [Theory]
+    [InlineData(" ￥−１，２３４．５０ ", "-1234.50")]
+    [InlineData("0", "0.00")]
+    [InlineData("21,92", null)]
+    [InlineData("1.231", null)]
+    [InlineData("1O.00", null)]
+    public void NormalizesWithoutRepair(string input, string? expected)
+    {
+        var amount = Normalize.Amount(input);
+        Assert.Equal(expected, amount.HasValue ? Normalize.Money(amount.Value) : null);
+        Assert.Equal("OOII", Normalize.TaxId(" ｏ ｏ ｉ ｉ "));
+        Assert.Null(Normalize.Date("2026-02-29"));
+        Assert.Equal(new DateOnly(2024, 2, 29), Normalize.Date("２０２４年２月２９日"));
+    }
+}

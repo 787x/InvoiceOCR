@@ -1,0 +1,133 @@
+using ClosedXML.Excel;
+
+namespace Invoice.Core;
+
+public sealed class ExcelExport(Store store)
+{
+    public void Save(Job job, string destination, Action? beforePublish = null)
+    {
+        if (!store.GetJob(job.Id).Finished) throw new InvalidOperationException("请先处理完任务。");
+        if (!string.Equals(Path.GetExtension(destination), ".xlsx", StringComparison.OrdinalIgnoreCase))
+            throw new ArgumentException("导出文件扩展名必须为 .xlsx。");
+        destination = Path.GetFullPath(destination);
+        string temporary = Path.Combine(Path.GetDirectoryName(destination)!, $".invoice-{Guid.NewGuid():N}.tmp");
+        bool created = false;
+        var rows = store.Rows(job.Id);
+        try
+        {
+            if (File.Exists(destination) || Directory.Exists(destination)) throw new IOException("导出路径已被占用。");
+            store.SaveExport(new(job.Id, destination, DateTimeOffset.Now, "开始导出", ""));
+            using (var book = new XLWorkbook())
+            {
+                var qualified = book.AddWorksheet("合格发票");
+                Headers(qualified, ["发票号码", "开票日期", "价税合计"], [25, 16, 18]);
+                int current = 1;
+                foreach (var row in rows.Where(Renaming.Eligible).OrderBy(r => r.Fields.InvoiceDate).ThenBy(r => r.Id))
+                {
+                    var f = row.Fields;
+                    current++;
+                    qualified.Cell(current, 1).Value = f.InvoiceNumber!;
+                    qualified.Cell(current, 2).Value = f.InvoiceDate!.Value.ToDateTime(TimeOnly.MinValue);
+                    qualified.Cell(current, 3).Value = f.TotalAmount!.Value;
+                }
+                qualified.Column(2).Style.DateFormat.Format = "yyyy-mm-dd";
+                qualified.Column(3).Style.NumberFormat.Format = "0.00";
+                Filter(qualified, current, 3);
+                var exceptions = new[] { "税号异常", "待 OCR", "识别异常", "重复发票" }
+                    .ToDictionary(name => name, name => book.AddWorksheet(name));
+                foreach (var sheet in exceptions.Values)
+                    Headers(sheet, ["文件名", "当前路径", "发票号码", "实际购买方税号", "目标购买方税号", "状态", "原因"],
+                        [29, 55, 25, 23, 23, 22, 70]);
+                var counts = exceptions.Keys.ToDictionary(x => x, _ => 1);
+                var log = book.AddWorksheet("处理日志");
+                Headers(log, ["时间", "文件名或记录类型", "原路径或导出路径", "当前路径", "识别来源", "处理状态", "文件操作", "说明"],
+                    [24, 30, 55, 55, 20, 22, 18, 70]);
+                int logRow = 1;
+                foreach (var row in rows)
+                {
+                    if (!Renaming.Eligible(row))
+                    {
+                        string category = row.Move == MoveState.Pending ? "识别异常" : row.Validation switch
+                        {
+                            ValidationState.TaxMismatch => "税号异常",
+                            ValidationState.DuplicateFile or ValidationState.DuplicateInvoice or ValidationState.Conflict => "重复发票",
+                            _ when row.Automatic?.State == RecognitionState.NeedsOcr && row.Review is null => "待 OCR",
+                            _ => "识别异常"
+                        };
+                        Write(exceptions[category], ++counts[category], row.Name, row.CurrentPath, row.Fields.InvoiceNumber,
+                            row.Fields.BuyerTaxId, job.Settings.BuyerTaxId, row.Status, Reason(row));
+                    }
+                    Write(log, ++logRow, (row.Review?.Time ?? row.ReadAt ?? job.Created).ToString("O"), row.Name, row.OriginalPath, row.CurrentPath,
+                        row.Source, row.Status, row.MoveLabel, Reason(row));
+                }
+                var byId = rows.ToDictionary(row => row.Id);
+                foreach (var operation in store.JobMoves(job.Id))
+                {
+                    string? status = byId.GetValueOrDefault(operation.RowId)?.Status;
+                    Write(log, ++logRow, operation.Time.ToString("O"), operation.Undo ? "撤销改名" : "改名",
+                        operation.From, operation.To, "", status, MoveLabel(operation.State), operation.Message);
+                }
+                foreach (var previous in store.Exports(job.Id).Where(x => x.State != "开始导出"))
+                    Write(log, ++logRow, previous.Time.ToString("O"), previous.State, previous.Path, "", "", "", "", previous.Message);
+                foreach (var (name, sheet) in exceptions) Filter(sheet, counts[name], 7);
+                Filter(log, logRow, 8);
+                using var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None);
+                created = true;
+                book.SaveAs(stream);
+                stream.Flush(flushToDisk: true);
+            }
+            beforePublish?.Invoke();
+            File.Move(temporary, destination, overwrite: false);
+            created = false;
+            store.Atomic(() =>
+            {
+                foreach (var row in rows) store.SaveRow(row with { Export = ExportState.Exported });
+                store.SaveExport(new(job.Id, destination, DateTimeOffset.Now, "已导出", ""));
+            });
+        }
+        catch (Exception ex)
+        {
+            store.SaveExport(new(job.Id, destination, DateTimeOffset.Now, "导出未确认", ex.Message));
+            throw;
+        }
+        finally
+        {
+            try { if (created) File.Delete(temporary); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+        }
+    }
+
+    private static string Reason(InvoiceRow row) =>
+        string.Join(" ", new[] { row.Message, row.FileMessage,
+            row.DuplicateContentOf is long first ? $"文件内容与任务内记录 #{first} 相同。" : "" }
+            .Where(s => !string.IsNullOrWhiteSpace(s)));
+
+    private static string MoveLabel(MoveState state) => state switch
+    {
+        MoveState.Pending => "待恢复", MoveState.Renamed => "已重命名", MoveState.Undone => "已撤销", _ => "操作失败"
+    };
+
+    private static void Headers(IXLWorksheet sheet, string[] headers, double[] widths)
+    {
+        Write(sheet, 1, headers);
+        var first = sheet.Range(1, 1, 1, headers.Length);
+        first.Style.Font.Bold = true;
+        first.Style.Font.FontColor = XLColor.White;
+        first.Style.Fill.BackgroundColor = XLColor.FromHtml("#224C64");
+        sheet.SheetView.FreezeRows(1);
+        for (int i = 0; i < widths.Length; i++) sheet.Column(i + 1).Width = widths[i];
+    }
+
+    private static void Filter(IXLWorksheet sheet, int last, int columns) => sheet.Range(1, 1, last, columns).SetAutoFilter();
+
+    private static void Write(IXLWorksheet sheet, int row, params string?[] values)
+    {
+        for (int i = 0; i < values.Length; i++)
+        {
+            var value = values[i];
+            if (value is null) continue;
+            // Setting a string XLCellValue writes text, including strings beginning with '='.
+            sheet.Cell(row, i + 1).Value = value.Length > 32767 ? value[..32767] : value;
+        }
+    }
+}

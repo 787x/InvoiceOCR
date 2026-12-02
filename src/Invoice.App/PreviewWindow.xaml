@@ -1,0 +1,36 @@
+<Window x:Class="Invoice.App.PreviewWindow" xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" Title="发票原件与详情" Language="zh-CN"
+    Width="960" Height="730" MinWidth="550" MinHeight="430" WindowStartupLocation="CenterOwner"
+    FontSize="17" FontFamily="Microsoft YaHei UI, Segoe UI" Foreground="#173346"
+    Background="#EDF3F6" Loaded="OnLoaded">
+    <DockPanel Margin="15">
+        <DockPanel DockPanel.Dock="Bottom" Margin="0,9,0,0">
+            <Button DockPanel.Dock="Right" Content="关闭" IsCancel="True" MinWidth="92" Margin="0"/>
+            <TextBlock Text="{Binding Selected.Name}" TextWrapping="Wrap" VerticalAlignment="Center" Margin="0,0,10,0"/>
+        </DockPanel>
+        <TabControl Padding="5">
+            <TabItem Header="发票原件">
+                <DockPanel>
+                    <WrapPanel DockPanel.Dock="Top" Margin="5">
+                        <Button Content="上一页" Click="OnPreviousPage" IsEnabled="{Binding HasPreviousPage}"/>
+                        <TextBlock Text="{Binding PageLabel}" MinWidth="52" TextAlignment="Center" VerticalAlignment="Center" Margin="4,0,10,6"/>
+                        <Button Content="下一页" Click="OnNextPage" IsEnabled="{Binding HasNextPage}"/>
+                        <CheckBox x:Name="Zoom" Content="放大查看" VerticalAlignment="Center" Margin="12,0,0,6" Checked="OnZoom" Unchecked="OnZoom"/>
+                    </WrapPanel>
+                    <Grid Background="#EDF3F6">
+                        <ScrollViewer x:Name="PreviewScroll" HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Disabled">
+                            <Image x:Name="DocumentImage" Source="{Binding Preview}" Stretch="Uniform" Margin="7"/>
+                        </ScrollViewer>
+                        <TextBlock Text="{Binding PreviewMessage}" TextWrapping="Wrap" Margin="14"
+                                   HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                    </Grid>
+                </DockPanel>
+            </TabItem>
+            <TabItem Header="发票信息和异常原因">
+                <TextBox Text="{Binding Detail, Mode=OneWay}" IsReadOnly="True" BorderThickness="0" TextWrapping="Wrap"
+                         VerticalScrollBarVisibility="Auto" VerticalContentAlignment="Top" Padding="13"
+                         AutomationProperties.Name="字段与处理记录"/>
+            </TabItem>
+        </TabControl>
+    </DockPanel>
+</Window>

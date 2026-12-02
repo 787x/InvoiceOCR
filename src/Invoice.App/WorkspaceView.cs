@@ -1,0 +1,133 @@
+using System.ComponentModel;
+using System.Globalization;
+using System.Windows.Media;
+using Invoice.Core;
+
+namespace Invoice.App;
+
+public sealed class WorkspaceView : INotifyPropertyChanged
+{
+    public event PropertyChangedEventHandler? PropertyChanged;
+    private void Refresh() => PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(null));
+    private InvoiceRow? selected;
+    public InvoiceRow? Selected
+    {
+        get => selected;
+        set
+        {
+            if (ReferenceEquals(selected, value)) return;
+            selected = value;
+            PropertyChanged?.Invoke(this, new(nameof(Selected)));
+            PropertyChanged?.Invoke(this, new(nameof(HasSelection)));
+            PropertyChanged?.Invoke(this, new(nameof(Detail)));
+        }
+    }
+    public IReadOnlyList<InvoiceRow> Rows { get; private set; } = [];
+    public Job? Job { get; private set; }
+    public bool Idle { get; private set; } = true;
+    public bool BusyNow => !Idle;
+    public bool CanPause { get; private set; }
+    public bool CanResume => Job is { Finished: false };
+    public bool HasJob => Job is not null;
+    public bool HasRows => Rows.Count > 0;
+    public bool Finished => Job?.Finished == true;
+    public bool HasSelection => Selected is not null;
+    public string BriefSummary { get; private set; } = "选择文件夹并输入要核对的税号，开始整理。";
+    public string Summary { get; private set; } = "";
+    public string Activity { get; private set; } = "";
+    public int Processed { get; private set; }
+    public int ProgressMaximum { get; private set; } = 1;
+    public bool Indeterminate { get; private set; }
+    public ImageSource? Preview { get; private set; }
+    public string PreviewMessage { get; private set; } = "选择文件以查看预览";
+    public int PageIndex { get; private set; }
+    private int PageCount { get; set; }
+    public bool HasPreviousPage => PageIndex > 0;
+    public bool HasNextPage => PageIndex + 1 < PageCount;
+    public string PageLabel => PageCount == 0 ? "" : $"{PageIndex + 1} / {PageCount}";
+    public string Detail => Selected is { } row ? Describe(row) : "选择文件以查看字段和处理记录。";
+
+    public void Load(Job? job, IReadOnlyList<InvoiceRow> rows)
+    {
+        Job = job;
+        Rows = rows;
+        if (job is null) { Refresh(); return; }
+        int Count(ValidationState state) => rows.Count(r => r.Validation == state);
+        int Label(string status) => rows.Count(r => r.Status == status);
+        var qualified = rows.Where(r => r.Validation == ValidationState.Qualified && r.Move != MoveState.Pending).ToArray();
+        var total = Normalize.Money(qualified.Sum(r => r.Fields.TotalAmount!.Value));
+        BriefSummary = rows.Count == 0 ? (job.Finished ? "此任务没有找到支持的发票文件。" : "任务尚未完成，可以继续整理。") :
+            $"共 {rows.Count} 份    合格 {qualified.Length} 份（¥{total}）    未纳入汇总 {rows.Count - qualified.Length} 份";
+        Summary = $"任务税号 {job.Settings.BuyerTaxId}    税号异常 {Count(ValidationState.TaxMismatch)}   " +
+            $"待 OCR {Label("待 OCR")}   待复核 {Label("待人工复核") + Count(ValidationState.Conflict)}   " +
+            $"重复 {Count(ValidationState.DuplicateFile) + Count(ValidationState.DuplicateInvoice)}   " +
+            $"失败／失效 {Label("读取或解析失败") + Count(ValidationState.Stale)}   " +
+            $"已重命名 {rows.Count(r => r.Move == MoveState.Renamed)}   文件操作异常 {rows.Count(r => r.Move is MoveState.Pending or MoveState.Failed)}";
+        Refresh();
+    }
+    public void Busy(bool busy, bool canPause = false)
+    {
+        Idle = !busy;
+        CanPause = canPause;
+        Indeterminate = busy;
+        if (busy)
+        {
+            Processed = 0;
+            ProgressMaximum = 1;
+        }
+        Refresh();
+    }
+    public void Report(BatchProgress progress)
+    {
+        Indeterminate = progress.Total == 0;
+        Processed = progress.Processed;
+        ProgressMaximum = Math.Max(1, progress.Total);
+        Activity = progress.Total == 0 ? progress.Message : $"已处理 {progress.Processed} / {progress.Total}  {progress.Message}";
+        PropertyChanged?.Invoke(this, new(nameof(Indeterminate)));
+        PropertyChanged?.Invoke(this, new(nameof(Processed)));
+        PropertyChanged?.Invoke(this, new(nameof(ProgressMaximum)));
+        PropertyChanged?.Invoke(this, new(nameof(Activity)));
+    }
+    public void Status(string message)
+    {
+        Activity = message;
+        PropertyChanged?.Invoke(this, new(nameof(Activity)));
+    }
+    public void ShowPage(ImageSource? image, string message, int index, int count)
+    {
+        Preview = image;
+        PreviewMessage = message;
+        PageIndex = index;
+        PageCount = count;
+        Refresh();
+    }
+
+    private static string Describe(InvoiceRow row)
+    {
+        var f = row.Fields;
+        var entries = new List<string>
+        {
+            $"{row.Status} · {row.Message}", $"原始路径  {row.OriginalPath}", $"当前路径  {row.CurrentPath}",
+            $"发票号码  {f.InvoiceNumber ?? "未确认"}", $"开票日期  {f.InvoiceDate?.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) ?? "未确认"}",
+            $"价税合计  {Money(f.TotalAmount)}", $"购买方税号  {f.BuyerTaxId ?? "未确认"}",
+            $"购买方名称  {f.BuyerName ?? "未提取"}", $"销售方税号  {f.SellerTaxId ?? "未提取"}",
+            $"发票类型  {f.Type ?? "未提取"}", $"发票代码  {f.Code ?? "未提取"}",
+            $"不含税金额  {Money(f.NetAmount)}    税额  {Money(f.TaxAmount)}",
+            $"价税合计大写  {f.UpperTotal ?? "未提取"}"
+        };
+        if (row.Move != MoveState.None) entries.Add($"文件操作  {row.MoveLabel}  {row.FileMessage}");
+        if (row.DuplicateContentOf is long first) entries.Add($"文件内容与任务内记录 #{first} 相同。");
+        if (row.Export != ExportState.None) entries.Add($"Excel  {row.ExportLabel}");
+        if (row.Review is { } review) entries.Add($"人工复核  {review.Time:yyyy-MM-dd HH:mm}  {review.Note}");
+        if (row.Automatic is { } automatic)
+        {
+            entries.Add($"\n自动提取  {automatic.Source}  {automatic.Version}");
+            entries.AddRange(automatic.Reasons);
+            entries.AddRange(automatic.Evidence.Select(e =>
+                $"{e.Field}  {e.Raw}  （第 {e.Page} 页，{e.Left:F1}, {e.Bottom:F1} 至 {e.Right:F1}, {e.Top:F1}）"));
+        }
+        return string.Join(Environment.NewLine, entries);
+
+        static string Money(decimal? amount) => amount.HasValue ? Normalize.Money(amount.Value) : "未提取";
+    }
+}

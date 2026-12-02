@@ -1,0 +1,206 @@
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+using System.Windows.Threading;
+using Invoice.App;
+using Invoice.Core;
+using PhotoSauce.MagicScaler;
+using PhotoSauce.NativeCodecs.Libwebp;
+using DesktopApp = Invoice.App.App;
+using PixelFormats = System.Windows.Media.PixelFormats;
+
+namespace Invoice.Tests;
+
+public sealed class WpfWorkflowTests
+{
+    [InteractiveWindows]
+    public async Task WindowRemainsResponsiveAndCanPauseResumePreviewReviewAndRename()
+    {
+        using var temp = new TestFolder();
+        temp.Write("0000-正常.pdf", PdfFixture.Invoice());
+        temp.Write("0001-需要复核.pdf", PdfFixture.Invoice(124, missingDate: true));
+        temp.Write("0002-图片.webp", Convert.FromBase64String("UklGRh4AAABXRUJQVlA4TBEAAAAvD8ACAAdQrXqUrP+BiOh/AAA="));
+        for (int i = 0; i < 500; i++) temp.Write($"item-{i:D4}.png", [(byte)i]);
+        var completed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var thread = new Thread(() =>
+        {
+            var dispatcher = Dispatcher.CurrentDispatcher;
+            dispatcher.InvokeAsync(async () =>
+            {
+                var app = new DesktopApp();
+                app.InitializeComponent();
+                app.ShutdownMode = ShutdownMode.OnExplicitShutdown;
+                CodecManager.Configure(codecs => codecs.UseLibwebp());
+                var window = new MainWindow(temp.Database) { Width = 1100, Height = 730 };
+                app.MainWindow = window;
+                try
+                {
+                    window.Show();
+                    var vm = (WorkspaceView)window.DataContext;
+                    await WaitFor(() => vm.Idle);
+                    SetText(window, "Folder", temp.Files);
+                    SetText(window, "TaxId", PdfFixture.Buyer);
+                    Click(window, "开始整理");
+                    Assert.False(vm.Idle);
+                    Assert.True(vm.CanPause);
+                    await dispatcher.InvokeAsync(() =>
+                    {
+                        Assert.False(vm.Idle);
+                        Click(window, "暂停整理");
+                    }, DispatcherPriority.Background);
+                    await WaitFor(() => vm.Idle);
+                    Assert.False(vm.Job!.Finished);
+                    Click(window, "继续上次任务");
+                    await WaitFor(() => vm.Idle);
+                    Assert.True(vm.Job!.Finished);
+                    Assert.Equal(503, vm.Rows.Count);
+                    Assert.Single(vm.Rows, r => r.Validation == ValidationState.Qualified);
+                    var grid = (DataGrid)window.FindName("Results");
+                    Assert.True(grid.EnableRowVirtualization);
+                    CaptureIfRequested(window);
+                    await OpenPreview(vm.Rows.Single(r => r.Name.EndsWith(".webp")), false);
+                    await OpenPreview(vm.Rows[0], true);
+
+                    grid.SelectedItem = vm.Rows[1];
+                    Task review = InDialog(app, "人工复核", dialog =>
+                    {
+                        var date = Children<TextBox>(dialog).Single(x =>
+                            System.Windows.Automation.AutomationProperties.GetName(x).StartsWith("开票日期"));
+                        date.Text = "2026-12-01";
+                        Children<CheckBox>(dialog).Single().IsChecked = true;
+                        Click(dialog, "保存并重新校验");
+                    });
+                    Click(window, "人工复核…");
+                    await review;
+                    await WaitFor(() => vm.Idle);
+                    Assert.Equal(2, vm.Rows.Count(r => r.Validation == ValidationState.Qualified));
+
+                    Task rename = InDialog(app, "重命名计划", dialog => Click(dialog, "执行 2 项重命名"));
+                    Click(window, "按金额改名…");
+                    await rename;
+                    await WaitFor(() => vm.Idle);
+                    Assert.True(File.Exists(Path.Combine(temp.Files, "68.90.pdf")));
+                    Assert.True(File.Exists(Path.Combine(temp.Files, "68.90_2.pdf")));
+                    Assert.Equal(2, vm.Rows.Count(r => r.Move == MoveState.Renamed));
+                    Assert.Equal(Visibility.Visible, ((FrameworkElement)window.FindName("LargeWorkspace")).Visibility);
+                    await ChangeLayout(1);
+                    Assert.Equal(Visibility.Visible, ((FrameworkElement)window.FindName("ClassicHost")).Visibility);
+                    await WaitFor(() => vm.Preview is BitmapSource);
+                    CaptureIfRequested(window, "-classic");
+                    using (var store = new Store(temp.Database)) Assert.True(store.ReadPreferences().ClassicLayout);
+                    Assert.Equal(2, vm.Rows.Count(r => r.Move == MoveState.Renamed));
+                    await ChangeLayout(0);
+                    Assert.Equal(Visibility.Visible, ((FrameworkElement)window.FindName("LargeWorkspace")).Visibility);
+                    Assert.Equal(2, vm.Rows.Count(r => r.Move == MoveState.Renamed));
+                    completed.SetResult();
+
+                    async Task ChangeLayout(int index)
+                    {
+                        Task settings = InDialog(app, "软件设置", dialog =>
+                        {
+                            var picker = Children<ComboBox>(dialog).Single();
+                            picker.SelectedIndex = index;
+                            Click(dialog, "保存设置");
+                        });
+                        Click(window, "设置");
+                        await settings;
+                        await WaitFor(() => vm.Idle);
+                    }
+
+                    async Task OpenPreview(InvoiceRow row, bool capture)
+                    {
+                        grid.SelectedItem = row;
+                        var preview = InDialog(app, "发票原件与详情", async dialog =>
+                        {
+                            try
+                            {
+                                await WaitFor(() => vm.Preview is BitmapSource || vm.PreviewMessage.StartsWith("无法预览"));
+                                Assert.True(vm.Preview is BitmapSource, vm.PreviewMessage);
+                                Assert.Contains("购买方税号", vm.Detail);
+                                if (capture) CaptureIfRequested(dialog, "-preview");
+                            }
+                            finally { dialog.Close(); }
+                        });
+                        Click(window, "查看原件和详情");
+                        await preview;
+                    }
+                }
+                catch (Exception ex) { completed.SetException(ex); }
+                finally
+                {
+                    window.Close();
+                    dispatcher.BeginInvokeShutdown(DispatcherPriority.Normal);
+                }
+            });
+            Dispatcher.Run();
+        })
+        { IsBackground = true };
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+        await completed.Task.WaitAsync(TimeSpan.FromSeconds(45));
+        Assert.True(thread.Join(TimeSpan.FromSeconds(5)));
+    }
+
+    private static async Task InDialog(Application app, string title, Action<Window> action)
+        => await InDialog(app, title, window => { action(window); return Task.CompletedTask; });
+
+    private static async Task InDialog(Application app, string title, Func<Window, Task> action)
+    {
+        Window? window = null;
+        await WaitFor(() => (window = app.Windows.OfType<Window>().FirstOrDefault(w => w.IsVisible && w.Title == title)) is not null);
+        try { await action(window!); }
+        catch
+        {
+            window!.Close();
+            throw;
+        }
+    }
+
+    private static void CaptureIfRequested(Window window, string suffix = "")
+    {
+        var path = Environment.GetEnvironmentVariable("INVOICE_GUI_CAPTURE");
+        if (string.IsNullOrWhiteSpace(path)) return;
+        if (suffix.Length > 0) path = Path.ChangeExtension(path, null) + suffix + Path.GetExtension(path);
+        var bitmap = new RenderTargetBitmap((int)window.ActualWidth, (int)window.ActualHeight, 96, 96, PixelFormats.Pbgra32);
+        bitmap.Render(window);
+        var encoder = new PngBitmapEncoder();
+        encoder.Frames.Add(BitmapFrame.Create(bitmap));
+        using var stream = File.Create(path);
+        encoder.Save(stream);
+    }
+
+    private static void SetText(Window window, string name, string text) =>
+        ((TextBox)window.FindName(name)).Text = text;
+    private static void Click(Window window, string content)
+    {
+        var button = Children<Button>(window).Single(x => x.IsVisible && Equals(x.Content, content));
+        Assert.True(button.IsEnabled, $"按钮不可用：{content}");
+        button.RaiseEvent(new RoutedEventArgs(Button.ClickEvent, button));
+    }
+
+    private static IEnumerable<T> Children<T>(DependencyObject parent) where T : DependencyObject
+    {
+        for (int i = 0; i < VisualTreeHelper.GetChildrenCount(parent); i++)
+        {
+            var child = VisualTreeHelper.GetChild(parent, i);
+            if (child is T item) yield return item;
+            foreach (var descendant in Children<T>(child)) yield return descendant;
+        }
+    }
+
+    private static async Task WaitFor(Func<bool> condition)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(12));
+        while (!condition()) await Task.Delay(25, timeout.Token);
+    }
+
+    private sealed class InteractiveWindowsAttribute : FactAttribute
+    {
+        public InteractiveWindowsAttribute()
+        {
+            if (Environment.GetEnvironmentVariable("INVOICE_GUI_TEST") != "1")
+                Skip = "未启用可选的 Windows 桌面集成测试。";
+        }
+    }
+}

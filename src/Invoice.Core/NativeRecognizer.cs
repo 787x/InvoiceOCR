@@ -1,0 +1,221 @@
+using System.Text.RegularExpressions;
+
+namespace Invoice.Core;
+
+public sealed class NativeRecognizer(Pdfium pdf) : IInvoiceRecognizer
+{
+    public string Version => "pdfium-157.0.8100/spatial-2";
+
+    public Recognition Recognize(ReadOnlyMemory<byte> document, CancellationToken cancellationToken)
+    {
+        try
+        {
+            var (count, page) = pdf.Read(document, cancellationToken);
+            return Extract(page, count);
+        }
+        catch (InvalidDataException ex)
+        {
+            return new(RecognitionState.Error, "PDFium 原生文本", Version, Cardinality.Unknown, new(), [], [ex.Message]);
+        }
+    }
+
+    public Recognition Extract(PdfPage page, int pageCount = 1)
+    {
+        var glyphs = page.Glyphs.Where(g => !g.Suspicious && g.Right > g.Left && g.Top > g.Bottom
+            && double.IsFinite(g.CenterY) && double.IsFinite(g.Left) && double.IsFinite(g.Right)).ToArray();
+        var heights = glyphs.Select(g => g.Top - g.Bottom).Order().ToArray();
+        double unit = heights.Length == 0 ? 8 : Math.Max(1, heights[heights.Length / 2]);
+        var lines = GroupLines(glyphs, unit, false);
+        var headerLines = GroupLines(glyphs, unit, true);
+        var evidence = new List<Evidence>();
+        var reasons = new List<string>();
+        var titles = Find(lines, @"电子发票\((?:普通发票|增值税专用发票|专用发票)\)").ToArray();
+        var numbers = Find(headerLines, @"发票号码:?(?<value>[A-Za-z0-9.?!_+-]+)").ToArray();
+        var dates = Find(headerLines, @"开票日期:?(?<value>[0-9]{4}(?:年[0-9]{1,2}月[0-9]{1,2}日|[-/.][0-9]{1,2}[-/.][0-9]{1,2}))(?![A-Za-z0-9/.-])").ToArray();
+        const string money = @"(?:[¥￥][-−]?|[-−]?[¥￥]?)[0-9A-Za-z][0-9A-Za-z,.!?+−-]*";
+        var totalLines = lines.Where(l => l.Text.Contains("价税合计") && l.Text.Contains("(小写)")).ToArray();
+        var totals = Find(totalLines, $@"\(小写\):?(?<value>{money})").ToArray();
+        var summary = lines.Where(l => l.Text.Contains("合计") && !l.Text.Contains("价税合计") &&
+            totalLines.Length == 1 && l.Y > totalLines[0].Y).ToArray();
+        var components = summary.Select(l => Find([l], @"(?<value>(?:[¥￥][-−]?|[-−][¥￥])[0-9][0-9,.]*)").ToArray())
+            .Where(a => a.Length == 2).ToArray();
+        var net = components.Length == 1 ? Normalize.Amount(Keep("不含税金额", [components[0][0]])) : null;
+        var tax = components.Length == 1 ? Normalize.Amount(Keep("税额", [components[0][1]])) : null;
+        if (components.Length > 1 || components.Length == 1 && (net is null || tax is null))
+            reasons.Add("不含税金额或税额的合计区存在歧义。");
+
+        var taxLabels = Find(lines, @"(?:统一社会信用代码/)?纳税人识别号:?").ToArray();
+        var parties = taxLabels.Select(label =>
+        {
+            int start = label.Match.Index + label.Match.Length;
+            var next = taxLabels.FirstOrDefault(other => other.Line == label.Line && other.Match.Index > label.Match.Index);
+            int end = next?.Match.Index ?? label.Line.Text.Length;
+            var match = Regex.Match(label.Line.Text[start..end], @"\A(?<value>[A-Za-z0-9._+?!#*@$−-]+)");
+            return (Label: label, Value: match.Success ? new Hit(label.Line, match, start) : null);
+        }).OrderBy(x => x.Label.Left).ToArray();
+
+        var number = Normalize.Number(Keep("发票号码", numbers));
+        var date = Normalize.Date(Keep("开票日期", dates));
+        var total = Normalize.Amount(Keep("价税合计（小写）", totals));
+        var type = Keep("发票类型", titles);
+        var upper = Keep("价税合计（大写）", Find(totalLines, @"价税合计\(大写\):?(?<value>[负零壹贰叁肆伍陆柒捌玖拾佰仟万亿元圆角分整正]+)").ToArray());
+        string? buyer = null, seller = null, buyerName = null;
+        bool sideBySide = parties.Length == 2 && parties[0].Label.Left < parties[1].Label.Left - 8 * unit &&
+            Math.Abs(parties[0].Label.Line.Y - parties[1].Label.Line.Y) <= 2 * unit &&
+            HasPartyMarker(parties[0].Label, "购", "买") && HasPartyMarker(parties[1].Label, "销", "售");
+        if (sideBySide)
+        {
+            buyer = parties[0].Value is { } b ? Normalize.TaxId(Keep("购买方税号", [b])) : null;
+            seller = parties[1].Value is { } s ? Normalize.TaxId(Keep("销售方税号", [s])) : null;
+            var nameHits = Find(lines.Where(l => l.Y > parties[0].Label.Line.Y &&
+                l.Y < parties[0].Label.Line.Y + 6 * unit), @"名称:?(?<value>[^:]+?)(?=销?名称:|$)")
+                .Where(h => h.Left < parties[1].Label.Left - unit).ToArray();
+            if (nameHits.Length == 1)
+            {
+                // Restrict the value to the buyer column, including when a vertical seller label shares the line.
+                var hit = nameHits[0];
+                buyerName = Keep("购买方名称", [hit], parties[1].Label.Left - 2 * unit);
+            }
+        }
+        else
+        {
+            foreach (var party in parties)
+                if (party.Value is { } value) AddEvidence("未定位购销方的税号", value);
+        }
+
+        var fields = new Fields(number, date, total, buyer, type, BuyerName: buyerName, SellerTaxId: seller,
+            NetAmount: net, TaxAmount: tax, UpperTotal: upper);
+        var cardinality = pageCount != 1 || titles.Length > 1 ||
+            Math.Max(Find(lines, @"发票号码:?").Count(), Find(headerLines, @"发票号码:?").Count()) > 1 ? Cardinality.Multiple :
+            titles.Length == 1 ? Cardinality.Single : Cardinality.Unknown;
+        if (cardinality == Cardinality.Multiple) reasons.Add("多页或重复出现发票标题/号码标签，无法确认整份文件仅有一张发票。");
+        if (titles.Length != 1) reasons.Add("未确认受支持的数电发票版式。");
+        if (number?.Length != 20) reasons.Add("未从发票号码标签确认唯一的 20 位号码。");
+        if (date is null) reasons.Add("未从开票日期标签确认有效日期。");
+        if (total is null) reasons.Add("未从价税合计小写区域确认唯一金额。");
+        if (buyer is null || !sideBySide) reasons.Add("未能明确定位购买方税号及独立的销售方区域。");
+        if (numbers.Length == 1 && dates.Length == 1 && sideBySide && totals.Length == 1 &&
+            (Math.Min(numbers[0].Line.Y, dates[0].Line.Y) <= parties.Max(p => p.Label.Line.Y) ||
+             parties.Min(p => p.Label.Line.Y) <= totals[0].Line.Y))
+            reasons.Add("发票表头、购销方与价税合计的相对位置异常。");
+        if (InvoiceRules.AmountProblem(fields) is { } amountProblem) reasons.Add(amountProblem);
+        if (page.Glyphs.Any(g => g.Suspicious))
+            reasons.Add("文本层包含不可见字符、乱码或异常 Unicode 映射。");
+
+        var state = reasons.Count == 0 ? RecognitionState.Native :
+            (glyphs.Length < 12 && cardinality != Cardinality.Multiple ? RecognitionState.NeedsOcr : RecognitionState.Review);
+        return new(state, "PDFium 原生文本", Version, cardinality, fields, [.. evidence], [.. reasons]);
+
+        bool HasPartyMarker(Hit label, string first, string second)
+        {
+            var nearby = glyphs.Where(g => g.Left >= label.Left - 6 * unit && g.Left < label.Left + 0.4 * unit &&
+                g.CenterY > label.Line.Y - 4 * unit && g.CenterY < label.Line.Y + 10 * unit).ToArray();
+            return nearby.Any(a => a.Text == first && nearby.Any(b => b.Text == second &&
+                Math.Abs(a.Left - b.Left) <= 2 * unit && Math.Abs(a.CenterY - b.CenterY) <= 3 * unit &&
+                (a.CenterY - b.CenterY > unit / 3 || b.Left > a.Left)));
+        }
+
+        string? Keep(string field, Hit[] hits, double right = double.PositiveInfinity)
+        {
+            string? value = null;
+            foreach (var hit in hits) value = AddEvidence(field, hit, right);
+            return hits.Length == 1 ? value : null;
+        }
+
+        string? AddEvidence(string field, Hit hit, double right = double.PositiveInfinity)
+        {
+            var group = hit.Match.Groups["value"];
+            if (!group.Success) group = hit.Match;
+            var characters = hit.Line.Characters.Skip(hit.Offset + group.Index).Take(group.Length)
+                .Distinct().Where(g => g.Right <= right).ToArray();
+            if (characters.Length == 0) return null;
+            string raw = string.Concat(characters.Select(g => g.Text));
+            evidence.Add(new(field, 1, characters.Min(g => g.Left), characters.Min(g => g.Bottom),
+                characters.Max(g => g.Right), characters.Max(g => g.Top), raw));
+            if (field is "发票号码" or "税额" or "不含税金额" or "开票日期" or "价税合计（小写）" or "购买方税号" or "销售方税号" &&
+                characters.Zip(characters.Skip(1)).Any(pair => pair.Second.Left - pair.First.Right > 1.35 * unit))
+            {
+                reasons.Add($"{field}的字符跨越了独立文本区域。");
+                return null;
+            }
+            return raw;
+        }
+    }
+
+    private static Line[] GroupLines(IEnumerable<Glyph> glyphs, double unit, bool header)
+    {
+        var bands = new List<List<Glyph>>();
+        foreach (var glyph in glyphs.OrderByDescending(g => g.CenterY).ThenBy(g => g.Left))
+        {
+            if (bands.Count == 0 || (header ? bands[^1][^1] : bands[^1][0]).CenterY - glyph.CenterY >
+                unit * (header ? 0.36 : 0.57))
+                bands.Add([]);
+            bands[^1].Add(glyph);
+        }
+        return bands.Select(band =>
+        {
+            var chars = band.OrderBy(g => g.Left).ThenByDescending(g => g.CenterY).ToArray();
+            var map = new List<Glyph>();
+            var text = new System.Text.StringBuilder();
+            foreach (var glyph in chars)
+            {
+                string normalized = Normalize.Compact(glyph.Text);
+                text.Append(normalized);
+                for (int i = 0; i < normalized.Length; i++) map.Add(glyph);
+            }
+            return new Line(band[0].CenterY, text.ToString(), [.. map]);
+        }).ToArray();
+    }
+
+    private static IEnumerable<Hit> Find(IEnumerable<Line> lines, string pattern) =>
+        lines.SelectMany(line => Regex.Matches(line.Text, pattern).Select(match => new Hit(line, match)));
+
+    private record Line(double Y, string Text, Glyph[] Characters);
+    private record Hit(Line Line, Match Match, int Offset = 0)
+    {
+        public double Left => Line.Characters[Offset + Match.Index].Left;
+    }
+}
+
+internal static class ChineseAmount
+{
+    public static bool TryRead(string? value, out decimal amount)
+    {
+        amount = 0;
+        var match = Regex.Match(value ?? "", @"\A(?<negative>负?)(?<integer>[零壹贰叁肆伍陆柒捌玖拾佰仟万亿]+)[元圆](?:(?<jiao>[壹贰叁肆伍陆柒捌玖])角)?(?:零?(?<fen>[壹贰叁肆伍陆柒捌玖])分)?[整正]?\z");
+        if (!match.Success) return false;
+        const string digits = "零壹贰叁肆伍陆柒捌玖";
+        long whole = 0, section = 0, pending = 0, previousUnit = 10000, previousSection = long.MaxValue;
+        foreach (char c in match.Groups["integer"].Value)
+        {
+            int digit = digits.IndexOf(c);
+            if (digit >= 0)
+            {
+                if (pending != 0) return false;
+                pending = digit;
+                continue;
+            }
+            long unit = c switch { '拾' => 10, '佰' => 100, '仟' => 1000, '万' => 10000, '亿' => 100000000, _ => 0 };
+            if (unit >= 10000)
+            {
+                if (unit >= previousSection || section + pending == 0) return false;
+                whole += (section + pending) * unit;
+                previousSection = unit;
+                section = 0;
+                previousUnit = 10000;
+            }
+            else
+            {
+                if (unit == 0 || unit >= previousUnit || pending == 0) return false;
+                section += pending * unit;
+                previousUnit = unit;
+            }
+            pending = 0;
+        }
+        amount = whole + section + pending;
+        if (match.Groups["jiao"] is { Success: true } jiao) amount += digits.IndexOf(jiao.Value[0]) / 10m;
+        if (match.Groups["fen"] is { Success: true } fen) amount += digits.IndexOf(fen.Value[0]) / 100m;
+        if (match.Groups["negative"].Length > 0) amount = -amount;
+        return true;
+    }
+}
