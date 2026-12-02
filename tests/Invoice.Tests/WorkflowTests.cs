@@ -273,8 +273,10 @@ public class WorkflowTests
         string target = Path.Combine(temp.Files, "68.90.pdf");
         string displaced = Path.Combine(temp.Root, "displaced.pdf");
         using var store = new Store(temp.Database);
-        var job = Run(temp, store, new Batch(store, new NativeRecognizer(new Pdfium())));
+        var batch = new Batch(store, new NativeRecognizer(new Pdfium()));
+        var job = Run(temp, store, batch);
         var row = Assert.Single(store.Rows(job.Id));
+        var previousTask = Run(temp, store, batch);
         using (var file = LockedFile.Open(original, rename: true))
             store.PrepareMove(row, target, file.Identity, undo: false);
         File.Move(original, displaced);
@@ -284,11 +286,123 @@ public class WorkflowTests
         Assert.Single(store.PendingMoves());
         Assert.Equal(MoveState.Pending, store.GetRow(row.Id).Move);
         Assert.Empty(service.Plan(job));
+        Assert.Empty(service.Plan(previousTask));
+        Assert.False(Assert.Single(store.Rows(previousTask.Id)).IsQualified);
+        string previousExport = Path.Combine(temp.Root, "历史任务.xlsx");
+        batch.CheckCurrent(previousTask);
+        new ExcelExport(store).Save(previousTask, previousExport);
+        using (var book = new XLWorkbook(previousExport))
+        {
+            Assert.True(book.Worksheet("合格发票").Cell("A2").IsEmpty());
+            Assert.Equal("文件操作待恢复", book.Worksheet("识别异常").Cell("F2").GetString());
+        }
+
+        File.WriteAllBytes(original, PdfFixture.Invoice(44));
+        string normal = temp.Write("正常.pdf", PdfFixture.Invoice(45));
+        string normalHash = Batch.HashFile(normal);
+        var rescanned = batch.Run(job, null, default);
+        Assert.Contains(rescanned.Warnings, warning => warning.Contains("2 个路径"));
+        Assert.DoesNotContain(store.Rows(job.Id), item => item.CurrentPath == target);
+        Assert.Equal(normal, Assert.Single(service.Plan(job)).Source);
+        var newTask = Run(temp, store, batch);
+        Assert.Equal(normal, Assert.Single(store.Rows(newTask.Id)).CurrentPath);
+        Assert.Equal(normal, Assert.Single(service.Plan(newTask)).Source);
+        string output = Path.Combine(temp.Root, "待恢复.xlsx");
+        new ExcelExport(store).Save(rescanned.Job, output);
+        using (var book = new XLWorkbook(output))
+            Assert.Equal(PdfFixture.Number(45), book.Worksheet("合格发票").Cell("A2").GetString());
+
+        // The target remains reserved while absent, so the unrelated invoice receives a safe suffix.
         File.Delete(target);
+        var normalPlan = service.Plan(newTask);
+        Assert.NotEqual(target, Assert.Single(normalPlan).Target);
+        service.Execute(newTask, normalPlan);
+        Assert.Equal(normalHash, Batch.HashFile(normalPlan[0].Target));
+        Assert.False(File.Exists(target));
         File.Move(displaced, target);
         service.Recover();
         Assert.Empty(store.PendingMoves());
         Assert.Equal(MoveState.Renamed, store.GetRow(row.Id).Move);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void BatchOutcomeReflectsFailuresAfterAutoRenameStarts(bool sourceChanged)
+    {
+        using var temp = new TestFolder();
+        string source = temp.Write("发票.pdf", PdfFixture.Invoice());
+        using var store = new Store(temp.Database);
+        var batch = new Batch(store, new NativeRecognizer(new Pdfium()));
+        var result = batch.Run(store.AddJob(temp.Files, Settings() with { AutoRename = true }), null, default);
+        Assert.True(result.Job.Finished);
+        batch.CheckCurrent(result.Job);
+        var renaming = new Renaming(store);
+        var plan = renaming.Plan(result.Job, includePreviouslyRenamed: false);
+        if (sourceChanged) File.AppendAllText(source, "外部修改");
+        else File.WriteAllText(Assert.Single(plan).Target, "目标已占用");
+        renaming.Execute(result.Job, plan, includePreviouslyRenamed: false);
+        var persisted = store.GetJob(result.Job.Id);
+        Assert.Equal(!sourceChanged, persisted.Finished);
+        Assert.Equal(MoveState.Failed, Assert.Single(store.Rows(persisted.Id)).Move);
+        var view = new Invoice.App.WorkspaceView();
+        view.Load(persisted, store.Rows(persisted.Id));
+        view.ShowBatchOutcome(result.Warnings);
+        Assert.Contains(sourceChanged ? "任务尚未完成" : "文件操作失败", view.Activity);
+        Assert.DoesNotContain("处理完成", view.Activity);
+    }
+
+    [Fact]
+    public void DirectoryJunctionCannotBypassPendingSourceOrTargetProtection()
+    {
+        using var temp = new TestFolder();
+        string source = temp.Write("源.pdf", PdfFixture.Invoice());
+        string target = Path.Combine(temp.Files, "68.90.pdf");
+        using var store = new Store(temp.Database);
+        var batch = new Batch(store, new NativeRecognizer(new Pdfium()));
+        var owner = Run(temp, store, batch);
+        var row = Assert.Single(store.Rows(owner.Id));
+        using (var file = LockedFile.Open(source, rename: true))
+            store.PrepareMove(row, target, file.Identity, undo: false);
+        File.Copy(source, target);
+        temp.Write("正常.pdf", PdfFixture.Invoice(45));
+
+        string junction = Path.Combine(temp.Root, "别名");
+        using var create = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(
+            "cmd.exe", $"/d /c mklink /J \"{junction}\" \"{temp.Files}\"")
+        { CreateNoWindow = true, UseShellExecute = false, RedirectStandardOutput = true })!;
+        Assert.True(create.WaitForExit(5000));
+        Assert.Equal(0, create.ExitCode);
+        try
+        {
+            var job = batch.Run(store.AddJob(junction, Settings()), null, default).Job;
+            var normal = Assert.Single(store.Rows(job.Id));
+            Assert.Equal("正常.pdf", normal.Name);
+            Assert.True(normal.IsQualified);
+        }
+        finally { Directory.Delete(junction); }
+    }
+
+    [Fact]
+    public void ExportAbortsIfAnotherTaskReservesAQualifiedFileBeforePublication()
+    {
+        using var temp = new TestFolder();
+        string source = temp.Write("源.pdf", PdfFixture.Invoice());
+        string workbook = Path.Combine(temp.Root, "汇总.xlsx");
+        using var store = new Store(temp.Database);
+        var batch = new Batch(store, new NativeRecognizer(new Pdfium()));
+        var owner = Run(temp, store, batch);
+        var exportedJob = Run(temp, store, batch);
+        var row = Assert.Single(store.Rows(owner.Id));
+        Assert.Throws<IOException>(() => new ExcelExport(store).Save(exportedJob, workbook, () =>
+        {
+            using var otherStore = new Store(temp.Database);
+            using var file = LockedFile.Open(source, rename: true);
+            otherStore.PrepareMove(row, Path.Combine(temp.Files, "68.90.pdf"), file.Identity, undo: false);
+        }));
+        Assert.False(File.Exists(workbook));
+        Assert.Single(store.PendingMoves());
+        Assert.False(Assert.Single(store.Rows(exportedJob.Id)).IsQualified);
     }
 
     [Fact]

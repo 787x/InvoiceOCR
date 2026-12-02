@@ -17,6 +17,7 @@ public sealed class Renaming(Store store)
     {
         if (!store.GetJob(job.Id).Finished) return [];
         var result = new List<RenamePlan>();
+        var protectedPaths = store.PendingFilePaths();
         var reserved = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var occupied = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
         var nextSuffix = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
@@ -39,7 +40,7 @@ public sealed class Renaming(Store store)
             string basis = Path.Combine(folder, stem + extension);
             string target = basis;
             int suffix = nextSuffix.GetValueOrDefault(basis, 2);
-            for (; names.Contains(target) || reserved.Contains(target); suffix++)
+            for (; names.Contains(target) || reserved.Contains(target) || Store.IsProtectedPath(protectedPaths, target); suffix++)
                 target = Path.Combine(folder, $"{stem}_{suffix.ToString(System.Globalization.CultureInfo.InvariantCulture)}{extension}");
             nextSuffix[basis] = suffix;
             reserved.Add(target);
@@ -53,11 +54,12 @@ public sealed class Renaming(Store store)
     {
         if (!store.GetJob(job.Id).Finished) throw new InvalidOperationException("请先处理完任务。");
         var currentPlan = Plan(job, includePreviouslyRenamed).ToDictionary(p => p.Id);
+        var protectedPaths = store.PendingFilePaths();
         foreach (var item in plan.Where(p => p.ChangesPath))
         {
             cancellationToken.ThrowIfCancellationRequested();
             var row = store.GetRow(item.Id);
-            if (row.JobId != job.Id || !row.IsQualified) continue;
+            if (row.JobId != job.Id || !row.IsQualified || Store.IsProtectedPath(protectedPaths, row.CurrentPath)) continue;
             if (!currentPlan.TryGetValue(item.Id, out var current) || current != item)
             {
                 Failure(row, "文件、业务结果或目标路径已变化，请重新预览计划。");
@@ -69,7 +71,8 @@ public sealed class Renaming(Store store)
 
     public void Undo(Job job, long? onlyRow = null)
     {
-        foreach (var row in store.Rows(job.Id).Where(r => r.Move != MoveState.Pending && (onlyRow is null || r.Id == onlyRow)))
+        foreach (var row in store.Rows(job.Id).Where(r => !r.RecoveryProtected && r.Move != MoveState.Pending &&
+            (onlyRow is null || r.Id == onlyRow)))
         {
             var history = new Stack<MoveJournal>();
             foreach (var move in store.Moves(row.Id).Reverse())
@@ -204,6 +207,29 @@ internal sealed class LockedFile : IDisposable
         catch { handle.Dispose(); throw; }
     }
 
+    // Resolve aliases of an existing endpoint, or resolve its parent when the reserved name is vacant.
+    internal static string? ResolvePath(string path)
+    {
+        if (FinalName(path) is { } existing) return existing;
+        string? parent = Path.GetDirectoryName(path);
+        return parent is not null && FinalName(parent) is { } resolved
+            ? Path.Combine(resolved, Path.GetFileName(path)) : null;
+
+        static string? FinalName(string path)
+        {
+            using var handle = CreateFileW(Extended(path), 0, 7, 0, 3, 0x02000000, 0);
+            if (handle.IsInvalid) return null;
+            var buffer = new StringBuilder(512);
+            uint length = GetFinalPathNameByHandleW(handle, buffer, (uint)buffer.Capacity, 0);
+            if (length >= buffer.Capacity && length < 32768)
+            {
+                buffer.EnsureCapacity((int)length + 1);
+                length = GetFinalPathNameByHandleW(handle, buffer, (uint)buffer.Capacity, 0);
+            }
+            return length > 0 && length < buffer.Capacity ? buffer.ToString() : null;
+        }
+    }
+
     public string Hash()
     {
         stream.Position = 0;
@@ -241,6 +267,8 @@ internal sealed class LockedFile : IDisposable
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true, ExactSpelling = true)]
     private static extern SafeFileHandle CreateFileW(string path, uint access, uint share, nint security,
         uint disposition, uint flags, nint template);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true, ExactSpelling = true)]
+    private static extern uint GetFinalPathNameByHandleW(SafeFileHandle handle, StringBuilder path, uint length, uint flags);
     [DllImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool GetFileInformationByHandle(SafeFileHandle handle, out FileInformation info);

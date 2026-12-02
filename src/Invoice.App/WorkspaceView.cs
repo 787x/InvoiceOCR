@@ -70,7 +70,7 @@ public sealed class WorkspaceView : INotifyPropertyChanged
             $"重复 {Count(ValidationState.DuplicateFile) + Count(ValidationState.DuplicateInvoice)}   " +
             $"失败／失效 {Label("读取或解析失败") + Count(ValidationState.Stale)}   " +
             $"已重命名 {rows.Count(r => r.Move == MoveState.Renamed && r.NameAdvice.Length == 0)}   " +
-            $"文件名需处理 {rows.Count(r => r.NameAdvice.Length > 0)}   文件操作异常 {rows.Count(r => r.Move is MoveState.Pending or MoveState.Failed)}";
+            $"文件名需处理 {rows.Count(r => r.NameAdvice.Length > 0)}   文件操作异常 {rows.Count(r => r.FileOperationPending || r.Move == MoveState.Failed)}";
         Refresh();
     }
     public void Busy(bool busy, bool canPause = false)
@@ -100,6 +100,14 @@ public sealed class WorkspaceView : INotifyPropertyChanged
     {
         Activity = message;
         PropertyChanged?.Invoke(this, new(nameof(Activity)));
+    }
+
+    public void ShowBatchOutcome(IReadOnlyList<string> warnings)
+    {
+        string message = Job?.Finished != true ? "任务尚未完成，请继续整理并重新核对。" :
+            Rows.Any(row => row.Move == MoveState.Failed || row.FileOperationPending) ? "扫描结束，请处理文件操作失败或待恢复的记录。" :
+            warnings.Count > 0 ? "扫描结束，请查看提示。" : "处理完成，可复核、导出或重命名。";
+        Status(string.Join(" ", warnings.Prepend(message)));
     }
     public void ShowPage(ImageSource? image, string message, int index, int count)
     {

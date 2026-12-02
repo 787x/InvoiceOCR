@@ -104,6 +104,78 @@ public class NativeParsingTests
     }
 
     [Theory]
+    [InlineData("/1")]
+    [InlineData("＠1")]
+    [InlineData("附")]
+    public void IllegalAttachedSuffixIsPreservedAndInvalidatesTheFullField(string suffix)
+    {
+        var parser = new NativeRecognizer(new Pdfium());
+        var buyer = parser.Recognize(PdfFixture.Invoice(buyer: PdfFixture.Buyer + suffix), default);
+        Assert.Equal(RecognitionState.Review, buyer.State);
+        Assert.Null(buyer.Fields.BuyerTaxId);
+        Assert.Contains(buyer.Evidence, item => item.Field == "购买方税号" && item.Raw == PdfFixture.Buyer + suffix);
+
+        var number = parser.Recognize(PdfFixture.Invoice(numberSuffix: suffix), default);
+        Assert.Equal(RecognitionState.Review, number.State);
+        Assert.Null(number.Fields.InvoiceNumber);
+        Assert.Contains(number.Evidence, item => item.Field == "发票号码" && item.Raw == PdfFixture.Number(123) + suffix);
+
+        var amount = parser.Recognize(PdfFixture.Invoice(total: "68.90" + suffix), default);
+        Assert.Equal(RecognitionState.Review, amount.State);
+        Assert.Null(amount.Fields.TotalAmount);
+        Assert.Contains(amount.Evidence, item => item.Field == "价税合计（小写）" && item.Raw == "￥68.90" + suffix);
+    }
+
+    [Fact]
+    public void IndependentDigitsAfterASpacingBreakAreNotPartOfTheAmount()
+    {
+        var result = new NativeRecognizer(new Pdfium()).Recognize(PdfFixture.Invoice(neighboringAmount: true), default);
+        Assert.Equal(RecognitionState.Native, result.State);
+        Assert.Equal(68.90m, result.Fields.TotalAmount);
+    }
+
+    [Fact]
+    public void LowPunctuationFromASeparateTextObjectStillBelongsToTheNumber()
+    {
+        var result = new NativeRecognizer(new Pdfium()).Recognize(
+            PdfFixture.Invoice(numberSuffix: "_", separateNumberSuffix: true), default);
+        Assert.Equal(RecognitionState.Review, result.State);
+        Assert.Null(result.Fields.InvoiceNumber);
+        Assert.Contains(result.Evidence, item => item.Field == "发票号码" && item.Raw == PdfFixture.Number(123) + "_");
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(90)]
+    [InlineData(180)]
+    [InlineData(270)]
+    public void PdfiumVisibleBoundsRejectClippedNumbersInUnrotatedPageCoordinates(int rotation)
+    {
+        var pdf = new Pdfium();
+        var parser = new NativeRecognizer(pdf);
+        var visible = PdfFixture.Invoice(rotation: rotation, cropBox: "5 12 720 392");
+        Assert.Equal(new PageBounds(5, 12, 720, 392), pdf.Read(visible, default).FirstPage.VisibleBounds);
+        Assert.Equal(RecognitionState.Native, parser.Recognize(visible, default).State);
+
+        var clipped = PdfFixture.Invoice(rotation: rotation, cropBox: "5 12 515 392");
+        var result = parser.Recognize(clipped, default);
+        Assert.Equal(RecognitionState.Review, result.State);
+        Assert.Null(result.Fields.InvoiceNumber);
+        Assert.False(result.HasConfirmed(ConfirmedFields.Identity));
+        Assert.Contains(result.Reasons, reason => reason.Contains("发票号码") && reason.Contains("裁切"));
+    }
+
+    [Fact]
+    public void FullyOffPageAmountDoesNotBecomeConfirmedEvidence()
+    {
+        var result = new NativeRecognizer(new Pdfium()).Recognize(PdfFixture.Invoice(cropBox: "5 100 720 392"), default);
+        Assert.Equal(RecognitionState.Review, result.State);
+        Assert.Null(result.Fields.TotalAmount);
+        Assert.False(result.HasConfirmed(ConfirmedFields.Amount));
+        Assert.Contains(result.Reasons, reason => reason.Contains("价税合计") && reason.Contains("可见范围"));
+    }
+
+    [Theory]
     [InlineData("91300000123456789", null)]
     [InlineData(" ９１３０００００１２３４５６７８９ｚ ", PdfFixture.Buyer)]
     [InlineData("123456789012345", "123456789012345")]

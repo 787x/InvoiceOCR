@@ -80,8 +80,13 @@ public sealed class Store : IDisposable
             WHERE job_id=$a;
             """, job.Id, (int)ValidationState.AwaitingScan, "待本轮重新核对。");
     });
-    public IReadOnlyList<InvoiceRow> Rows(long job) =>
-        Query<InvoiceRow>("SELECT data FROM rows WHERE job_id=$a ORDER BY id;", job);
+    public IReadOnlyList<InvoiceRow> Rows(long job)
+    {
+        var rows = Query<InvoiceRow>("SELECT data FROM rows WHERE job_id=$a ORDER BY id;", job);
+        var protectedPaths = PendingFilePaths();
+        return protectedPaths.Count == 0 ? rows : rows.Select(row =>
+            row with { RecoveryProtected = IsProtectedPath(protectedPaths, row.CurrentPath) }).ToArray();
+    }
     public InvoiceRow GetRow(long id) => Query<InvoiceRow>("SELECT data FROM rows WHERE id=$a;", id).Single();
     public InvoiceRow AddRow(long job, string path)
     {
@@ -108,6 +113,9 @@ public sealed class Store : IDisposable
             MoveState.Pending, "已记录，等待文件操作结果。", DateTimeOffset.Now);
         Atomic(() =>
         {
+            var protectedPaths = PendingFilePaths();
+            if (IsProtectedPath(protectedPaths, move.From) || IsProtectedPath(protectedPaths, move.To))
+                throw new IOException("源路径或目标路径涉及尚待恢复的文件操作。");
             Execute("INSERT INTO moves(row_id,data,pending) VALUES($a,'',1);", row.Id);
             move = move with { Id = LastId() };
             SaveMove(move);
@@ -121,6 +129,28 @@ public sealed class Store : IDisposable
             move.State == MoveState.Pending ? 1 : 0, move.Id);
     public IReadOnlyList<MoveJournal> PendingMoves() =>
         Query<MoveJournal>("SELECT data FROM moves WHERE pending=1 ORDER BY id;");
+    internal HashSet<string> PendingFilePaths()
+    {
+        var paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var path in PendingMoves().SelectMany(move => new[] { move.From, move.To }))
+        {
+            paths.Add(RecoveryPath(path));
+            if (LockedFile.ResolvePath(path) is { } resolved) paths.Add(RecoveryPath(resolved));
+        }
+        return paths;
+    }
+
+    internal static bool IsProtectedPath(HashSet<string> protectedPaths, string path) => protectedPaths.Count != 0 &&
+        (protectedPaths.Contains(RecoveryPath(path)) ||
+         LockedFile.ResolvePath(path) is { } resolved && protectedPaths.Contains(RecoveryPath(resolved)));
+
+    private static string RecoveryPath(string path)
+    {
+        path = Path.GetFullPath(path);
+        if (path.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase)) return @"\\" + path[8..];
+        if (path.StartsWith(@"\\?\", StringComparison.Ordinal) && Path.IsPathFullyQualified(path[4..])) return path[4..];
+        return path;
+    }
     public IReadOnlyList<MoveJournal> Moves(long row) =>
         Query<MoveJournal>("SELECT data FROM moves WHERE row_id=$a ORDER BY id DESC;", row);
     public IReadOnlyList<MoveJournal> JobMoves(long job) =>

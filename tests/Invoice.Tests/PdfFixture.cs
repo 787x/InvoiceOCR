@@ -14,11 +14,13 @@ internal static class PdfFixture
         string net = "65.00", string tax = "3.90", bool missingDate = false, bool ambiguous = false,
         bool hidden = false, int rotation = 0, int pages = 1, string seller = Seller,
         bool reversed = true, bool badTransfer = false, string date = "2026年12月1日",
-        int numberSpaces = 0, int totalSpaces = 0, int dateSpaces = 0, string? unrelatedBuyerText = null)
+        int numberSpaces = 0, int totalSpaces = 0, int dateSpaces = 0, string? unrelatedBuyerText = null,
+        string numberSuffix = "", string? cropBox = null, bool neighboringAmount = false, bool separateNumberSuffix = false)
     {
         var text = new List<string>();
         Add(190, 365, "电子发票（普通发票）", 15);
-        Add(386, 348, "发票号码：" + new string(' ', numberSpaces) + Number(number));
+        Add(386, 348, "发票号码：" + new string(' ', numberSpaces) + Number(number) + (separateNumberSuffix ? "" : numberSuffix));
+        if (separateNumberSuffix) Add(636, 348, numberSuffix);
         if (!missingDate) Add(386, 327, "开票日期：" + new string(' ', dateSpaces) + date);
         Add(15, 306, "购");
         Add(15, 294, "买");
@@ -34,11 +36,12 @@ internal static class PdfFixture
         Add(520, 112, "￥" + tax);
         Add(55, 85, "价税合计（大写）");
         Add(385, 85, "（小写）" + new string(' ', totalSpaces) + "￥" + (badTransfer ? total + "X" : total));
+        if (neighboringAmount) Add(580, 85, "123.45");
         Add(60, 48, "订单号：" + Number(number + 1) + " 2020年1月2日");
         if (ambiguous) Add(386, 311, "开票日期：2024年1月2日");
         if (hidden) Add(386, 25, "不可见内容", mode: 3);
         if (reversed) text.Reverse();
-        return Create(string.Join("\n", text), rotation, pages);
+        return Create(string.Join("\n", text), rotation, pages, cropBox);
 
         void Add(int x, int y, string value, int size = 10, int mode = 0)
         {
@@ -49,7 +52,7 @@ internal static class PdfFixture
 
     public static byte[] Empty() => Create("10 10 200 100 re S");
 
-    private static byte[] Create(string body, int rotation = 0, int pages = 1)
+    private static byte[] Create(string body, int rotation = 0, int pages = 1, string? cropBox = null)
     {
         const int pageStart = 6;
         var children = string.Join(" ", Enumerable.Range(pageStart, pages).Select(x => $"{x} 0 R"));
@@ -63,6 +66,7 @@ internal static class PdfFixture
         };
         for (int i = 0; i < pages; i++)
             objects.Add($"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 740 405] /Rotate {rotation} "
+                + (cropBox is null ? "" : $"/CropBox [{cropBox}] ")
                 + "/Resources << /Font << /F1 3 0 R >> >> /Contents 5 0 R >>");
         var pdf = new StringBuilder("%PDF-1.7\n");
         var offsets = new List<int>();

@@ -6,8 +6,15 @@ namespace Invoice.Core;
 public record Glyph(string Text, double Left, double Bottom, double Right, double Top, bool Suspicious = false)
 {
     public double CenterY => (Bottom + Top) / 2;
+    internal double? Baseline { get; init; }
 }
-public record PdfPage(double Width, double Height, int Rotation, IReadOnlyList<Glyph> Glyphs);
+public readonly record struct PageBounds(double Left, double Bottom, double Right, double Top)
+{
+    public double Width => Right - Left;
+    public double Height => Top - Bottom;
+    public bool IsValid => double.IsFinite(Width) && double.IsFinite(Height) && Width > 0 && Height > 0;
+}
+public record PdfPage(double Width, double Height, int Rotation, IReadOnlyList<Glyph> Glyphs, PageBounds? VisibleBounds = null);
 public record PageImage(int Width, int Height, int PageCount, byte[] Bgra);
 public interface IPdfPageRenderer
 {
@@ -58,7 +65,11 @@ public sealed class Pdfium : IPdfPageRenderer
                     (renderMode is 0 or 4 && transparentFill) || (renderMode is 1 or 5 && transparentStroke) ||
                     (renderMode is 2 or 6 && transparentFill && transparentStroke);
                 if (Native.FPDFText_GetCharBox(text.Handle, i, out var left, out var right, out var bottom, out var top) != 0)
-                    glyphs.Add(new(value, left, bottom, right, top, suspicious));
+                    glyphs.Add(new Glyph(value, left, bottom, right, top, suspicious)
+                    {
+                        Baseline = Native.FPDFText_GetCharOrigin(text.Handle, i, out _, out var baseline) != 0 &&
+                            double.IsFinite(baseline) ? baseline : null
+                    });
                 else if (suspicious)
                     glyphs.Add(new(value, 0, 0, 0, 0, true));
             }
@@ -66,7 +77,11 @@ public sealed class Pdfium : IPdfPageRenderer
             // Character boxes are in unrotated page coordinates. PDFium applies /Rotate for rendering.
             var width = Native.FPDF_GetPageWidthF(page.Handle);
             var height = Native.FPDF_GetPageHeightF(page.Handle);
-            return (count, rotation % 2 == 0 ? new(width, height, rotation, glyphs) : new(height, width, rotation, glyphs));
+            // PDFium supplies the MediaBox/CropBox intersection in the same page space as character boxes.
+            PageBounds? bounds = Native.FPDF_GetPageBoundingBox(page.Handle, out var box) != 0
+                ? new(box.Left, box.Bottom, box.Right, box.Top) : null;
+            return (count, rotation % 2 == 0 ? new(width, height, rotation, glyphs, bounds) :
+                new(height, width, rotation, glyphs, bounds));
         }
     }
 
@@ -148,6 +163,7 @@ public sealed class Pdfium : IPdfPageRenderer
         [DllImport(Dll)] internal static extern int FPDFPage_GetRotation(nint page);
         [DllImport(Dll)] internal static extern float FPDF_GetPageWidthF(nint page);
         [DllImport(Dll)] internal static extern float FPDF_GetPageHeightF(nint page);
+        [DllImport(Dll)] internal static extern int FPDF_GetPageBoundingBox(nint page, out NativeRect rect);
         [DllImport(Dll)] internal static extern nint FPDFText_LoadPage(nint page);
         [DllImport(Dll)] internal static extern void FPDFText_ClosePage(nint text);
         [DllImport(Dll)] internal static extern int FPDFText_CountChars(nint text);
@@ -159,11 +175,18 @@ public sealed class Pdfium : IPdfPageRenderer
         [DllImport(Dll)] internal static extern int FPDFText_GetFillColor(nint text, int index, out uint r, out uint g, out uint b, out uint a);
         [DllImport(Dll)] internal static extern int FPDFText_GetStrokeColor(nint text, int index, out uint r, out uint g, out uint b, out uint a);
         [DllImport(Dll)] internal static extern int FPDFText_GetCharBox(nint text, int index, out double left, out double right, out double bottom, out double top);
+        [DllImport(Dll)] internal static extern int FPDFText_GetCharOrigin(nint text, int index, out double x, out double y);
         [DllImport(Dll)] internal static extern nint FPDFBitmap_Create(int width, int height, int alpha);
         [DllImport(Dll)] internal static extern void FPDFBitmap_FillRect(nint bitmap, int x, int y, int width, int height, uint color);
         [DllImport(Dll)] internal static extern int FPDFBitmap_GetStride(nint bitmap);
         [DllImport(Dll)] internal static extern nint FPDFBitmap_GetBuffer(nint bitmap);
         [DllImport(Dll)] internal static extern void FPDFBitmap_Destroy(nint bitmap);
         [DllImport(Dll)] internal static extern void FPDF_RenderPageBitmap(nint bitmap, nint page, int x, int y, int width, int height, int rotate, int flags);
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativeRect
+    {
+        public float Left, Top, Right, Bottom;
     }
 }

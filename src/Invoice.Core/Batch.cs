@@ -17,6 +17,7 @@ public sealed class Batch(Store store, IInvoiceRecognizer recognizer)
         store.BeginScan(job);
         var paths = new List<string>();
         var warnings = new List<string>();
+        var protectedPaths = store.PendingFilePaths();
         var known = store.Rows(job.Id).GroupBy(r => r.CurrentPath, StringComparer.Ordinal)
             .ToDictionary(g => g.Key, g => g.OrderByDescending(r => r.Id).First(), StringComparer.Ordinal);
         try
@@ -30,9 +31,16 @@ public sealed class Batch(Store store, IInvoiceRecognizer recognizer)
             });
             var seen = new HashSet<long>();
             int processed = 0;
+            int protectedCount = 0;
             foreach (string path in paths)
             {
                 token.ThrowIfCancellationRequested();
+                if (Store.IsProtectedPath(protectedPaths, path))
+                {
+                    protectedCount++;
+                    progress?.Report(new(++processed, paths.Count, "跳过待恢复路径"));
+                    continue;
+                }
                 var row = known.GetValueOrDefault(path) ?? store.AddRow(job.Id, path);
                 seen.Add(row.Id);
                 if (row.Move == MoveState.Pending)
@@ -43,9 +51,11 @@ public sealed class Batch(Store store, IInvoiceRecognizer recognizer)
                 store.SaveRow(Process(row, token) with { Validation = ValidationState.Pending, ReadAt = DateTimeOffset.Now });
                 progress?.Report(new(++processed, paths.Count, row.Name));
             }
+            if (protectedCount > 0)
+                warnings.Add($"已跳过涉及待恢复文件操作的 {protectedCount} 个路径。");
             store.Atomic(() =>
             {
-                foreach (var row in known.Values.Where(r => !seen.Contains(r.Id) && r.Move != MoveState.Pending))
+                foreach (var row in known.Values.Where(r => !seen.Contains(r.Id) && !r.RecoveryProtected && r.Move != MoveState.Pending))
                     MarkStale(row, "当前文件未找到或所在目录无法扫描。");
                 Validate(job);
                 job = job with { Finished = true };
@@ -141,6 +151,7 @@ public sealed class Batch(Store store, IInvoiceRecognizer recognizer)
         job = store.GetJob(job.Id);
         var row = store.GetRow(id);
         if (row.JobId != job.Id || row.Hash is null || row.Move == MoveState.Pending ||
+            Store.IsProtectedPath(store.PendingFilePaths(), row.CurrentPath) ||
             row.Validation is ValidationState.Stale or ValidationState.AwaitingScan ||
             row.Automatic?.Cardinality == Cardinality.Multiple)
             throw new InvalidOperationException("当前文件无法确认是一张有效的独立发票。");
@@ -173,7 +184,8 @@ public sealed class Batch(Store store, IInvoiceRecognizer recognizer)
             throw new InvalidOperationException(Normalize.TargetTaxIdHint);
         var all = store.Rows(job.Id);
         var changed = new List<(InvoiceRow Row, string Error)>();
-        foreach (var row in all.Where(r => r.Hash is not null && r.Validation != ValidationState.Stale && r.Move != MoveState.Pending))
+        foreach (var row in all.Where(r => !r.RecoveryProtected && r.Hash is not null && r.Validation != ValidationState.Stale &&
+            r.Move != MoveState.Pending))
         {
             if (Path.GetExtension(row.CurrentPath).Equals(".pdf", StringComparison.OrdinalIgnoreCase) &&
                 row.Automatic?.Version != recognizer.Version)

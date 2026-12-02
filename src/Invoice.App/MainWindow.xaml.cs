@@ -149,8 +149,7 @@ public partial class MainWindow : Window
                 return result;
             });
             await Reload(id, loadSettings: true);
-            view.Status(outcome.Warnings.Count > 0 ? string.Join(" ", outcome.Warnings) :
-                outcome.Job.Finished ? "处理完成，可复核、导出或重命名。" : "任务已暂停。");
+            view.ShowBatchOutcome(outcome.Warnings);
         }, canPause: true, reloadId: () => id);
         batchCancellation = null;
     }
@@ -205,7 +204,7 @@ public partial class MainWindow : Window
                 7 => row.Validation == ValidationState.Stale,
                 8 => row.Move == MoveState.Renamed && row.NameAdvice.Length == 0,
                 9 => row.Move == MoveState.Failed,
-                10 => row.Move == MoveState.Pending,
+                10 => row.FileOperationPending,
                 11 => row.Export == ExportState.Outdated,
                 12 => row.Validation == ValidationState.AwaitingScan || row.Automatic is null,
                 13 => row.NameAdvice.Length > 0,
@@ -263,7 +262,7 @@ public partial class MainWindow : Window
     private async void OnReview(object sender, RoutedEventArgs e)
     {
         if (view.Selected is not { } row || view.Job is not { } job) return;
-        if (row.Hash is null || row.Move == MoveState.Pending ||
+        if (row.Hash is null || row.FileOperationPending ||
             row.Validation is ValidationState.Stale or ValidationState.AwaitingScan ||
             row.Automatic?.Cardinality == Cardinality.Multiple)
         {

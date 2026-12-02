@@ -40,10 +40,13 @@ public record InvoiceRow(long Id, long JobId, string OriginalPath, string Curren
     MoveState Move, ExportState Export, string FileMessage, long? DuplicateContentOf = null, DateTimeOffset? ReadAt = null)
 {
     [JsonIgnore] public Fields Fields => Review?.Fields ?? Automatic?.Fields ?? new();
-    [JsonIgnore] public bool IsQualified => Validation == ValidationState.Qualified && Move != MoveState.Pending && Hash is not null;
+    [JsonIgnore] internal bool RecoveryProtected { get; init; }
+    [JsonIgnore] public bool FileOperationPending => RecoveryProtected || Move == MoveState.Pending;
+    [JsonIgnore] public bool IsQualified => !FileOperationPending && Validation == ValidationState.Qualified && Hash is not null;
     [JsonIgnore] public bool IsAtRenamedPath => !StringComparer.OrdinalIgnoreCase.Equals(OriginalPath, CurrentPath);
     [JsonIgnore] public string NameAdvice => !IsAtRenamedPath ? "" : Validation switch
     {
+        _ when RecoveryProtected => "待恢复后核对文件名",
         ValidationState.AwaitingScan or ValidationState.Stale => "文件名待重新核对",
         _ when Move == MoveState.Pending => "待恢复后核对文件名",
         _ when !IsQualified => "请撤销改名或人工核对",
@@ -51,10 +54,10 @@ public record InvoiceRow(long Id, long JobId, string OriginalPath, string Curren
         _ => ""
     };
     public bool HasConfirmed(ConfirmedFields field) =>
-        Validation is not (ValidationState.AwaitingScan or ValidationState.Stale) && Move != MoveState.Pending && Hash is not null &&
+        !FileOperationPending && Validation is not (ValidationState.AwaitingScan or ValidationState.Stale) && Hash is not null &&
         Automatic?.Cardinality != Cardinality.Multiple && (Review is not null || Automatic?.HasConfirmed(field) == true);
     [JsonIgnore] public string Name => Path.GetFileName(OriginalPath);
-    [JsonIgnore] public string Status => Validation switch
+    [JsonIgnore] public string Status => RecoveryProtected ? "文件操作待恢复" : Validation switch
     {
         ValidationState.Qualified => Review is null ? "原生解析通过" : "人工复核通过",
         ValidationState.TaxMismatch => "购买方税号不匹配",
@@ -72,7 +75,7 @@ public record InvoiceRow(long Id, long JobId, string OriginalPath, string Curren
         }
     };
     [JsonIgnore] public string Source => Review is not null ? "人工复核" : Automatic?.Source ?? "";
-    [JsonIgnore] public string MoveLabel => NameAdvice.Length > 0 && Move != MoveState.Pending ? NameAdvice : Move switch
+    [JsonIgnore] public string MoveLabel => RecoveryProtected ? "待恢复" : NameAdvice.Length > 0 && Move != MoveState.Pending ? NameAdvice : Move switch
     {
         MoveState.Pending => "待恢复", MoveState.Renamed => "已重命名",
         MoveState.Failed => "操作失败", MoveState.Undone => "已撤销", _ => ""
@@ -160,7 +163,7 @@ public static class InvoiceRules
         var result = rows.Select(row =>
         {
             long? first = null;
-            if (row is { Hash: { } hash, Validation: not (ValidationState.Stale or ValidationState.AwaitingScan) } &&
+            if (row is { RecoveryProtected: false, Hash: { } hash, Validation: not (ValidationState.Stale or ValidationState.AwaitingScan) } &&
                 row.Move != MoveState.Pending)
             {
                 if (seen.TryGetValue(hash, out var id)) first = id;
@@ -213,7 +216,7 @@ public static class InvoiceRules
 
     private static InvoiceRow Check(InvoiceRow row, string target)
     {
-        if (row.Validation is ValidationState.Stale or ValidationState.AwaitingScan)
+        if (row.RecoveryProtected || row.Validation is ValidationState.Stale or ValidationState.AwaitingScan)
             return row;
         if (row.Move == MoveState.Pending)
             return row with { Validation = ValidationState.Pending, Message = "请先恢复文件操作，再重新扫描核对。" };

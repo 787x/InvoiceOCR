@@ -52,7 +52,7 @@ public sealed class ExcelExport(Store store)
                 {
                     if (!row.IsQualified)
                     {
-                        string category = row.Move == MoveState.Pending ? "识别异常" : row.Validation switch
+                        string category = row.FileOperationPending ? "识别异常" : row.Validation switch
                         {
                             ValidationState.TaxMismatch => "税号异常",
                             ValidationState.DuplicateFile or ValidationState.DuplicateInvoice or ValidationState.Conflict => "重复发票",
@@ -88,10 +88,13 @@ public sealed class ExcelExport(Store store)
                 stream.Flush(flushToDisk: true);
             }
             beforePublish?.Invoke();
-            File.Move(temporary, destination, overwrite: false);
-            created = false;
             store.Atomic(() =>
             {
+                var protectedPaths = store.PendingFilePaths();
+                if (rows.Any(row => row.IsQualified && Store.IsProtectedPath(protectedPaths, row.CurrentPath)))
+                    throw new IOException("汇总中有文件刚进入待恢复状态，请重新导出。");
+                File.Move(temporary, destination, overwrite: false);
+                created = false;
                 foreach (var row in rows) store.SaveRow(row with { Export = ExportState.Exported });
                 store.SaveExport(new(job.Id, destination, DateTimeOffset.Now, "已导出", ""));
             });
@@ -109,7 +112,7 @@ public sealed class ExcelExport(Store store)
     }
 
     private static string Reason(InvoiceRow row) =>
-        string.Join(" ", new[] { row.Message, row.NameAdvice, row.FileMessage,
+        string.Join(" ", new[] { row.RecoveryProtected ? "此路径涉及尚待恢复的文件操作。" : row.Message, row.NameAdvice, row.FileMessage,
             row.DuplicateContentOf is long first ? $"文件内容与任务内记录 #{first} 相同。" : "" }
             .Where(s => !string.IsNullOrWhiteSpace(s)));
 
