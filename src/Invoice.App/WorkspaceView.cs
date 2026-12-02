@@ -51,18 +51,26 @@ public sealed class WorkspaceView : INotifyPropertyChanged
     {
         Job = job;
         Rows = rows;
-        if (job is null) { Refresh(); return; }
+        if (job is null)
+        {
+            BriefSummary = "选择文件夹并输入要核对的税号，开始整理。";
+            Summary = "";
+            Refresh();
+            return;
+        }
         int Count(ValidationState state) => rows.Count(r => r.Validation == state);
         int Label(string status) => rows.Count(r => r.Status == status);
-        var qualified = rows.Where(r => r.Validation == ValidationState.Qualified && r.Move != MoveState.Pending).ToArray();
+        var qualified = rows.Where(r => r.IsQualified).ToArray();
         var total = Normalize.Money(qualified.Sum(r => r.Fields.TotalAmount!.Value));
         BriefSummary = rows.Count == 0 ? (job.Finished ? "此任务没有找到支持的发票文件。" : "任务尚未完成，可以继续整理。") :
-            $"共 {rows.Count} 份    合格 {qualified.Length} 份（¥{total}）    未纳入汇总 {rows.Count - qualified.Length} 份";
+            job.Finished ? $"共 {rows.Count} 份    合格 {qualified.Length} 份（¥{total}）    未纳入汇总 {rows.Count - qualified.Length} 份" :
+            $"本轮已核对合格 {qualified.Length} 份（¥{total}），待核对历史记录 {Count(ValidationState.AwaitingScan)} 份。任务完成后可导出。";
         Summary = $"任务税号 {job.Settings.BuyerTaxId}    税号异常 {Count(ValidationState.TaxMismatch)}   " +
             $"待 OCR {Label("待 OCR")}   待复核 {Label("待人工复核") + Count(ValidationState.Conflict)}   " +
             $"重复 {Count(ValidationState.DuplicateFile) + Count(ValidationState.DuplicateInvoice)}   " +
             $"失败／失效 {Label("读取或解析失败") + Count(ValidationState.Stale)}   " +
-            $"已重命名 {rows.Count(r => r.Move == MoveState.Renamed)}   文件操作异常 {rows.Count(r => r.Move is MoveState.Pending or MoveState.Failed)}";
+            $"已重命名 {rows.Count(r => r.Move == MoveState.Renamed && r.NameAdvice.Length == 0)}   " +
+            $"文件名需处理 {rows.Count(r => r.NameAdvice.Length > 0)}   文件操作异常 {rows.Count(r => r.Move is MoveState.Pending or MoveState.Failed)}";
         Refresh();
     }
     public void Busy(bool busy, bool canPause = false)
@@ -115,7 +123,8 @@ public sealed class WorkspaceView : INotifyPropertyChanged
             $"不含税金额  {Money(f.NetAmount)}    税额  {Money(f.TaxAmount)}",
             $"价税合计大写  {f.UpperTotal ?? "未提取"}"
         };
-        if (row.Move != MoveState.None) entries.Add($"文件操作  {row.MoveLabel}  {row.FileMessage}");
+        if (row.NameAdvice.Length > 0) entries.Add($"当前文件名  {row.NameAdvice}");
+        if (row.Move != MoveState.None) entries.Add($"上次文件操作  {row.FileMessage}");
         if (row.DuplicateContentOf is long first) entries.Add($"文件内容与任务内记录 #{first} 相同。");
         if (row.Export != ExportState.None) entries.Add($"Excel  {row.ExportLabel}");
         if (row.Review is { } review) entries.Add($"人工复核  {review.Time:yyyy-MM-dd HH:mm}  {review.Note}");

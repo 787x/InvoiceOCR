@@ -16,7 +16,7 @@ public partial class MainWindow : Window
     private readonly WorkspaceView view = new();
     private readonly Pdfium pdf = new();
     private static readonly string[] StatusChoices = ["全部状态", "合格", "购买方税号不匹配", "待 OCR", "待人工复核", "重复／冲突",
-        "读取或解析失败", "文件状态已变化", "已重命名", "文件操作失败", "文件操作待恢复", "Excel 需重新导出", "待处理"];
+        "读取或解析失败", "文件状态已变化", "已重命名", "文件操作失败", "文件操作待恢复", "Excel 需重新导出", "待处理", "文件名需处理"];
     private CancellationTokenSource? batchCancellation;
     private CancellationTokenSource? previewCancellation;
     private Preferences preferences = new();
@@ -51,8 +51,6 @@ public partial class MainWindow : Window
             App.Rendering(preferences.SoftwareRendering);
             SwitchLayout(preferences.ClassicLayout);
             await Reload(null, useLatest: true, loadSettings: true);
-            TaxBox.Text = preferences.BuyerTaxId;
-            IncludeChildren.IsChecked = preferences.Recursive;
             view.Status(view.Job is { Finished: false } ? "上次任务尚未完成，可以继续整理。" : "");
         });
     }
@@ -70,19 +68,30 @@ public partial class MainWindow : Window
         previewCancellation?.Cancel();
     }
 
-    private void OnFolder(object sender, RoutedEventArgs e)
+    private async void OnFolder(object sender, RoutedEventArgs e)
     {
         var dialog = new OpenFolderDialog { Title = "选择包含发票的文件夹", InitialDirectory = FolderBox.Text };
-        if (dialog.ShowDialog(this) == true) FolderBox.Text = dialog.FolderName;
+        if (dialog.ShowDialog(this) != true) return;
+        if (view.Job is null)
+        {
+            FolderBox.Text = dialog.FolderName;
+            return;
+        }
+        await Operation("正在准备新任务…", async () =>
+        {
+            await Reload(null, loadSettings: true);
+            FolderBox.Text = dialog.FolderName;
+            view.Status("已载入新任务默认设置。历史任务可从任务列表重新打开。");
+        });
     }
 
     private async void OnStart(object sender, RoutedEventArgs e)
     {
         string folder = FolderBox.Text;
-        string? tax = Normalize.TaxId(TaxBox.Text);
-        if (!Path.IsPathFullyQualified(folder) || tax is null) { Notice("请选择有效文件夹并输入目标购买方税号。"); return; }
-        preferences = preferences with { BuyerTaxId = tax, Recursive = IncludeChildren.IsChecked == true };
-        var settings = new JobSettings(tax, preferences.Recursive, preferences.AutoRename, preferences.OutputDirectory);
+        string? tax = Normalize.TargetTaxId(TaxBox.Text);
+        if (!Path.IsPathFullyQualified(folder)) { Notice("请选择有效文件夹。"); return; }
+        if (tax is null) { Notice(Normalize.TargetTaxIdHint); return; }
+        var settings = new JobSettings(tax, IncludeChildren.IsChecked == true, preferences.AutoRename, preferences.OutputDirectory);
         await RunBatch(null, folder, settings);
     }
 
@@ -106,11 +115,11 @@ public partial class MainWindow : Window
         IProgress<BatchProgress> progress = new Progress<BatchProgress>(view.Report);
         await Operation("正在准备任务…", async () =>
         {
+            view.Load(job is null ? null : job with { Finished = false }, []);
             var outcome = await WithStore(store =>
             {
                 var renaming = new Renaming(store);
                 renaming.Recover();
-                store.SavePreferences(preferences);
                 var active = job ?? store.AddJob(folder, settings);
                 id = active.Id;
                 var batch = new Batch(store, new NativeRecognizer(pdf));
@@ -127,7 +136,11 @@ public partial class MainWindow : Window
                 {
                     progress.Report(new(0, 0, "正在执行设定的自动重命名…"));
                     batch.CheckCurrent(result.Job);
-                    try { renaming.Execute(result.Job, renaming.Plan(result.Job), cancellation.Token); }
+                    try
+                    {
+                        var initialPlan = renaming.Plan(result.Job, includePreviouslyRenamed: false);
+                        renaming.Execute(result.Job, initialPlan, cancellation.Token, includePreviouslyRenamed: false);
+                    }
                     catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
                     {
                         return new BatchResult(result.Job, [.. result.Warnings, "自动重命名已暂停，已完成的操作已保存。"]);
@@ -145,15 +158,13 @@ public partial class MainWindow : Window
     private async void OnTax(object sender, RoutedEventArgs e)
     {
         if (view.Job is not { } job) return;
-        string? tax = Normalize.TaxId(TaxBox.Text);
-        if (tax is null) { Notice("请输入有效的目标购买方税号。"); return; }
+        string? tax = Normalize.TargetTaxId(TaxBox.Text);
+        if (tax is null) { Notice(Normalize.TargetTaxIdHint); return; }
         await Operation("正在重新校验…", async () =>
         {
-            preferences = preferences with { BuyerTaxId = tax };
             await WithStore(store =>
             {
                 new Batch(store, new NativeRecognizer(pdf)).Revalidate(job, tax);
-                store.SavePreferences(preferences);
                 return true;
             });
             await Reload(job.Id, loadSettings: true);
@@ -185,18 +196,19 @@ public partial class MainWindow : Window
              row.Fields.BuyerTaxId?.Contains(query, StringComparison.OrdinalIgnoreCase) == true) &&
             category switch
             {
-                1 => row.Validation == ValidationState.Qualified && row.Move != MoveState.Pending,
+                1 => row.IsQualified,
                 2 => row.Validation == ValidationState.TaxMismatch,
                 3 => row.Status == "待 OCR",
                 4 => row.Status == "待人工复核",
                 5 => row.Validation is ValidationState.Conflict or ValidationState.DuplicateFile or ValidationState.DuplicateInvoice,
                 6 => row.Status == "读取或解析失败",
                 7 => row.Validation == ValidationState.Stale,
-                8 => row.Move == MoveState.Renamed,
+                8 => row.Move == MoveState.Renamed && row.NameAdvice.Length == 0,
                 9 => row.Move == MoveState.Failed,
                 10 => row.Move == MoveState.Pending,
                 11 => row.Export == ExportState.Outdated,
-                12 => row.Automatic is null,
+                12 => row.Validation == ValidationState.AwaitingScan || row.Automatic is null,
+                13 => row.NameAdvice.Length > 0,
                 _ => true
             };
     }
@@ -251,7 +263,8 @@ public partial class MainWindow : Window
     private async void OnReview(object sender, RoutedEventArgs e)
     {
         if (view.Selected is not { } row || view.Job is not { } job) return;
-        if (row.Hash is null || row.Move == MoveState.Pending || row.Validation == ValidationState.Stale ||
+        if (row.Hash is null || row.Move == MoveState.Pending ||
+            row.Validation is ValidationState.Stale or ValidationState.AwaitingScan ||
             row.Automatic?.Cardinality == Cardinality.Multiple)
         {
             Notice("当前文件不可确认。请检查文件状态；多张发票须先在其他工具中分开，再重新扫描。");
@@ -340,7 +353,7 @@ public partial class MainWindow : Window
 
     private async void OnSettings(object sender, RoutedEventArgs e)
     {
-        var dialog = new SettingsDialog(preferences with { BuyerTaxId = TaxBox.Text, Recursive = IncludeChildren.IsChecked == true }) { Owner = this };
+        var dialog = new SettingsDialog(preferences) { Owner = this };
         if (dialog.ShowDialog() != true) return;
         var chosen = dialog.Value;
         await Operation("正在保存设置…", async () =>
@@ -348,10 +361,13 @@ public partial class MainWindow : Window
             await WithStore(store => { store.SavePreferences(chosen); return true; });
             preferences = chosen;
             SwitchLayout(chosen.ClassicLayout);
-            TaxBox.Text = chosen.BuyerTaxId;
-            IncludeChildren.IsChecked = chosen.Recursive;
+            if (view.Job is null)
+            {
+                TaxBox.Text = chosen.BuyerTaxId;
+                IncludeChildren.IsChecked = chosen.Recursive;
+            }
             App.Rendering(chosen.SoftwareRendering);
-            view.Status("默认设置已保存。自动重命名和导出目录用于新任务。");
+            view.Status("新任务默认设置已保存。当前历史任务继续使用自己的设置。");
         });
     }
 
@@ -372,11 +388,11 @@ public partial class MainWindow : Window
             view.Load(saved.job, saved.rows);
             OnFilter(this, new RoutedEventArgs());
             ResultGrid.SelectedItem = saved.rows.FirstOrDefault(r => r.Id == selected) ?? ResultGrid.Items.OfType<InvoiceRow>().FirstOrDefault();
-            if (loadSettings && saved.job is { } job)
+            if (loadSettings)
             {
-                FolderBox.Text = job.Folder;
-                TaxBox.Text = job.Settings.BuyerTaxId;
-                IncludeChildren.IsChecked = job.Settings.Recursive;
+                FolderBox.Text = saved.job?.Folder ?? "";
+                TaxBox.Text = saved.job?.Settings.BuyerTaxId ?? preferences.BuyerTaxId;
+                IncludeChildren.IsChecked = saved.job?.Settings.Recursive ?? preferences.Recursive;
             }
         }
         finally { changingHistory = false; }

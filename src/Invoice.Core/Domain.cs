@@ -6,10 +6,12 @@ using System.Text.RegularExpressions;
 namespace Invoice.Core;
 
 public enum RecognitionState { Native, NeedsOcr, Review, Error }
-public enum ValidationState { Pending, Qualified, TaxMismatch, DuplicateFile, DuplicateInvoice, Conflict, Stale }
+public enum ValidationState { Pending, Qualified, TaxMismatch, DuplicateFile, DuplicateInvoice, Conflict, Stale, AwaitingScan }
 public enum MoveState { None, Pending, Renamed, Failed, Undone }
 public enum ExportState { None, Exported, Outdated }
 public enum Cardinality { Unknown, Single, Multiple }
+[Flags]
+public enum ConfirmedFields { None = 0, Identity = 1, Date = 2, Amount = 4, BuyerTaxId = 8 }
 
 public record Fields(
     string? InvoiceNumber = null, DateOnly? InvoiceDate = null, decimal? TotalAmount = null,
@@ -18,7 +20,10 @@ public record Fields(
 
 public record Evidence(string Field, int Page, double Left, double Bottom, double Right, double Top, string Raw);
 public record Recognition(RecognitionState State, string Source, string Version, Cardinality Cardinality,
-    Fields Fields, Evidence[] Evidence, string[] Reasons);
+    Fields Fields, Evidence[] Evidence, string[] Reasons, ConfirmedFields? Confirmed = null)
+{
+    public bool HasConfirmed(ConfirmedFields field) => Confirmed?.HasFlag(field) ?? State == RecognitionState.Native;
+}
 public record ManualReview(Fields Fields, DateTimeOffset Time, string Note, string? ContentHash = null);
 public interface IInvoiceRecognizer
 {
@@ -35,6 +40,19 @@ public record InvoiceRow(long Id, long JobId, string OriginalPath, string Curren
     MoveState Move, ExportState Export, string FileMessage, long? DuplicateContentOf = null, DateTimeOffset? ReadAt = null)
 {
     [JsonIgnore] public Fields Fields => Review?.Fields ?? Automatic?.Fields ?? new();
+    [JsonIgnore] public bool IsQualified => Validation == ValidationState.Qualified && Move != MoveState.Pending && Hash is not null;
+    [JsonIgnore] public bool IsAtRenamedPath => !StringComparer.OrdinalIgnoreCase.Equals(OriginalPath, CurrentPath);
+    [JsonIgnore] public string NameAdvice => !IsAtRenamedPath ? "" : Validation switch
+    {
+        ValidationState.AwaitingScan or ValidationState.Stale => "文件名待重新核对",
+        _ when Move == MoveState.Pending => "待恢复后核对文件名",
+        _ when !IsQualified => "请撤销改名或人工核对",
+        _ when Fields.TotalAmount is decimal amount && !Normalize.HasAmountName(CurrentPath, amount) => "需重新改名",
+        _ => ""
+    };
+    public bool HasConfirmed(ConfirmedFields field) =>
+        Validation is not (ValidationState.AwaitingScan or ValidationState.Stale) && Move != MoveState.Pending && Hash is not null &&
+        Automatic?.Cardinality != Cardinality.Multiple && (Review is not null || Automatic?.HasConfirmed(field) == true);
     [JsonIgnore] public string Name => Path.GetFileName(OriginalPath);
     [JsonIgnore] public string Status => Validation switch
     {
@@ -44,6 +62,7 @@ public record InvoiceRow(long Id, long JobId, string OriginalPath, string Curren
         ValidationState.DuplicateInvoice => "重复发票",
         ValidationState.Conflict => "重复发票字段冲突",
         ValidationState.Stale => "文件状态已变化",
+        ValidationState.AwaitingScan => "本轮待核对",
         _ => Automatic?.State switch
         {
             RecognitionState.NeedsOcr when Review is null => "待 OCR",
@@ -53,7 +72,7 @@ public record InvoiceRow(long Id, long JobId, string OriginalPath, string Curren
         }
     };
     [JsonIgnore] public string Source => Review is not null ? "人工复核" : Automatic?.Source ?? "";
-    [JsonIgnore] public string MoveLabel => Move switch
+    [JsonIgnore] public string MoveLabel => NameAdvice.Length > 0 && Move != MoveState.Pending ? NameAdvice : Move switch
     {
         MoveState.Pending => "待恢复", MoveState.Renamed => "已重命名",
         MoveState.Failed => "操作失败", MoveState.Undone => "已撤销", _ => ""
@@ -75,6 +94,18 @@ public static class Normalize
         var normalized = Compact(value).ToUpperInvariant();
         return Regex.IsMatch(normalized, @"\A[A-Z0-9]{1,40}\z") ? normalized : null;
     }
+    public const string TargetTaxIdHint = "请输入 15 位数字税号或包含数字的 18 位字母数字税号。";
+    public static string? TargetTaxId(string? value)
+    {
+        var tax = TaxId(value);
+        if (tax is null || tax.All(c => c == tax[0])) return null;
+        return tax.Length switch
+        {
+            15 when tax.All(char.IsAsciiDigit) => tax,
+            18 when tax.Any(char.IsAsciiDigit) => tax,
+            _ => null
+        };
+    }
     public static string? Number(string? value)
     {
         var normalized = Compact(value);
@@ -95,6 +126,14 @@ public static class Normalize
             CultureInfo.InvariantCulture, out var amount) && Math.Abs(amount) <= 9_999_999_999_999.99m ? amount : null;
     }
     public static string Money(decimal amount) => amount.ToString("0.00", CultureInfo.InvariantCulture);
+    public static bool HasAmountName(string path, decimal amount)
+    {
+        var stem = Path.GetFileNameWithoutExtension(path);
+        var prefix = Money(amount);
+        if (stem == prefix) return true;
+        return stem.StartsWith(prefix + "_", StringComparison.Ordinal) &&
+            Regex.IsMatch(stem[(prefix.Length + 1)..], @"\A(?:[2-9]|[1-9][0-9]+)\z");
+    }
 }
 
 public static class InvoiceRules
@@ -108,7 +147,7 @@ public static class InvoiceRules
             ? "价税合计大写金额与小写金额不一致。" : null;
     }
 
-    public static string? Identity(Fields fields) => fields.InvoiceNumber switch
+    public static string? Identity(Fields fields) => Normalize.Number(fields.InvoiceNumber) switch
     {
         { Length: 20 } number => $"数电:{number}",
         { Length: 8 } number when fields.Code is { Length: 10 or 12 } code && code.All(char.IsAsciiDigit) => $"传统:{code}:{number}",
@@ -121,64 +160,63 @@ public static class InvoiceRules
         var result = rows.Select(row =>
         {
             long? first = null;
-            if (row is { Hash: { } hash, Validation: not ValidationState.Stale })
+            if (row is { Hash: { } hash, Validation: not (ValidationState.Stale or ValidationState.AwaitingScan) } &&
+                row.Move != MoveState.Pending)
             {
                 if (seen.TryGetValue(hash, out var id)) first = id;
                 else seen.Add(hash, row.Id);
             }
             return Check(row with { DuplicateContentOf = first }, target);
         }).ToArray();
-        foreach (var group in result.Select((row, index) => (row, index))
-            .Where(x => x.row.Validation is ValidationState.Qualified or ValidationState.TaxMismatch)
+        var identified = result.Select((row, index) => (row, index, identity: Identity(row.Fields)))
+            .Where(x => x.identity is not null && x.row.HasConfirmed(ConfirmedFields.Identity)).ToArray();
+        var conflictingIdentities = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var group in identified
             .GroupBy(x => x.row.Hash, StringComparer.Ordinal))
         {
-            if (group.Select(x => Identity(x.row.Fields)).Distinct(StringComparer.Ordinal).Skip(1).Any())
-            {
-                foreach (var (row, index) in group)
-                    result[index] = row with { Validation = ValidationState.Conflict, Message = "相同文件内容对应不同发票标识，请核对人工录入及原件。" };
-            }
+            if (group.Select(x => x.identity).Distinct(StringComparer.Ordinal).Skip(1).Any())
+                foreach (var item in group) conflictingIdentities.Add(item.identity!);
         }
-        // Even a tax-mismatched copy participates in conflict detection.
-        foreach (var group in result.Select((row, index) => (row, index))
-            .Where(x => x.row.Validation is ValidationState.Qualified or ValidationState.TaxMismatch)
-            .GroupBy(x => Identity(x.row.Fields), StringComparer.Ordinal))
+        foreach (var group in identified.GroupBy(x => x.identity!, StringComparer.Ordinal))
         {
             var copies = group.OrderBy(x => x.row.Id).ToArray();
-            var values = copies.Select(x =>
+            var names = copies.Where(x => x.row.Review is not null || x.row.Automatic?.State == RecognitionState.Native)
+                .Select(x => Normalize.Compact(x.row.Fields.BuyerName)).Where(x => x.Length > 0);
+            string? conflict = conflictingIdentities.Contains(group.Key) ? "相同文件内容对应不同发票标识，请核对人工录入及原件。" :
+                Differs(ConfirmedFields.Date, f => f.InvoiceDate) || Differs(ConfirmedFields.Amount, f => f.TotalAmount) ||
+                Differs(ConfirmedFields.BuyerTaxId, f => f.BuyerTaxId)
+                    ? "同一发票标识的已确认开票日期、金额或购买方税号不一致。" :
+                names.Distinct(StringComparer.Ordinal).Skip(1).Any() ? "同一发票标识的购买方名称不一致。" : null;
+            if (conflict is not null)
             {
-                var f = x.row.Fields;
-                return (f.InvoiceDate, f.TotalAmount, f.BuyerTaxId);
-            }).Distinct().Count();
-            if (values > 1)
-            {
-                foreach (var (row, index) in copies)
-                    result[index] = row with { Validation = ValidationState.Conflict, Message = $"同一发票标识的开票日期、金额或购买方税号不一致。{row.Message}" };
+                foreach (var (row, index, _) in copies)
+                    result[index] = row with { Validation = ValidationState.Conflict, Message = conflict + row.Message };
                 continue;
             }
-            var names = copies.Select(x => Normalize.Compact(x.row.Fields.BuyerName)).Where(x => x.Length > 0);
-            if (names.Distinct(StringComparer.Ordinal).Skip(1).Any())
+            var comparable = copies.Where(x => x.row.Validation is ValidationState.Qualified or ValidationState.TaxMismatch).ToArray();
+            foreach (var (row, index, _) in comparable.Skip(1))
             {
-                foreach (var (row, index) in copies)
-                    result[index] = row with { Validation = ValidationState.Conflict, Message = $"同一发票标识的购买方名称不一致。{row.Message}" };
-                continue;
-            }
-            var first = copies[0].row;
-            foreach (var (row, index) in copies.Skip(1))
-            {
+                var first = comparable[0].row;
                 result[index] = row with
                 {
                     Validation = row.Hash == first.Hash ? ValidationState.DuplicateFile : ValidationState.DuplicateInvoice,
                     Message = $"已由文件「{first.Name}」代表此发票。{(row.Validation == ValidationState.TaxMismatch ? row.Message : "")}"
                 };
             }
+
+            bool Differs<T>(ConfirmedFields field, Func<Fields, T> select) => copies
+                .Where(x => x.row.HasConfirmed(field)).Select(x => select(x.row.Fields))
+                .Where(value => value is not null).Distinct().Skip(1).Any();
         }
         return result;
     }
 
     private static InvoiceRow Check(InvoiceRow row, string target)
     {
-        if (row.Validation == ValidationState.Stale)
+        if (row.Validation is ValidationState.Stale or ValidationState.AwaitingScan)
             return row;
+        if (row.Move == MoveState.Pending)
+            return row with { Validation = ValidationState.Pending, Message = "请先恢复文件操作，再重新扫描核对。" };
         var automatic = row.Automatic;
         var fields = row.Fields;
         if (automatic?.Cardinality == Cardinality.Multiple)
@@ -192,6 +230,8 @@ public static class InvoiceRules
             return row with { Validation = ValidationState.Pending, Message = "发票号码、开票日期、金额或购买方税号无法确认，传统票还需要发票代码。" };
         if (AmountProblem(fields) is { } reason)
             return row with { Validation = ValidationState.Pending, Message = reason };
+        if (Normalize.TargetTaxId(target) != target)
+            return row with { Validation = ValidationState.Pending, Message = Normalize.TargetTaxIdHint };
         return fields.BuyerTaxId == target
             ? row with { Validation = ValidationState.Qualified, Message = "购买方税号及可执行的金额校验通过。" }
             : row with { Validation = ValidationState.TaxMismatch, Message = $"实际税号 {fields.BuyerTaxId}，目标税号 {target}。" };

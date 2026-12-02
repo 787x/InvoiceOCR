@@ -59,6 +59,8 @@ public sealed class Store : IDisposable
     public Job GetJob(long id) => Query<Job>("SELECT data FROM jobs WHERE id=$a;", id).Single();
     public Job AddJob(string folder, JobSettings settings)
     {
+        var target = Normalize.TargetTaxId(settings.BuyerTaxId) ?? throw new ArgumentException(Normalize.TargetTaxIdHint);
+        settings = settings with { BuyerTaxId = target };
         Job job = new(0, folder, settings, DateTimeOffset.Now, false);
         Atomic(() =>
         {
@@ -69,12 +71,21 @@ public sealed class Store : IDisposable
         return job;
     }
     public void SaveJob(Job job) => Execute("UPDATE jobs SET data=$a WHERE id=$b;", Pack(job), job.Id);
+    internal void BeginScan(Job job) => Atomic(() =>
+    {
+        SaveJob(job with { Finished = false });
+        InvalidateExport(job.Id);
+        Execute("""
+            UPDATE rows SET data=json_set(data,'$.Validation',$b,'$.Message',$c,'$.DuplicateContentOf',NULL)
+            WHERE job_id=$a;
+            """, job.Id, (int)ValidationState.AwaitingScan, "待本轮重新核对。");
+    });
     public IReadOnlyList<InvoiceRow> Rows(long job) =>
         Query<InvoiceRow>("SELECT data FROM rows WHERE job_id=$a ORDER BY id;", job);
     public InvoiceRow GetRow(long id) => Query<InvoiceRow>("SELECT data FROM rows WHERE id=$a;", id).Single();
     public InvoiceRow AddRow(long job, string path)
     {
-        InvoiceRow row = new(0, job, path, path, null, null, null, ValidationState.Pending, "尚未处理。",
+        InvoiceRow row = new(0, job, path, path, null, null, null, ValidationState.AwaitingScan, "尚未处理。",
             MoveState.None, ExportState.None, "");
         Atomic(() =>
         {

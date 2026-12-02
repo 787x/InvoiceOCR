@@ -2,7 +2,6 @@ using System.ComponentModel;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
-using System.Text.RegularExpressions;
 using Microsoft.Win32.SafeHandles;
 
 namespace Invoice.Core;
@@ -14,20 +13,20 @@ public record RenamePlan(long Id, string Source, string Target, string Hash, str
 
 public sealed class Renaming(Store store)
 {
-    public IReadOnlyList<RenamePlan> Plan(Job job)
+    public IReadOnlyList<RenamePlan> Plan(Job job, bool includePreviouslyRenamed = true)
     {
+        if (!store.GetJob(job.Id).Finished) return [];
         var result = new List<RenamePlan>();
         var reserved = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var occupied = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
         var nextSuffix = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-        foreach (var row in store.Rows(job.Id).Where(Eligible))
+        foreach (var row in store.Rows(job.Id).Where(row => row.IsQualified && (includePreviouslyRenamed || !row.IsAtRenamedPath)))
         {
             string source = row.CurrentPath;
             string folder = Path.GetDirectoryName(source)!;
             string extension = Path.GetExtension(source);
             string stem = Normalize.Money(row.Fields.TotalAmount!.Value);
-            string currentStem = Path.GetFileNameWithoutExtension(source);
-            if (Regex.IsMatch(currentStem, $@"\A{Regex.Escape(stem)}(?:_(?:[2-9]|[1-9][0-9]+))?\z"))
+            if (Normalize.HasAmountName(source, row.Fields.TotalAmount.Value))
             {
                 result.Add(new(row.Id, source, source, row.Hash!, "已使用正确名称"));
                 continue;
@@ -49,15 +48,16 @@ public sealed class Renaming(Store store)
         return result;
     }
 
-    public void Execute(Job job, IReadOnlyList<RenamePlan> plan, CancellationToken cancellationToken = default)
+    public void Execute(Job job, IReadOnlyList<RenamePlan> plan, CancellationToken cancellationToken = default,
+        bool includePreviouslyRenamed = true)
     {
         if (!store.GetJob(job.Id).Finished) throw new InvalidOperationException("请先处理完任务。");
-        var currentPlan = Plan(job).ToDictionary(p => p.Id);
+        var currentPlan = Plan(job, includePreviouslyRenamed).ToDictionary(p => p.Id);
         foreach (var item in plan.Where(p => p.ChangesPath))
         {
             cancellationToken.ThrowIfCancellationRequested();
             var row = store.GetRow(item.Id);
-            if (row.JobId != job.Id || !Eligible(row)) continue;
+            if (row.JobId != job.Id || !row.IsQualified) continue;
             if (!currentPlan.TryGetValue(item.Id, out var current) || current != item)
             {
                 Failure(row, "文件、业务结果或目标路径已变化，请重新预览计划。");
@@ -112,11 +112,7 @@ public sealed class Renaming(Store store)
             using var file = LockedFile.Open(row.CurrentPath, rename: true);
             var actualHash = file.Hash();
             if (row.Hash != actualHash)
-                store.Atomic(() =>
-                {
-                    store.InvalidateExport(row.JobId);
-                    store.SaveRow(store.GetRow(row.Id) with { Validation = ValidationState.Stale, Message = "文件内容已变化，请恢复任务。" });
-                });
+                InvalidateSnapshot(row, "文件内容已变化，请恢复任务。");
             if (actualHash != expectedHash || expectedIdentity is not null && expectedIdentity != file.Identity)
             {
                 Failure(store.GetRow(row.Id), "文件内容或文件标识已变化，取消文件操作。");
@@ -133,9 +129,22 @@ public sealed class Renaming(Store store)
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or Win32Exception)
         {
-            if (store.GetRow(row.Id).Move != MoveState.Pending) Failure(row, ex.Message);
+            if (store.GetRow(row.Id).Move != MoveState.Pending)
+            {
+                if (ex is Win32Exception { NativeErrorCode: 2 or 3 })
+                    InvalidateSnapshot(row, "找不到当前文件，请恢复任务。");
+                Failure(store.GetRow(row.Id), ex.Message);
+            }
         }
     }
+
+    private void InvalidateSnapshot(InvoiceRow row, string reason) => store.Atomic(() =>
+    {
+        var job = store.GetJob(row.JobId);
+        store.SaveJob(job with { Finished = false });
+        store.InvalidateExport(row.JobId);
+        store.SaveRow(store.GetRow(row.Id) with { Validation = ValidationState.Stale, Message = reason });
+    });
 
     private void Finish(InvoiceRow row, MoveJournal move, bool success, string note)
     {
@@ -156,8 +165,6 @@ public sealed class Renaming(Store store)
         store.SaveRow(store.GetRow(row.Id) with { Move = MoveState.Failed, FileMessage = note });
     });
 
-    internal static bool Eligible(InvoiceRow row) =>
-        row.Validation == ValidationState.Qualified && row.Move != MoveState.Pending && row.Hash is not null;
     private static bool SamePath(string a, string b) => StringComparer.OrdinalIgnoreCase.Equals(a, b);
     private enum Presence { Missing, Matches, Other, Inaccessible }
     private static Presence Probe(string path, MoveJournal move)

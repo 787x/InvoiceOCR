@@ -59,6 +59,63 @@ public class NativeParsingTests
         Assert.Equal(-68.90m, result.Fields.TotalAmount);
     }
 
+    [Fact]
+    public void RequiredValuesMustBeAttachedToTheirOwnLabels()
+    {
+        var parser = new NativeRecognizer(new Pdfium());
+        var number = parser.Recognize(PdfFixture.Invoice(numberSpaces: 5), default);
+        Assert.Equal(RecognitionState.Review, number.State);
+        Assert.Null(number.Fields.InvoiceNumber);
+        Assert.False(number.HasConfirmed(ConfirmedFields.Identity));
+        Assert.Contains(number.Evidence, proof => proof.Field == "发票号码" && proof.Raw == PdfFixture.Number(123));
+
+        var total = parser.Recognize(PdfFixture.Invoice(totalSpaces: 7), default);
+        Assert.Equal(RecognitionState.Review, total.State);
+        Assert.Null(total.Fields.TotalAmount);
+        Assert.True(total.HasConfirmed(ConfirmedFields.Identity));
+
+        var date = parser.Recognize(PdfFixture.Invoice(dateSpaces: 5), default);
+        Assert.Equal(RecognitionState.Review, date.State);
+        Assert.Null(date.Fields.InvoiceDate);
+
+        Assert.Equal(RecognitionState.Native, parser.Recognize(PdfFixture.Invoice(numberSpaces: 1, totalSpaces: 1, dateSpaces: 1), default).State);
+    }
+
+    [Fact]
+    public void MissingBuyerValueDoesNotBorrowSellerOrSameRowText()
+    {
+        var parser = new NativeRecognizer(new Pdfium());
+        var result = parser.Recognize(PdfFixture.Invoice(buyer: "", unrelatedBuyerText: PdfFixture.Buyer), default);
+        Assert.Equal(RecognitionState.Review, result.State);
+        Assert.Null(result.Fields.BuyerTaxId);
+        Assert.Equal(PdfFixture.Seller, result.Fields.SellerTaxId);
+        Assert.False(result.HasConfirmed(ConfirmedFields.BuyerTaxId));
+        Assert.Contains(result.Evidence, proof => proof.Field == "购买方税号" && proof.Raw == PdfFixture.Buyer);
+    }
+
+    [Fact]
+    public void BuyerTokenThatReachesTheSellerColumnIsNotTrimmedIntoAValue()
+    {
+        var parser = new NativeRecognizer(new Pdfium());
+        var result = parser.Recognize(PdfFixture.Invoice(buyer: new string('9', 22)), default);
+        Assert.Equal(RecognitionState.Review, result.State);
+        Assert.Null(result.Fields.BuyerTaxId);
+        Assert.Contains(result.Evidence, proof => proof.Field == "购买方税号" && proof.Raw == new string('9', 22));
+    }
+
+    [Theory]
+    [InlineData("91300000123456789", null)]
+    [InlineData(" ９１３０００００１２３４５６７８９ｚ ", PdfFixture.Buyer)]
+    [InlineData("123456789012345", "123456789012345")]
+    [InlineData("000000000000000000", null)]
+    [InlineData("ABCDEFGHIJKLMNOPQR", null)]
+    [InlineData("12345678901234X", null)]
+    public void TargetTaxIdHasItsOwnInputPolicy(string value, string? expected)
+    {
+        Assert.Equal(expected, Normalize.TargetTaxId(value));
+        Assert.NotNull(Normalize.TaxId(value));
+    }
+
     [Theory]
     [InlineData(" ￥−１，２３４．５０ ", "-1234.50")]
     [InlineData("0", "0.00")]

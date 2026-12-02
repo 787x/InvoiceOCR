@@ -22,6 +22,13 @@ public sealed class WpfWorkflowTests
         temp.Write("0001-需要复核.pdf", PdfFixture.Invoice(124, missingDate: true));
         temp.Write("0002-图片.webp", Convert.FromBase64String("UklGRh4AAABXRUJQVlA4TBEAAAAvD8ACAAdQrXqUrP+BiOh/AAA="));
         for (int i = 0; i < 500; i++) temp.Write($"item-{i:D4}.png", [(byte)i]);
+        var historyFolder = Directory.CreateDirectory(Path.Combine(temp.Root, "历史任务")).FullName;
+        using (var store = new Store(temp.Database))
+        {
+            store.SavePreferences(new(BuyerTaxId: PdfFixture.Seller, Recursive: true));
+            var historical = store.AddJob(historyFolder, new(PdfFixture.Buyer, false, false, ""));
+            store.SaveJob(historical with { Finished = true });
+        }
         var completed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var thread = new Thread(() =>
         {
@@ -39,6 +46,9 @@ public sealed class WpfWorkflowTests
                     window.Show();
                     var vm = (WorkspaceView)window.DataContext;
                     await WaitFor(() => vm.Idle);
+                    Assert.Equal(historyFolder, ((TextBox)window.FindName("Folder")).Text);
+                    Assert.Equal(PdfFixture.Buyer, ((TextBox)window.FindName("TaxId")).Text);
+                    Assert.False(((CheckBox)window.FindName("Recursive")).IsChecked);
                     SetText(window, "Folder", temp.Files);
                     SetText(window, "TaxId", PdfFixture.Buyer);
                     Click(window, "开始整理");
@@ -88,17 +98,26 @@ public sealed class WpfWorkflowTests
                     Assert.Equal(Visibility.Visible, ((FrameworkElement)window.FindName("ClassicHost")).Visibility);
                     await WaitFor(() => vm.Preview is BitmapSource);
                     CaptureIfRequested(window, "-classic");
-                    using (var store = new Store(temp.Database)) Assert.True(store.ReadPreferences().ClassicLayout);
+                    using (var store = new Store(temp.Database))
+                    {
+                        Assert.True(store.ReadPreferences().ClassicLayout);
+                        Assert.Equal(PdfFixture.Seller, store.ReadPreferences().BuyerTaxId);
+                        Assert.True(store.ReadPreferences().Recursive);
+                    }
                     Assert.Equal(2, vm.Rows.Count(r => r.Move == MoveState.Renamed));
                     await ChangeLayout(0);
                     Assert.Equal(Visibility.Visible, ((FrameworkElement)window.FindName("LargeWorkspace")).Visibility);
                     Assert.Equal(2, vm.Rows.Count(r => r.Move == MoveState.Renamed));
+                    Assert.Equal(PdfFixture.Buyer, ((TextBox)window.FindName("TaxId")).Text);
+                    Assert.False(((CheckBox)window.FindName("Recursive")).IsChecked);
                     completed.SetResult();
 
                     async Task ChangeLayout(int index)
                     {
                         Task settings = InDialog(app, "软件设置", dialog =>
                         {
+                            Assert.Equal(PdfFixture.Seller, Children<TextBox>(dialog).Single(input =>
+                                System.Windows.Automation.AutomationProperties.GetName(input) == "默认购买方税号").Text);
                             var picker = Children<ComboBox>(dialog).Single();
                             picker.SelectedIndex = index;
                             Click(dialog, "保存设置");

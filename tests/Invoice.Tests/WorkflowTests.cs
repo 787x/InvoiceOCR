@@ -120,7 +120,7 @@ public class WorkflowTests
     {
         using var temp = new TestFolder();
         string first = temp.Write("a.pdf", PdfFixture.Invoice(1));
-        temp.Write("b.pdf", PdfFixture.Invoice(2, buyer: PdfFixture.Buyer[..^1]));
+        temp.Write("b.pdf", PdfFixture.Invoice(2, buyer: PdfFixture.Seller));
         using var cancel = new CancellationTokenSource();
         var firstPass = new CountingRecognizer(new NativeRecognizer(new Pdfium()));
         long id;
@@ -144,7 +144,7 @@ public class WorkflowTests
             Assert.True(job.Finished);
             Assert.Equal(1, counter.Calls);
             Assert.Equal(2, store.Rows(id).Count);
-            job = batch.Revalidate(job, PdfFixture.Buyer[..^1]);
+            job = batch.Revalidate(job, PdfFixture.Seller);
             Assert.Equal(1, counter.Calls);
             Assert.Equal("b.pdf", Assert.Single(store.Rows(id), r => r.Validation == ValidationState.Qualified).Name);
             File.WriteAllBytes(first, PdfFixture.Invoice(3));
@@ -181,6 +181,7 @@ public class WorkflowTests
         Assert.Equal(hash, Batch.HashFile(two));
         Assert.All(store.Rows(job.Id), row => Assert.Equal(MoveState.Failed, row.Move));
         Assert.Equal(ValidationState.Stale, store.Rows(job.Id)[1].Validation);
+        Assert.False(store.GetJob(job.Id).Finished);
     }
 
     [Theory]
@@ -288,6 +289,167 @@ public class WorkflowTests
         service.Recover();
         Assert.Empty(store.PendingMoves());
         Assert.Equal(MoveState.Renamed, store.GetRow(row.Id).Move);
+    }
+
+    [Fact]
+    public void ConfirmedPartialIdentityCanBlockConflictsButDetachedNumbersCannot()
+    {
+        using var temp = new TestFolder();
+        temp.Write("01-正常.pdf", PdfFixture.Invoice(5));
+        temp.Write("02-缺日期且金额冲突.pdf", PdfFixture.Invoice(5, missingDate: true, total: "71.00", net: "71.00", tax: "0"));
+        temp.Write("03-正常.pdf", PdfFixture.Invoice(6));
+        temp.Write("04-分离号码.pdf", PdfFixture.Invoice(6, numberSpaces: 5, total: "79.00", net: "79.00", tax: "0"));
+        temp.Write("05-缺税号.pdf", PdfFixture.Invoice(6, buyer: ""));
+        using var store = new Store(temp.Database);
+        var job = Run(temp, store, new Batch(store, new NativeRecognizer(new Pdfium())));
+        var rows = store.Rows(job.Id);
+        Assert.Equal(RecognitionState.Review, rows[1].Automatic!.State);
+        Assert.True(rows[1].HasConfirmed(ConfirmedFields.Identity));
+        Assert.False(rows[1].HasConfirmed(ConfirmedFields.Date));
+        Assert.All(rows.Take(2), row => Assert.Equal(ValidationState.Conflict, row.Validation));
+        Assert.Equal(rows[2].Id, Assert.Single(rows, row => row.IsQualified).Id);
+        Assert.False(rows[3].HasConfirmed(ConfirmedFields.Identity));
+        Assert.Equal(ValidationState.Pending, rows[3].Validation);
+        Assert.Equal(ValidationState.Pending, rows[4].Validation);
+        Assert.True(rows[4].HasConfirmed(ConfirmedFields.Identity));
+
+        string output = Path.Combine(temp.Root, "冲突.xlsx");
+        new ExcelExport(store).Save(job, output);
+        using var book = new XLWorkbook(output);
+        var duplicates = book.Worksheet("重复发票");
+        Assert.Equal(XLDataType.DateTime, duplicates.Cell("H2").DataType);
+        Assert.Equal(new DateTime(2026, 12, 1), duplicates.Cell("H2").GetDateTime());
+        Assert.True(duplicates.Cell("H3").IsEmpty());
+        Assert.Equal(XLDataType.Number, duplicates.Cell("I3").DataType);
+        Assert.Equal(71m, duplicates.Cell("I3").GetValue<decimal>());
+        Assert.Equal("0.00", duplicates.Cell("I3").Style.NumberFormat.Format);
+        Assert.Equal(3, book.Worksheet("合格发票").LastColumnUsed()!.ColumnNumber());
+    }
+
+    [Fact]
+    public void BusinessChangesUpdateNameAdviceWithoutRewritingSuccessfulMoveHistory()
+    {
+        using var temp = new TestFolder();
+        string original = temp.Write("未改名.pdf", PdfFixture.Invoice());
+        using var store = new Store(temp.Database);
+        var batch = new Batch(store, new NativeRecognizer(new Pdfium()));
+        var renaming = new Renaming(store);
+        var job = Run(temp, store, batch);
+        var plan = renaming.Plan(job);
+        var id = Assert.Single(plan).Id;
+        renaming.Execute(job, plan);
+        var renamed = store.GetRow(id);
+        var firstMove = Assert.Single(store.Moves(id));
+        new ExcelExport(store).Save(job, Path.Combine(temp.Root, "原汇总.xlsx"));
+
+        var revised = renamed.Fields with { TotalAmount = 73m, NetAmount = 69.10m };
+        batch.CompleteReview(job, id, revised, "更正小写金额");
+        var review = store.GetRow(id);
+        Assert.Equal(MoveState.Renamed, review.Move);
+        Assert.Equal("需重新改名", review.MoveLabel);
+        Assert.Equal(ExportState.Outdated, review.Export);
+        Assert.Equal(firstMove, Assert.Single(store.Moves(id)));
+        Assert.Equal("73.00.pdf", Path.GetFileName(Assert.Single(renaming.Plan(job)).Target));
+        Assert.Empty(renaming.Plan(job, includePreviouslyRenamed: false));
+        Assert.True(File.Exists(renamed.CurrentPath));
+
+        batch.CompleteReview(job, id, revised with { BuyerTaxId = PdfFixture.Seller }, "更正实际购买方税号");
+        Assert.Equal(ValidationState.TaxMismatch, store.GetRow(id).Validation);
+        Assert.Equal("请撤销改名或人工核对", store.GetRow(id).NameAdvice);
+        Assert.Empty(renaming.Plan(job));
+        Assert.Equal(firstMove, Assert.Single(store.Moves(id)));
+
+        job = batch.Revalidate(job, PdfFixture.Seller);
+        renaming.Execute(job, renaming.Plan(job));
+        var renamedAgain = store.GetRow(id);
+        Assert.Equal("", renamedAgain.NameAdvice);
+        Assert.Equal(73m, renamedAgain.Fields.TotalAmount);
+        Assert.Equal(renamed.Hash, Batch.HashFile(renamedAgain.CurrentPath));
+        Assert.Equal(firstMove, store.Moves(id).Last());
+        job = batch.Revalidate(job, PdfFixture.Buyer);
+        Assert.Equal("请撤销改名或人工核对", store.GetRow(id).NameAdvice);
+        renaming.Undo(job);
+        renaming.Undo(job);
+        Assert.Equal(original, store.GetRow(id).CurrentPath);
+        Assert.Equal(renamed.Hash, Batch.HashFile(original));
+    }
+
+    [Fact]
+    public void PausedRescanDoesNotCountUncheckedOrDeletedHistory()
+    {
+        using var temp = new TestFolder();
+        temp.Write("a.pdf", PdfFixture.Invoice(1));
+        string mutable = temp.Write("b.pdf", PdfFixture.Invoice(2));
+        string deleted = temp.Write("c.pdf", PdfFixture.Invoice(3));
+        using var store = new Store(temp.Database);
+        var counter = new CountingRecognizer(new NativeRecognizer(new Pdfium()));
+        var batch = new Batch(store, counter);
+        var job = Run(temp, store, batch);
+        Assert.Equal(3, store.Rows(job.Id).Count(row => row.IsQualified));
+        Assert.Equal(3, counter.Calls);
+        new ExcelExport(store).Save(job, Path.Combine(temp.Root, "历史汇总.xlsx"));
+
+        File.WriteAllBytes(mutable, PdfFixture.Invoice(1, total: "70.00", net: "70.00", tax: "0"));
+        File.Delete(deleted);
+        using var cancel = new CancellationTokenSource();
+        job = batch.Run(job, new InlineProgress(p =>
+        {
+            if (p.Processed == 1) cancel.Cancel();
+        }), cancel.Token).Job;
+        var paused = store.Rows(job.Id);
+        Assert.False(job.Finished);
+        Assert.Equal("a.pdf", Assert.Single(paused, row => row.IsQualified).Name);
+        Assert.Equal(2, paused.Count(row => row.Validation == ValidationState.AwaitingScan));
+        Assert.All(paused, row => Assert.Equal(ExportState.Outdated, row.Export));
+        Assert.Empty(new Renaming(store).Plan(job));
+        Assert.Throws<InvalidOperationException>(() => new ExcelExport(store).Save(job, Path.Combine(temp.Root, "暂停.xlsx")));
+        Assert.Throws<InvalidOperationException>(() => batch.CompleteReview(job, paused[1].Id, paused[1].Fields, "未核对"));
+        Assert.Equal(3, counter.Calls);
+        var view = new Invoice.App.WorkspaceView();
+        view.Load(job, paused);
+        Assert.Contains("¥68.90", view.BriefSummary);
+        Assert.Contains("待核对历史记录 2 份", view.BriefSummary);
+
+        job = batch.Run(job, null, default).Job;
+        var resumed = store.Rows(job.Id);
+        Assert.True(job.Finished);
+        Assert.Equal(ValidationState.Stale, resumed[2].Validation);
+        Assert.All(resumed.Take(2), row => Assert.Equal(ValidationState.Conflict, row.Validation));
+        Assert.Equal(4, counter.Calls);
+    }
+
+    [Fact]
+    public void CreatingAndUpdatingAJobRejectsInvalidTargetsButStillReadsShortActualTaxIds()
+    {
+        using var temp = new TestFolder();
+        string shortTax = PdfFixture.Buyer[..^1];
+        temp.Write("税号长度异常.pdf", PdfFixture.Invoice(buyer: shortTax));
+        using var store = new Store(temp.Database);
+        Assert.Throws<ArgumentException>(() => store.AddJob(temp.Files, Settings() with { BuyerTaxId = shortTax }));
+        var batch = new Batch(store, new NativeRecognizer(new Pdfium()));
+        var job = Run(temp, store, batch);
+        Assert.Throws<ArgumentException>(() => batch.Revalidate(job, shortTax));
+        var row = Assert.Single(store.Rows(job.Id));
+        Assert.Equal(shortTax, row.Fields.BuyerTaxId);
+        Assert.Equal(RecognitionState.Native, row.Automatic!.State);
+        Assert.Equal(ValidationState.TaxMismatch, row.Validation);
+    }
+
+    [Fact]
+    public void MissingFileDuringReviewInvalidatesTheJobAndItsExport()
+    {
+        using var temp = new TestFolder();
+        string path = temp.Write("待检查.pdf", PdfFixture.Invoice());
+        using var store = new Store(temp.Database);
+        var batch = new Batch(store, new NativeRecognizer(new Pdfium()));
+        var job = Run(temp, store, batch);
+        var row = Assert.Single(store.Rows(job.Id));
+        new ExcelExport(store).Save(job, Path.Combine(temp.Root, "历史汇总.xlsx"));
+        File.Delete(path);
+        Assert.Throws<InvalidOperationException>(() => batch.CompleteReview(job, row.Id, row.Fields, "确认"));
+        Assert.False(store.GetJob(job.Id).Finished);
+        Assert.Equal(ValidationState.Stale, store.GetRow(row.Id).Validation);
+        Assert.Equal(ExportState.Outdated, store.GetRow(row.Id).Export);
     }
 
     private static JobSettings Settings() => new(PdfFixture.Buyer, false, false, "");

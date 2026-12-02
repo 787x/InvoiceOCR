@@ -4,7 +4,7 @@ namespace Invoice.Core;
 
 public sealed class NativeRecognizer(Pdfium pdf) : IInvoiceRecognizer
 {
-    public string Version => "pdfium-157.0.8100/spatial-2";
+    public string Version => "pdfium-157.0.8100/spatial-3";
 
     public Recognition Recognize(ReadOnlyMemory<byte> document, CancellationToken cancellationToken)
     {
@@ -29,12 +29,16 @@ public sealed class NativeRecognizer(Pdfium pdf) : IInvoiceRecognizer
         var headerLines = GroupLines(glyphs, unit, true);
         var evidence = new List<Evidence>();
         var reasons = new List<string>();
-        var titles = Find(lines, @"电子发票\((?:普通发票|增值税专用发票|专用发票)\)").ToArray();
-        var numbers = Find(headerLines, @"发票号码:?(?<value>[A-Za-z0-9.?!_+-]+)").ToArray();
-        var dates = Find(headerLines, @"开票日期:?(?<value>[0-9]{4}(?:年[0-9]{1,2}月[0-9]{1,2}日|[-/.][0-9]{1,2}[-/.][0-9]{1,2}))(?![A-Za-z0-9/.-])").ToArray();
+        var titles = Find(lines, @"电子发票\((?:普通发票|增值税专用发票|专用发票)\)").Where(IsRegionLabel).ToArray();
+        var numberLabels = Find(headerLines, @"发票号码:?").ToArray();
+        var dateLabels = Find(headerLines, @"开票日期:?").ToArray();
+        var numbers = Find(headerLines, @"(?<label>发票号码:?)(?<value>[A-Za-z0-9.?!_+-]+)").ToArray();
+        var dates = Find(headerLines, @"(?<label>开票日期:?)(?<value>[0-9]{4}(?:年[0-9]{1,2}月[0-9]{1,2}日|[-/.][0-9]{1,2}[-/.][0-9]{1,2}))(?![A-Za-z0-9/.-])").ToArray();
         const string money = @"(?:[¥￥][-−]?|[-−]?[¥￥]?)[0-9A-Za-z][0-9A-Za-z,.!?+−-]*";
         var totalLines = lines.Where(l => l.Text.Contains("价税合计") && l.Text.Contains("(小写)")).ToArray();
-        var totals = Find(totalLines, $@"\(小写\):?(?<value>{money})").ToArray();
+        var totals = Find(totalLines, $@"(?<label>\(小写\):?)(?<value>{money})").ToArray();
+        var totalLabels = Find(lines, @"价税合计").Where(IsRegionLabel).ToArray();
+        var smallLabels = Find(lines, @"\(小写\):?").Where(IsRegionLabel).ToArray();
         var summary = lines.Where(l => l.Text.Contains("合计") && !l.Text.Contains("价税合计") &&
             totalLines.Length == 1 && l.Y > totalLines[0].Y).ToArray();
         var components = summary.Select(l => Find([l], @"(?<value>(?:[¥￥][-−]?|[-−][¥￥])[0-9][0-9,.]*)").ToArray())
@@ -60,13 +64,16 @@ public sealed class NativeRecognizer(Pdfium pdf) : IInvoiceRecognizer
         var type = Keep("发票类型", titles);
         var upper = Keep("价税合计（大写）", Find(totalLines, @"价税合计\(大写\):?(?<value>[负零壹贰叁肆伍陆柒捌玖拾佰仟万亿元圆角分整正]+)").ToArray());
         string? buyer = null, seller = null, buyerName = null;
-        bool sideBySide = parties.Length == 2 && parties[0].Label.Left < parties[1].Label.Left - 8 * unit &&
+        var sellerMarker = parties.Length == 2 ? PartyMarker(parties[1].Label, "销", "售") : null;
+        bool sideBySide = sellerMarker is not null && parties[0].Label.Left < parties[1].Label.Left - 8 * unit &&
             Math.Abs(parties[0].Label.Line.Y - parties[1].Label.Line.Y) <= 2 * unit &&
-            HasPartyMarker(parties[0].Label, "购", "买") && HasPartyMarker(parties[1].Label, "销", "售");
+            PartyMarker(parties[0].Label, "购", "买") is not null;
         if (sideBySide)
         {
-            buyer = parties[0].Value is { } b ? Normalize.TaxId(Keep("购买方税号", [b])) : null;
-            seller = parties[1].Value is { } s ? Normalize.TaxId(Keep("销售方税号", [s])) : null;
+            buyer = parties[0].Value is { } b
+                ? Normalize.TaxId(AddEvidence("购买方税号", b, sellerMarker!.Left, parties[0].Label)) : null;
+            seller = parties[1].Value is { } s
+                ? Normalize.TaxId(AddEvidence("销售方税号", s, anchor: parties[1].Label)) : null;
             var nameHits = Find(lines.Where(l => l.Y > parties[0].Label.Line.Y &&
                 l.Y < parties[0].Label.Line.Y + 6 * unit), @"名称:?(?<value>[^:]+?)(?=销?名称:|$)")
                 .Where(h => h.Left < parties[1].Label.Left - unit).ToArray();
@@ -83,34 +90,50 @@ public sealed class NativeRecognizer(Pdfium pdf) : IInvoiceRecognizer
                 if (party.Value is { } value) AddEvidence("未定位购销方的税号", value);
         }
 
-        var fields = new Fields(number, date, total, buyer, type, BuyerName: buyerName, SellerTaxId: seller,
-            NetAmount: net, TaxAmount: tax, UpperTotal: upper);
         var cardinality = pageCount != 1 || titles.Length > 1 ||
-            Math.Max(Find(lines, @"发票号码:?").Count(), Find(headerLines, @"发票号码:?").Count()) > 1 ? Cardinality.Multiple :
+            Math.Max(Find(lines, @"发票号码:?").Count(), numberLabels.Length) > 1 ? Cardinality.Multiple :
             titles.Length == 1 ? Cardinality.Single : Cardinality.Unknown;
+        bool numberInHeader = numberLabels.Length == 1 && InHeader(numberLabels[0]);
+        bool dateInHeader = dateLabels.Length == 1 && InHeader(dateLabels[0]) &&
+            (!numberInHeader || Math.Abs(dateLabels[0].Left - numberLabels[0].Left) <= 3 * unit);
+        bool inTotalArea = totalLabels.Length == 1 && smallLabels.Length == 1 &&
+            totalLabels[0].Line == smallLabels[0].Line && smallLabels[0].Left > totalLabels[0].Left &&
+            (!sideBySide || smallLabels[0].Line.Y < parties.Min(p => p.Label.Line.Y) - unit);
+        var fields = new Fields(numberInHeader ? number : null, dateInHeader ? date : null, inTotalArea ? total : null,
+            buyer, type, BuyerName: buyerName, SellerTaxId: seller, NetAmount: net, TaxAmount: tax, UpperTotal: upper);
         if (cardinality == Cardinality.Multiple) reasons.Add("多页或重复出现发票标题/号码标签，无法确认整份文件仅有一张发票。");
         if (titles.Length != 1) reasons.Add("未确认受支持的数电发票版式。");
-        if (number?.Length != 20) reasons.Add("未从发票号码标签确认唯一的 20 位号码。");
-        if (date is null) reasons.Add("未从开票日期标签确认有效日期。");
-        if (total is null) reasons.Add("未从价税合计小写区域确认唯一金额。");
+        if (fields.InvoiceNumber?.Length != 20) reasons.Add("未从发票表头的号码标签确认唯一的 20 位号码。");
+        if (fields.InvoiceDate is null) reasons.Add("未从发票表头的日期标签确认有效日期。");
+        if (fields.TotalAmount is null) reasons.Add("未从价税合计小写区域确认唯一金额。");
         if (buyer is null || !sideBySide) reasons.Add("未能明确定位购买方税号及独立的销售方区域。");
-        if (numbers.Length == 1 && dates.Length == 1 && sideBySide && totals.Length == 1 &&
-            (Math.Min(numbers[0].Line.Y, dates[0].Line.Y) <= parties.Max(p => p.Label.Line.Y) ||
-             parties.Min(p => p.Label.Line.Y) <= totals[0].Line.Y))
-            reasons.Add("发票表头、购销方与价税合计的相对位置异常。");
         if (InvoiceRules.AmountProblem(fields) is { } amountProblem) reasons.Add(amountProblem);
-        if (page.Glyphs.Any(g => g.Suspicious))
+        bool suspicious = page.Glyphs.Any(g => g.Suspicious);
+        if (suspicious)
             reasons.Add("文本层包含不可见字符、乱码或异常 Unicode 映射。");
 
+        var confirmed = ConfirmedFields.None;
+        if (cardinality == Cardinality.Single && !suspicious)
+        {
+            if (fields.InvoiceNumber?.Length == 20) confirmed |= ConfirmedFields.Identity;
+            if (fields.InvoiceDate is not null) confirmed |= ConfirmedFields.Date;
+            if (fields.TotalAmount is not null) confirmed |= ConfirmedFields.Amount;
+            if (fields.BuyerTaxId is not null) confirmed |= ConfirmedFields.BuyerTaxId;
+        }
         var state = reasons.Count == 0 ? RecognitionState.Native :
             (glyphs.Length < 12 && cardinality != Cardinality.Multiple ? RecognitionState.NeedsOcr : RecognitionState.Review);
-        return new(state, "PDFium 原生文本", Version, cardinality, fields, [.. evidence], [.. reasons]);
+        return new(state, "PDFium 原生文本", Version, cardinality, fields, [.. evidence], [.. reasons], confirmed);
 
-        bool HasPartyMarker(Hit label, string first, string second)
+        bool InHeader(Hit label) => titles.Length == 1 &&
+            label.Left > (titles[0].Left + titles[0].Glyphs(titles[0].Match).Max(g => g.Right)) / 2 &&
+            Math.Abs(label.Line.Y - titles[0].Line.Y) < 0.18 * page.Height &&
+            (parties.Length == 0 || label.Line.Y > parties.Max(p => p.Label.Line.Y) + unit);
+
+        Glyph? PartyMarker(Hit label, string first, string second)
         {
             var nearby = glyphs.Where(g => g.Left >= label.Left - 6 * unit && g.Left < label.Left + 0.4 * unit &&
                 g.CenterY > label.Line.Y - 4 * unit && g.CenterY < label.Line.Y + 10 * unit).ToArray();
-            return nearby.Any(a => a.Text == first && nearby.Any(b => b.Text == second &&
+            return nearby.FirstOrDefault(a => a.Text == first && nearby.Any(b => b.Text == second &&
                 Math.Abs(a.Left - b.Left) <= 2 * unit && Math.Abs(a.CenterY - b.CenterY) <= 3 * unit &&
                 (a.CenterY - b.CenterY > unit / 3 || b.Left > a.Left)));
         }
@@ -122,24 +145,53 @@ public sealed class NativeRecognizer(Pdfium pdf) : IInvoiceRecognizer
             return hits.Length == 1 ? value : null;
         }
 
-        string? AddEvidence(string field, Hit hit, double right = double.PositiveInfinity)
+        string? AddEvidence(string field, Hit hit, double right = double.PositiveInfinity, Hit? anchor = null)
         {
             var group = hit.Match.Groups["value"];
             if (!group.Success) group = hit.Match;
-            var characters = hit.Line.Characters.Skip(hit.Offset + group.Index).Take(group.Length)
-                .Distinct().Where(g => g.Right <= right).ToArray();
+            var characters = hit.Glyphs(group).ToArray();
+            // The name is optional and its free-form text is clipped to the buyer column.
+            if (field == "购买方名称") characters = characters.Where(g => g.Right <= right).ToArray();
             if (characters.Length == 0) return null;
             string raw = string.Concat(characters.Select(g => g.Text));
             evidence.Add(new(field, 1, characters.Min(g => g.Left), characters.Min(g => g.Bottom),
                 characters.Max(g => g.Right), characters.Max(g => g.Top), raw));
-            if (field is "发票号码" or "税额" or "不含税金额" or "开票日期" or "价税合计（小写）" or "购买方税号" or "销售方税号" &&
-                characters.Zip(characters.Skip(1)).Any(pair => pair.Second.Left - pair.First.Right > 1.35 * unit))
+            var label = anchor?.Glyphs(anchor.Match).ToArray() ??
+                (hit.Match.Groups["label"] is { Success: true } labelGroup ? hit.Glyphs(labelGroup).ToArray() : []);
+            if (characters.Any(g => g.Right > right) || label.Length > 0 && !IsAttached(label, characters) ||
+                field is "发票号码" or "税额" or "不含税金额" or "开票日期" or "价税合计（小写）" or "购买方税号" or "销售方税号" &&
+                !IsContinuous(characters, 1.35 * unit))
             {
                 reasons.Add($"{field}的字符跨越了独立文本区域。");
                 return null;
             }
             return raw;
         }
+
+        bool IsAttached(Glyph[] label, Glyph[] value)
+        {
+            // Use local label scale. A spacing break between the label and the value marks a different text region.
+            double scale = LabelScale(label);
+            double gap = value[0].Left - label[^1].Right;
+            return gap >= -0.45 * scale && gap <= 2.25 * scale &&
+                IsContinuous(label, 1.5 * scale) &&
+                Math.Abs(label.Select(g => g.CenterY).Average() - value.Select(g => g.CenterY).Average()) <= scale;
+        }
+
+        bool IsRegionLabel(Hit hit)
+        {
+            var chars = hit.Glyphs(hit.Match).ToArray();
+            return IsContinuous(chars, 1.5 * LabelScale(chars));
+        }
+
+        double LabelScale(Glyph[] label)
+        {
+            var sizes = label.Select(g => Math.Max(g.Right - g.Left, g.Top - g.Bottom)).Order().ToArray();
+            return Math.Max(unit * 0.75, sizes[sizes.Length / 2]);
+        }
+
+        static bool IsContinuous(Glyph[] chars, double maximumGap) =>
+            !chars.Zip(chars.Skip(1)).Any(pair => pair.Second.Left - pair.First.Right > maximumGap);
     }
 
     private static Line[] GroupLines(IEnumerable<Glyph> glyphs, double unit, bool header)
@@ -174,6 +226,8 @@ public sealed class NativeRecognizer(Pdfium pdf) : IInvoiceRecognizer
     private record Hit(Line Line, Match Match, int Offset = 0)
     {
         public double Left => Line.Characters[Offset + Match.Index].Left;
+        public IEnumerable<Glyph> Glyphs(Group group) =>
+            Line.Characters.Skip(Offset + group.Index).Take(group.Length).Distinct();
     }
 }
 

@@ -6,7 +6,8 @@ public sealed class ExcelExport(Store store)
 {
     public void Save(Job job, string destination, Action? beforePublish = null)
     {
-        if (!store.GetJob(job.Id).Finished) throw new InvalidOperationException("请先处理完任务。");
+        job = store.GetJob(job.Id);
+        if (!job.Finished) throw new InvalidOperationException("请先处理完任务。");
         if (!string.Equals(Path.GetExtension(destination), ".xlsx", StringComparison.OrdinalIgnoreCase))
             throw new ArgumentException("导出文件扩展名必须为 .xlsx。");
         destination = Path.GetFullPath(destination);
@@ -22,7 +23,7 @@ public sealed class ExcelExport(Store store)
                 var qualified = book.AddWorksheet("合格发票");
                 Headers(qualified, ["发票号码", "开票日期", "价税合计"], [25, 16, 18]);
                 int current = 1;
-                foreach (var row in rows.Where(Renaming.Eligible).OrderBy(r => r.Fields.InvoiceDate).ThenBy(r => r.Id))
+                foreach (var row in rows.Where(r => r.IsQualified).OrderBy(r => r.Fields.InvoiceDate).ThenBy(r => r.Id))
                 {
                     var f = row.Fields;
                     current++;
@@ -36,8 +37,12 @@ public sealed class ExcelExport(Store store)
                 var exceptions = new[] { "税号异常", "待 OCR", "识别异常", "重复发票" }
                     .ToDictionary(name => name, name => book.AddWorksheet(name));
                 foreach (var sheet in exceptions.Values)
-                    Headers(sheet, ["文件名", "当前路径", "发票号码", "实际购买方税号", "目标购买方税号", "状态", "原因"],
-                        [29, 55, 25, 23, 23, 22, 70]);
+                {
+                    Headers(sheet, ["文件名", "当前路径", "发票号码", "实际购买方税号", "目标购买方税号", "状态", "原因", "开票日期", "价税合计"],
+                        [29, 55, 25, 23, 23, 22, 70, 16, 18]);
+                    sheet.Column(8).Style.DateFormat.Format = "yyyy-mm-dd";
+                    sheet.Column(9).Style.NumberFormat.Format = "0.00";
+                }
                 var counts = exceptions.Keys.ToDictionary(x => x, _ => 1);
                 var log = book.AddWorksheet("处理日志");
                 Headers(log, ["时间", "文件名或记录类型", "原路径或导出路径", "当前路径", "识别来源", "处理状态", "文件操作", "说明"],
@@ -45,7 +50,7 @@ public sealed class ExcelExport(Store store)
                 int logRow = 1;
                 foreach (var row in rows)
                 {
-                    if (!Renaming.Eligible(row))
+                    if (!row.IsQualified)
                     {
                         string category = row.Move == MoveState.Pending ? "识别异常" : row.Validation switch
                         {
@@ -54,8 +59,14 @@ public sealed class ExcelExport(Store store)
                             _ when row.Automatic?.State == RecognitionState.NeedsOcr && row.Review is null => "待 OCR",
                             _ => "识别异常"
                         };
-                        Write(exceptions[category], ++counts[category], row.Name, row.CurrentPath, row.Fields.InvoiceNumber,
+                        var sheet = exceptions[category];
+                        int line = ++counts[category];
+                        Write(sheet, line, row.Name, row.CurrentPath, row.Fields.InvoiceNumber,
                             row.Fields.BuyerTaxId, job.Settings.BuyerTaxId, row.Status, Reason(row));
+                        if (row.HasConfirmed(ConfirmedFields.Date) && row.Fields.InvoiceDate is { } date)
+                            sheet.Cell(line, 8).Value = date.ToDateTime(TimeOnly.MinValue);
+                        if (row.HasConfirmed(ConfirmedFields.Amount) && row.Fields.TotalAmount is { } amount)
+                            sheet.Cell(line, 9).Value = amount;
                     }
                     Write(log, ++logRow, (row.Review?.Time ?? row.ReadAt ?? job.Created).ToString("O"), row.Name, row.OriginalPath, row.CurrentPath,
                         row.Source, row.Status, row.MoveLabel, Reason(row));
@@ -69,7 +80,7 @@ public sealed class ExcelExport(Store store)
                 }
                 foreach (var previous in store.Exports(job.Id).Where(x => x.State != "开始导出"))
                     Write(log, ++logRow, previous.Time.ToString("O"), previous.State, previous.Path, "", "", "", "", previous.Message);
-                foreach (var (name, sheet) in exceptions) Filter(sheet, counts[name], 7);
+                foreach (var (name, sheet) in exceptions) Filter(sheet, counts[name], 9);
                 Filter(log, logRow, 8);
                 using var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None);
                 created = true;
@@ -98,7 +109,7 @@ public sealed class ExcelExport(Store store)
     }
 
     private static string Reason(InvoiceRow row) =>
-        string.Join(" ", new[] { row.Message, row.FileMessage,
+        string.Join(" ", new[] { row.Message, row.NameAdvice, row.FileMessage,
             row.DuplicateContentOf is long first ? $"文件内容与任务内记录 #{first} 相同。" : "" }
             .Where(s => !string.IsNullOrWhiteSpace(s)));
 

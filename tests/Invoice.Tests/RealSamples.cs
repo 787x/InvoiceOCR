@@ -61,7 +61,12 @@ public sealed class RealSamples
         Assert.Equal(XLDataType.DateTime, table.Cell("B2").DataType);
         Assert.Equal(XLDataType.Number, table.Cell("C2").DataType);
         Assert.Equal(668.90m, table.Cell("C2").GetValue<decimal>());
-        Assert.Equal(mismatch.Fields.BuyerTaxId, book.Worksheet("税号异常").Cell("D2").GetString());
+        var taxExceptions = book.Worksheet("税号异常");
+        Assert.Equal(mismatch.Fields.BuyerTaxId, taxExceptions.Cell("D2").GetString());
+        Assert.Equal(XLDataType.DateTime, taxExceptions.Cell("H2").DataType);
+        Assert.Equal(mismatch.Fields.InvoiceDate, DateOnly.FromDateTime(taxExceptions.Cell("H2").GetDateTime()));
+        Assert.Equal(XLDataType.Number, taxExceptions.Cell("I2").DataType);
+        Assert.Equal(mismatch.Fields.TotalAmount, taxExceptions.Cell("I2").GetValue<decimal>());
     }
 
     private sealed record SampleSet(string Target, Sample[] Files);

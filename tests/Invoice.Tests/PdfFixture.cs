@@ -13,12 +13,13 @@ internal static class PdfFixture
     public static byte[] Invoice(int number = 123, string buyer = Buyer, string total = "68.90",
         string net = "65.00", string tax = "3.90", bool missingDate = false, bool ambiguous = false,
         bool hidden = false, int rotation = 0, int pages = 1, string seller = Seller,
-        bool reversed = true, bool badTransfer = false)
+        bool reversed = true, bool badTransfer = false, string date = "2026年12月1日",
+        int numberSpaces = 0, int totalSpaces = 0, int dateSpaces = 0, string? unrelatedBuyerText = null)
     {
         var text = new List<string>();
         Add(190, 365, "电子发票（普通发票）", 15);
-        Add(386, 348, "发票号码：" + Number(number));
-        if (!missingDate) Add(386, 327, "开票日期：2026年12月1日");
+        Add(386, 348, "发票号码：" + new string(' ', numberSpaces) + Number(number));
+        if (!missingDate) Add(386, 327, "开票日期：" + new string(' ', dateSpaces) + date);
         Add(15, 306, "购");
         Add(15, 294, "买");
         Add(320, 306, "销");
@@ -26,12 +27,13 @@ internal static class PdfFixture
         Add(30, 300, "名称：测试购买方");
         Add(335, 300, "名称：测试销售方");
         Add(30, 263, "统一社会信用代码/纳税人识别号：" + buyer, 8);
+        if (unrelatedBuyerText is not null) Add(185, 263, unrelatedBuyerText, 7);
         Add(335, 263, "统一社会信用代码/纳税人识别号：" + seller, 8);
         Add(55, 112, "合计");
         Add(405, 112, "￥" + net);
         Add(520, 112, "￥" + tax);
         Add(55, 85, "价税合计（大写）");
-        Add(385, 85, "（小写）￥" + (badTransfer ? total + "X" : total));
+        Add(385, 85, "（小写）" + new string(' ', totalSpaces) + "￥" + (badTransfer ? total + "X" : total));
         Add(60, 48, "订单号：" + Number(number + 1) + " 2020年1月2日");
         if (ambiguous) Add(386, 311, "开票日期：2024年1月2日");
         if (hidden) Add(386, 25, "不可见内容", mode: 3);
@@ -60,7 +62,7 @@ internal static class PdfFixture
             $"<< /Length {body.Length} >>\nstream\n{body}\nendstream"
         };
         for (int i = 0; i < pages; i++)
-            objects.Add($"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 640 405] /Rotate {rotation} "
+            objects.Add($"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 740 405] /Rotate {rotation} "
                 + "/Resources << /Font << /F1 3 0 R >> >> /Contents 5 0 R >>");
         var pdf = new StringBuilder("%PDF-1.7\n");
         var offsets = new List<int>();

@@ -143,8 +143,8 @@ internal sealed class SettingsDialog : FormDialog
         Form.Children.Add(layout);
         Buttons("保存设置", () =>
         {
-            var normalized = Normalize.TaxId(tax.Text);
-            if (normalized is null && !string.IsNullOrWhiteSpace(tax.Text)) { Error("请输入有效的默认购买方税号。"); return; }
+            var normalized = Normalize.TargetTaxId(tax.Text);
+            if (normalized is null && !string.IsNullOrWhiteSpace(tax.Text)) { Error(Normalize.TargetTaxIdHint); return; }
             Value = new(normalized ?? "", recursive.IsChecked == true, auto.IsChecked == true,
                 software.IsChecked == true, output.Text, layout.SelectedIndex == 1);
             DialogResult = true;
