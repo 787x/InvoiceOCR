@@ -128,7 +128,7 @@
                              Maximum="{Binding ProgressMaximum, Mode=OneWay}" Value="{Binding Processed, Mode=OneWay}" IsIndeterminate="{Binding Indeterminate}"/>
                 <StackPanel>
                     <TextBlock Text="{Binding BriefSummary}" Foreground="White" TextWrapping="Wrap"/>
-                    <TextBlock Text="{Binding Summary}" Foreground="White" TextWrapping="Wrap"/>
+                    <TextBlock Text="{Binding Summary}" ToolTip="{Binding RecoveryDetails}" Foreground="White" TextWrapping="Wrap"/>
                     <TextBlock Text="{Binding Activity}" Foreground="#C5D8E5" TextTrimming="CharacterEllipsis" ToolTip="{Binding Activity}"/>
                 </StackPanel>
             </DockPanel>

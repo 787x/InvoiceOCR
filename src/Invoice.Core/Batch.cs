@@ -17,6 +17,7 @@ public sealed class Batch(Store store, IInvoiceRecognizer recognizer)
         store.BeginScan(job);
         var paths = new List<string>();
         var warnings = new List<string>();
+        var skippedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var protectedPaths = store.PendingFilePaths();
         var known = store.Rows(job.Id).GroupBy(r => r.CurrentPath, StringComparer.Ordinal)
             .ToDictionary(g => g.Key, g => g.OrderByDescending(r => r.Id).First(), StringComparer.Ordinal);
@@ -31,13 +32,12 @@ public sealed class Batch(Store store, IInvoiceRecognizer recognizer)
             });
             var seen = new HashSet<long>();
             int processed = 0;
-            int protectedCount = 0;
             foreach (string path in paths)
             {
                 token.ThrowIfCancellationRequested();
                 if (Store.IsProtectedPath(protectedPaths, path))
                 {
-                    protectedCount++;
+                    skippedPaths.Add(path);
                     progress?.Report(new(++processed, paths.Count, "跳过待恢复路径"));
                     continue;
                 }
@@ -51,25 +51,40 @@ public sealed class Batch(Store store, IInvoiceRecognizer recognizer)
                 store.SaveRow(Process(row, token) with { Validation = ValidationState.Pending, ReadAt = DateTimeOffset.Now });
                 progress?.Report(new(++processed, paths.Count, row.Name));
             }
-            if (protectedCount > 0)
-                warnings.Add($"已跳过涉及待恢复文件操作的 {protectedCount} 个路径。");
             store.Atomic(() =>
             {
                 foreach (var row in known.Values.Where(r => !seen.Contains(r.Id) && !r.RecoveryProtected && r.Move != MoveState.Pending))
                     MarkStale(row, "当前文件未找到或所在目录无法扫描。");
                 Validate(job);
-                job = job with { Finished = true };
-                store.SaveJob(job);
-                foreach (var warning in warnings)
-                    store.SaveExport(new(job.Id, "", DateTimeOffset.Now, "扫描警告", warning));
+                SaveScanResult(finished: true);
             });
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested)
         {
-            store.Atomic(() => Validate(job));
+            store.Atomic(() =>
+            {
+                Validate(job);
+                SaveScanResult(finished: false);
+            });
             warnings.Add("任务已暂停，已处理结果已保存。");
         }
         return new(job, warnings);
+
+        void SaveScanResult(bool finished)
+        {
+            if (skippedPaths.Count > 0)
+            {
+                const string reason = "路径涉及待恢复的文件操作，已跳过识别。保护解除后请重新扫描。";
+                warnings.Add($"已跳过涉及待恢复文件操作的 {skippedPaths.Count} 个路径。保护解除后请重新扫描。");
+                foreach (var path in skippedPaths)
+                    store.SaveExport(new(job.Id, path, DateTimeOffset.Now, "扫描跳过待恢复路径", reason));
+            }
+            if (!finished) skippedPaths.UnionWith(job.RecoveryDeferredPaths ?? []);
+            job = job with { Finished = finished, RecoveryDeferredPaths = skippedPaths.ToArray() };
+            store.SaveJob(job);
+            foreach (var warning in warnings)
+                store.SaveExport(new(job.Id, "", DateTimeOffset.Now, "扫描警告", warning));
+        }
 
         void Scan(string folder)
         {

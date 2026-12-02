@@ -129,15 +129,61 @@ public sealed class Store : IDisposable
             move.State == MoveState.Pending ? 1 : 0, move.Id);
     public IReadOnlyList<MoveJournal> PendingMoves() =>
         Query<MoveJournal>("SELECT data FROM moves WHERE pending=1 ORDER BY id;");
-    internal HashSet<string> PendingFilePaths()
+    internal HashSet<string> PendingFilePaths() =>
+        CollectRecoveryPaths(PendingMoves().SelectMany(move => new[] { move.From, move.To }));
+
+    private static HashSet<string> CollectRecoveryPaths(IEnumerable<string> endpoints)
     {
         var paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var path in PendingMoves().SelectMany(move => new[] { move.From, move.To }))
+        foreach (var path in endpoints)
         {
             paths.Add(RecoveryPath(path));
             if (LockedFile.ResolvePath(path) is { } resolved) paths.Add(RecoveryPath(resolved));
         }
         return paths;
+    }
+
+    // Called in the transaction releasing the journal. Preserve cached recognition and invalidate only the affected snapshots.
+    internal void RequireRescanAfterMove(MoveJournal move, bool recovered)
+    {
+        var paths = CollectRecoveryPaths([move.From, move.To]);
+        var rows = recovered
+            ? Query<InvoiceRow>("SELECT data FROM rows;")
+            : Query<InvoiceRow>("""
+                SELECT data FROM rows WHERE job_id<>(SELECT job_id FROM rows WHERE id=$a)
+                    OR json_extract(data,'$.Validation')=$b;
+                """, move.RowId, (int)ValidationState.AwaitingScan);
+        var affected = new HashSet<long>();
+        const string reason = "文件操作保护已解除，请重新扫描并核对文件及发票资格。";
+        foreach (var row in rows.Where(row => IsProtectedPath(paths, row.CurrentPath)))
+        {
+            SaveRow(row with { Validation = ValidationState.AwaitingScan, Message = reason, DuplicateContentOf = null });
+            affected.Add(row.JobId);
+        }
+        var legacyJobs = recovered ? Query<ExportRecord>("""
+            SELECT data FROM exports WHERE json_extract(data,'$.State')='扫描警告'
+                AND json_extract(data,'$.Message') LIKE '已跳过涉及待恢复文件操作的%';
+            """).Select(entry => entry.JobId).ToHashSet() : [];
+        foreach (var job in Jobs())
+        {
+            var skipped = (job.RecoveryDeferredPaths ?? []).Where(path => IsProtectedPath(paths, path)).ToArray();
+            // Older scans logged only the count. Require a rescan if a released endpoint is in their scan scope.
+            if (job.RecoveryDeferredPaths is null && legacyJobs.Contains(job.Id))
+            {
+                var folders = CollectRecoveryPaths([job.Folder]);
+                skipped = new[] { move.From, move.To }.Where(path =>
+                    CollectRecoveryPaths([path]).Any(endpoint => folders.Any(folder =>
+                        job.Settings.Recursive
+                            ? endpoint.StartsWith(Path.EndsInDirectorySeparator(folder) ? folder : folder + Path.DirectorySeparatorChar,
+                                StringComparison.OrdinalIgnoreCase)
+                            : StringComparer.OrdinalIgnoreCase.Equals(Path.GetDirectoryName(endpoint), Path.TrimEndingDirectorySeparator(folder))))).ToArray();
+            }
+            if (!affected.Contains(job.Id) && skipped.Length == 0) continue;
+            SaveJob(job with { Finished = false, RecoveryDeferredPaths = job.RecoveryDeferredPaths ?? skipped });
+            InvalidateExport(job.Id);
+            foreach (var path in skipped)
+                SaveExport(new(job.Id, path, DateTimeOffset.Now, "恢复后待重扫", reason));
+        }
     }
 
     internal static bool IsProtectedPath(HashSet<string> protectedPaths, string path) => protectedPaths.Count != 0 &&

@@ -406,6 +406,115 @@ public class WorkflowTests
     }
 
     [Fact]
+    public void RecoveryDoesNotRestoreQualificationForAnOldTargetTaxId()
+    {
+        using var temp = new TestFolder();
+        string path = temp.Write("原票.pdf", PdfFixture.Invoice(10));
+        string unrelated = temp.Write("其他票.pdf", PdfFixture.Invoice(11, buyer: PdfFixture.Seller));
+        using var store = new Store(temp.Database);
+        var recognizer = new CountingRecognizer(new NativeRecognizer(new Pdfium()));
+        var batch = new Batch(store, recognizer);
+        var historical = Run(temp, store, batch);
+        var owner = Run(temp, store, batch);
+        ReserveSource(store, owner, path);
+        historical = batch.Revalidate(historical, PdfFixture.Seller);
+        var rename = new Renaming(store);
+        Assert.Equal(unrelated, Assert.Single(rename.Plan(historical)).Source);
+        AssertExportedNumbers(store, historical, Path.Combine(temp.Root, "保护期间.xlsx"), PdfFixture.Number(11));
+        rename.Recover();
+        Assert.Empty(store.PendingMoves());
+        Assert.False(store.GetJob(historical.Id).Finished);
+        Assert.Empty(rename.Plan(historical));
+        Assert.Throws<InvalidOperationException>(() =>
+            new ExcelExport(store).Save(historical, Path.Combine(temp.Root, "待核对.xlsx")));
+        historical = batch.Run(historical, null, default).Job;
+        Assert.Equal(2, recognizer.Calls);
+        Assert.Equal(ValidationState.TaxMismatch, store.Rows(historical.Id).Single(r => r.CurrentPath == path).Validation);
+        Assert.Equal(unrelated, Assert.Single(rename.Plan(historical)).Source);
+        AssertExportedNumbers(store, historical, Path.Combine(temp.Root, "重扫后.xlsx"), PdfFixture.Number(11));
+        Assert.True(File.Exists(path));
+    }
+
+    [Fact]
+    public void RecoveryDoesNotReinstateASecondQualifiedCopy()
+    {
+        using var temp = new TestFolder();
+        byte[] bytes = PdfFixture.Invoice(20);
+        string first = temp.Write("a.pdf", bytes);
+        string second = temp.Write("b.pdf", bytes);
+        temp.Write("c.pdf", PdfFixture.Invoice(21, buyer: PdfFixture.Seller));
+        using var store = new Store(temp.Database);
+        var batch = new Batch(store, new NativeRecognizer(new Pdfium()));
+        var historical = Run(temp, store, batch);
+        var owner = Run(temp, store, batch);
+        Assert.Equal(first, Assert.Single(store.Rows(historical.Id), r => r.IsQualified).CurrentPath);
+        ReserveSource(store, owner, first);
+        historical = batch.Revalidate(historical, PdfFixture.Seller);
+        historical = batch.Revalidate(historical, PdfFixture.Buyer);
+        var rename = new Renaming(store);
+        Assert.Equal(second, Assert.Single(rename.Plan(historical)).Source);
+        AssertExportedNumbers(store, historical, Path.Combine(temp.Root, "保护期间.xlsx"), PdfFixture.Number(20));
+        rename.Recover();
+        Assert.Empty(rename.Plan(historical));
+        Assert.Throws<InvalidOperationException>(() => new ExcelExport(store).Save(historical, Path.Combine(temp.Root, "待核对.xlsx")));
+        historical = batch.Run(historical, null, default).Job;
+        Assert.Equal(first, Assert.Single(rename.Plan(historical)).Source);
+        Assert.Equal(ValidationState.DuplicateFile, store.Rows(historical.Id).Single(r => r.CurrentPath == second).Validation);
+        AssertExportedNumbers(store, historical, Path.Combine(temp.Root, "重扫后.xlsx"), PdfFixture.Number(20));
+    }
+
+    [Fact]
+    public void RecoveryReopensJobsThatSkippedAProtectedPathWithoutCreatingInvoiceRows()
+    {
+        using var temp = new TestFolder();
+        string first = temp.Write("a.pdf", PdfFixture.Invoice(30));
+        temp.Write("b.pdf", PdfFixture.Invoice(31));
+        using var store = new Store(temp.Database);
+        var batch = new Batch(store, new NativeRecognizer(new Pdfium()));
+        var owner = Run(temp, store, batch);
+        ReserveSource(store, owner, first);
+        var job = Run(temp, store, batch);
+        Assert.DoesNotContain(store.Rows(job.Id), row => row.CurrentPath == first);
+        Assert.Equal(first, Assert.Single(job.RecoveryDeferredPaths!));
+        var entry = Assert.Single(store.Exports(job.Id), item => item.State == "扫描跳过待恢复路径");
+        Assert.Equal(first, entry.Path);
+        Assert.Contains("重新扫描", entry.Message);
+        string duringRecovery = Path.Combine(temp.Root, "保护期间.xlsx");
+        AssertExportedNumbers(store, job, duringRecovery, PdfFixture.Number(31));
+        using (var workbook = new XLWorkbook(duringRecovery))
+            Assert.Contains(workbook.Worksheet("处理日志").RowsUsed(), row => row.Cell(3).GetString() == first &&
+                row.Cell(8).GetString().Contains("重新扫描"));
+        var legacy = store.AddJob(temp.Files, Settings()) with { Finished = true };
+        store.SaveJob(legacy);
+        store.SaveExport(new(legacy.Id, "", DateTimeOffset.Now, "扫描警告", "已跳过涉及待恢复文件操作的 1 个路径。"));
+        var rename = new Renaming(store);
+        rename.Recover();
+        Assert.False(store.GetJob(job.Id).Finished);
+        Assert.False(store.GetJob(legacy.Id).Finished);
+        Assert.Contains(store.Exports(job.Id), item => item.State == "恢复后待重扫" && item.Path == first);
+        Assert.Empty(rename.Plan(job));
+        Assert.Throws<InvalidOperationException>(() => new ExcelExport(store).Save(job, Path.Combine(temp.Root, "待核对.xlsx")));
+        job = batch.Run(job, null, default).Job;
+        Assert.Empty(job.RecoveryDeferredPaths!);
+        Assert.Equal(2, rename.Plan(job).Count);
+        AssertExportedNumbers(store, job, Path.Combine(temp.Root, "重扫后.xlsx"), PdfFixture.Number(31), PdfFixture.Number(30));
+    }
+
+    private static void ReserveSource(Store store, Job owner, string path)
+    {
+        var row = Assert.Single(store.Rows(owner.Id), item => item.CurrentPath == path);
+        using var file = LockedFile.Open(path, rename: true);
+        store.PrepareMove(row, Path.Combine(Path.GetDirectoryName(path)!, "待恢复目标.pdf"), file.Identity, undo: false);
+    }
+
+    private static void AssertExportedNumbers(Store store, Job job, string output, params string[] numbers)
+    {
+        new ExcelExport(store).Save(job, output);
+        using var workbook = new XLWorkbook(output);
+        Assert.Equal(numbers, workbook.Worksheet("合格发票").RowsUsed().Skip(1).Select(row => row.Cell(1).GetString()));
+    }
+
+    [Fact]
     public void ConfirmedPartialIdentityCanBlockConflictsButDetachedNumbersCannot()
     {
         using var temp = new TestFolder();

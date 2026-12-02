@@ -86,7 +86,7 @@
                             <CheckBox Content="显示号码、税号、来源和 Excel 状态" VerticalAlignment="Center"
                                       Checked="OnColumns" Unchecked="OnColumns"/>
                         </WrapPanel>
-                        <TextBlock Text="{Binding Summary}" TextWrapping="Wrap" Margin="0,3,0,0"/>
+                        <TextBlock Text="{Binding Summary}" ToolTip="{Binding RecoveryDetails}" TextWrapping="Wrap" Margin="0,3,0,0"/>
                     </StackPanel>
                 </Expander>
                 <DataGrid x:Name="Results" Grid.Row="2" ItemsSource="{Binding Rows}" SelectedItem="{Binding Selected}"

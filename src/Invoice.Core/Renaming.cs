@@ -93,9 +93,9 @@ public sealed class Renaming(Store store)
             var from = Probe(move.From, move);
             var to = Probe(move.To, move);
             if (to == Presence.Matches && from is Presence.Missing or Presence.Other)
-                Finish(row, move, true, "已恢复并确认文件位于目标路径。");
+                Finish(row, move, true, "已恢复并确认文件位于目标路径。", recovered: true);
             else if (from == Presence.Matches && to is Presence.Missing or Presence.Other)
-                Finish(row, move, false, "已确认源文件仍在原路径，此次操作未落盘。");
+                Finish(row, move, false, "已确认源文件仍在原路径，此次操作未落盘。", recovered: true);
             else
             {
                 const string reason = "无法安全确认文件位置，请检查源路径和目标路径，再使用恢复任务重新核对。";
@@ -149,7 +149,7 @@ public sealed class Renaming(Store store)
         store.SaveRow(store.GetRow(row.Id) with { Validation = ValidationState.Stale, Message = reason });
     });
 
-    private void Finish(InvoiceRow row, MoveJournal move, bool success, string note)
+    private void Finish(InvoiceRow row, MoveJournal move, bool success, string note, bool recovered = false)
     {
         var state = success ? move.Undo ? MoveState.Undone : MoveState.Renamed : MoveState.Failed;
         store.Atomic(() =>
@@ -159,6 +159,7 @@ public sealed class Renaming(Store store)
             var current = store.GetRow(row.Id);
             store.SaveRow(current with { Move = state, FileMessage = note,
                 CurrentPath = success ? move.To : move.From });
+            store.RequireRescanAfterMove(move, recovered);
         });
     }
 

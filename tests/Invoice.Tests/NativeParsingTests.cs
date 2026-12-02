@@ -176,6 +176,25 @@ public class NativeParsingTests
     }
 
     [Theory]
+    [InlineData("65.00/1", "3.90", "陆拾捌元玖角", "不含税金额", "￥65.00/1")]
+    [InlineData("65.00", "3.90X", "陆拾捌元玖角", "税额", "￥3.90X")]
+    [InlineData("65.00", "3.90", "陆拾捌元玖角/1", "价税合计（大写）", "陆拾捌元玖角/1")]
+    public void MalformedAuxiliaryAmountsCannotContributeTheirValidPrefixes(string net, string tax, string upper,
+        string field, string raw)
+    {
+        var result = new NativeRecognizer(new Pdfium()).Recognize(PdfFixture.Invoice(net: net, tax: tax, upperAmount: upper), default);
+        Assert.Equal(RecognitionState.Review, result.State);
+        Assert.Equal(68.90m, result.Fields.TotalAmount);
+        Assert.Contains(result.Evidence, item => item.Field == field && item.Raw == raw);
+        Assert.Null(field switch
+        {
+            "不含税金额" => (object?)result.Fields.NetAmount,
+            "税额" => result.Fields.TaxAmount,
+            _ => result.Fields.UpperTotal
+        });
+    }
+
+    [Theory]
     [InlineData("91300000123456789", null)]
     [InlineData(" ９１３０００００１２３４５６７８９ｚ ", PdfFixture.Buyer)]
     [InlineData("123456789012345", "123456789012345")]

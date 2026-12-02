@@ -15,7 +15,8 @@ internal static class PdfFixture
         bool hidden = false, int rotation = 0, int pages = 1, string seller = Seller,
         bool reversed = true, bool badTransfer = false, string date = "2026年12月1日",
         int numberSpaces = 0, int totalSpaces = 0, int dateSpaces = 0, string? unrelatedBuyerText = null,
-        string numberSuffix = "", string? cropBox = null, bool neighboringAmount = false, bool separateNumberSuffix = false)
+        string numberSuffix = "", string? cropBox = null, bool neighboringAmount = false, bool separateNumberSuffix = false,
+        string upperAmount = "")
     {
         var text = new List<string>();
         Add(190, 365, "电子发票（普通发票）", 15);
@@ -34,7 +35,7 @@ internal static class PdfFixture
         Add(55, 112, "合计");
         Add(405, 112, "￥" + net);
         Add(520, 112, "￥" + tax);
-        Add(55, 85, "价税合计（大写）");
+        Add(55, 85, "价税合计（大写）" + upperAmount);
         Add(385, 85, "（小写）" + new string(' ', totalSpaces) + "￥" + (badTransfer ? total + "X" : total));
         if (neighboringAmount) Add(580, 85, "123.45");
         Add(60, 48, "订单号：" + Number(number + 1) + " 2020年1月2日");

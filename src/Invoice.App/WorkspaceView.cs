@@ -34,6 +34,8 @@ public sealed class WorkspaceView : INotifyPropertyChanged
     public bool HasSelection => Selected is not null;
     public string BriefSummary { get; private set; } = "选择文件夹并输入要核对的税号，开始整理。";
     public string Summary { get; private set; } = "";
+    public string RecoveryDetails => Job?.RecoveryDeferredPaths is { Length: > 0 } paths
+        ? "下列路径因待恢复文件操作跳过。保护解除后请重新扫描。\n" + string.Join("\n", paths) : "";
     public string Activity { get; private set; } = "";
     public int Processed { get; private set; }
     public int ProgressMaximum { get; private set; } = 1;
@@ -71,6 +73,8 @@ public sealed class WorkspaceView : INotifyPropertyChanged
             $"失败／失效 {Label("读取或解析失败") + Count(ValidationState.Stale)}   " +
             $"已重命名 {rows.Count(r => r.Move == MoveState.Renamed && r.NameAdvice.Length == 0)}   " +
             $"文件名需处理 {rows.Count(r => r.NameAdvice.Length > 0)}   文件操作异常 {rows.Count(r => r.FileOperationPending || r.Move == MoveState.Failed)}";
+        if (job.RecoveryDeferredPaths is { Length: > 0 } skipped)
+            Summary += $"\n曾跳过 {skipped.Length} 个待恢复路径。悬停查看路径，也可在 Excel 处理日志中查询。";
         Refresh();
     }
     public void Busy(bool busy, bool canPause = false)

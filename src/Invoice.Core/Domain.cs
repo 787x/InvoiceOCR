@@ -34,7 +34,8 @@ public interface IInvoiceRecognizer
 public record JobSettings(string BuyerTaxId, bool Recursive, bool AutoRename, string OutputDirectory);
 public record Preferences(string BuyerTaxId = "", bool Recursive = false, bool AutoRename = false,
     bool SoftwareRendering = false, string OutputDirectory = "", bool ClassicLayout = false);
-public record Job(long Id, string Folder, JobSettings Settings, DateTimeOffset Created, bool Finished);
+public record Job(long Id, string Folder, JobSettings Settings, DateTimeOffset Created, bool Finished,
+    string[]? RecoveryDeferredPaths = null);
 public record InvoiceRow(long Id, long JobId, string OriginalPath, string CurrentPath, string? Hash,
     Recognition? Automatic, ManualReview? Review, ValidationState Validation, string Message,
     MoveState Move, ExportState Export, string FileMessage, long? DuplicateContentOf = null, DateTimeOffset? ReadAt = null)
@@ -216,10 +217,10 @@ public static class InvoiceRules
 
     private static InvoiceRow Check(InvoiceRow row, string target)
     {
-        if (row.RecoveryProtected || row.Validation is ValidationState.Stale or ValidationState.AwaitingScan)
+        if (row.FileOperationPending)
+            return row with { Validation = ValidationState.AwaitingScan, Message = "文件操作待恢复，解除保护后请重新扫描。" };
+        if (row.Validation is ValidationState.Stale or ValidationState.AwaitingScan)
             return row;
-        if (row.Move == MoveState.Pending)
-            return row with { Validation = ValidationState.Pending, Message = "请先恢复文件操作，再重新扫描核对。" };
         var automatic = row.Automatic;
         var fields = row.Fields;
         if (automatic?.Cardinality == Cardinality.Multiple)

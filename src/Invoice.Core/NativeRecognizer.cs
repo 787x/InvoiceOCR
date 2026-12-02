@@ -4,7 +4,7 @@ namespace Invoice.Core;
 
 public sealed class NativeRecognizer(Pdfium pdf) : IInvoiceRecognizer
 {
-    public string Version => "pdfium-157.0.8100/spatial-4";
+    public string Version => "pdfium-157.0.8100/spatial-5";
 
     public Recognition Recognize(ReadOnlyMemory<byte> document, CancellationToken cancellationToken)
     {
@@ -38,12 +38,15 @@ public sealed class NativeRecognizer(Pdfium pdf) : IInvoiceRecognizer
         var smallLabels = Find(lines, @"\(小写\):?").Where(IsRegionLabel).ToArray();
         var summary = lines.Where(l => l.Text.Contains("合计") && !l.Text.Contains("价税合计") &&
             totalLines.Length == 1 && l.Y > totalLines[0].Y).ToArray();
-        var components = summary.Select(l => Find([l], @"(?<value>(?:[¥￥][-−]?|[-−][¥￥])[0-9][0-9,.]*)").ToArray())
-            .Where(a => a.Length == 2).ToArray();
-        var net = components.Length == 1 ? Normalize.Amount(Keep("不含税金额", [components[0][0]])) : null;
-        var tax = components.Length == 1 ? Normalize.Amount(Keep("税额", [components[0][1]])) : null;
-        if (components.Length > 1 || components.Length == 1 && (net is null || tax is null))
-            reasons.Add("不含税金额或税额的合计区存在歧义。");
+        var components = summary.Select(l => Find([l], @"[-−]?[¥￥]").ToArray()).Where(hits => hits.Length > 0).ToArray();
+        decimal? net = null, tax = null;
+        if (components is [{ Length: 2 } pair])
+        {
+            net = ReadComponent("不含税金额", pair[0]);
+            tax = ReadComponent("税额", pair[1]);
+        }
+        if (components.Length > 0 && (net is null || tax is null))
+            reasons.Add("不含税金额或税额无法可靠确认。");
 
         var taxLabels = Find(lines, @"(?:统一社会信用代码/)?纳税人识别号:?").ToArray();
         var parties = taxLabels.OrderBy(x => x.Left).ToArray();
@@ -52,7 +55,15 @@ public sealed class NativeRecognizer(Pdfium pdf) : IInvoiceRecognizer
         var date = Normalize.Date(ReadValues("开票日期", dateLabels));
         var total = Normalize.Amount(ReadValues("价税合计（小写）", totals));
         var type = Keep("发票类型", titles);
-        var upper = Keep("价税合计（大写）", Find(totalLines, @"价税合计\(大写\):?(?<value>[负零壹贰叁肆伍陆柒捌玖拾佰仟万亿元圆角分整正]+)").ToArray());
+        var upperLabels = Find(totalLines, @"价税合计\(大写\):?").Where(IsRegionLabel).ToArray();
+        var upper = totals.Length == 1
+            ? ReadValues("价税合计（大写）", upperLabels, nextLabel: totals[0], requireAttached: false) : null;
+        if (upper is not null && !ChineseAmount.TryRead(Normalize.Compact(upper), out _))
+        {
+            reasons.Add("价税合计大写金额无法可靠确认。");
+            upper = null;
+        }
+        if (upper is not null) upper = Normalize.Compact(upper);
         string? buyer = null, seller = null, buyerName = null;
         var sellerMarker = parties.Length == 2 ? PartyMarker(parties[1], "销", "售") : null;
         bool sideBySide = sellerMarker is not null && parties[0].Left < parties[1].Left - 8 * unit &&
@@ -134,7 +145,11 @@ public sealed class NativeRecognizer(Pdfium pdf) : IInvoiceRecognizer
             return hits.Length == 1 ? value : null;
         }
 
-        string? ReadValues(string field, Hit[] labels, double right = double.PositiveInfinity, Hit? nextLabel = null)
+        decimal? ReadComponent(string field, Hit hit) => Normalize.Amount(RecordValue(field,
+            ReadToken(hit.Line, hit.Match.Index, hit.Line.Characters.Length, hit.Left), double.PositiveInfinity, []));
+
+        string? ReadValues(string field, Hit[] labels, double right = double.PositiveInfinity, Hit? nextLabel = null,
+            bool requireAttached = true)
         {
             string? result = null;
             foreach (var label in labels)
@@ -142,26 +157,29 @@ public sealed class NativeRecognizer(Pdfium pdf) : IInvoiceRecognizer
                 var anchor = label.Glyphs(label.Match).ToArray();
                 int start = label.Match.Index + label.Match.Length;
                 int end = nextLabel?.Line == label.Line ? nextLabel.Match.Index : label.Line.Characters.Length;
-                var following = label.Line.Characters[start..end].Distinct().ToArray();
-                if (following.Length == 0) continue;
-                var first = following[0];
-                // Low punctuation can fall into another line band even though it shares the value's baseline.
-                if (labels.Length == 1 && first.Baseline is double baseline)
-                {
-                    double limit = nextLabel?.Left ?? double.PositiveInfinity;
-                    var lastLabelGlyph = anchor[^1];
-                    double startX = lastLabelGlyph.Right - 0.45 * LabelScale(anchor);
-                    following = following.Concat(glyphs.Where(g =>
-                            g.Left > lastLabelGlyph.Left && g.Left >= startX && g.Left < limit &&
-                            g.Baseline is double y && Math.Abs(y - baseline) <= 0.15 * unit))
-                        .Except(anchor).OrderBy(g => g.Left).ToArray();
-                }
-                int length = 1;
-                while (length < following.Length && following[length].Left - following[length - 1].Right <= 1.35 * unit)
-                    length++;
-                result = RecordValue(field, following[..length], right, anchor);
+                var last = anchor[^1];
+                double startX = Math.Max(Math.BitIncrement(last.Left), last.Right - 0.45 * LabelScale(anchor));
+                var token = ReadToken(label.Line, start, end, startX, nextLabel?.Left ?? double.PositiveInfinity,
+                    anchor, labels.Length == 1);
+                result = RecordValue(field, token, right, requireAttached ? anchor : []);
             }
             return labels.Length == 1 ? result : null;
+        }
+
+        Glyph[] ReadToken(Line line, int start, int end, double startX, double limit = double.PositiveInfinity,
+            Glyph[]? anchor = null, bool useBaseline = true)
+        {
+            if (start >= end) return [];
+            var following = line.Characters[start..end].Distinct().ToArray();
+            // Include an attached suffix or punctuation on the same baseline even when it fell into another band.
+            if (useBaseline && following[0].Baseline is double baseline)
+                following = following.Concat(glyphs.Where(g => g.Left >= startX && g.Left < limit &&
+                        g.Baseline is double y && Math.Abs(y - baseline) <= 0.15 * unit))
+                    .Except(anchor ?? []).OrderBy(g => g.Left).ToArray();
+            int length = Math.Min(1, following.Length);
+            while (length < following.Length && following[length].Left - following[length - 1].Right <= 1.35 * unit)
+                length++;
+            return following[..length];
         }
 
         string? AddEvidence(string field, Hit hit, double right = double.PositiveInfinity)
