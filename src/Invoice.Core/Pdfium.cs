@@ -1,0 +1,192 @@
+using System.Runtime.InteropServices;
+using System.Text;
+
+namespace Invoice.Core;
+
+public record Glyph(string Text, double Left, double Bottom, double Right, double Top, bool Suspicious = false)
+{
+    public double CenterY => (Bottom + Top) / 2;
+    internal double? Baseline { get; init; }
+}
+public readonly record struct PageBounds(double Left, double Bottom, double Right, double Top)
+{
+    public double Width => Right - Left;
+    public double Height => Top - Bottom;
+    public bool IsValid => double.IsFinite(Width) && double.IsFinite(Height) && Width > 0 && Height > 0;
+}
+public record PdfPage(double Width, double Height, int Rotation, IReadOnlyList<Glyph> Glyphs, PageBounds? VisibleBounds = null);
+public record PageImage(int Width, int Height, int PageCount, byte[] Bgra);
+public interface IPdfPageRenderer
+{
+    PageImage Render(ReadOnlyMemory<byte> document, int pageIndex, int maxEdge = 1600);
+}
+
+public sealed class Pdfium : IPdfPageRenderer
+{
+    // PDFium's public C API requires serialized access across documents and instances.
+    private static readonly object Gate = new();
+
+    static Pdfium()
+    {
+        var dll = NativeLibrary.Load(Path.Combine(AppContext.BaseDirectory, "pdfium.dll"));
+        NativeLibrary.SetDllImportResolver(typeof(Pdfium).Assembly, (name, _, _) => name == "pdfium" ? dll : 0);
+        Native.FPDF_InitLibrary();
+        AppDomain.CurrentDomain.ProcessExit += (_, _) =>
+        {
+            lock (Gate) Native.FPDF_DestroyLibrary();
+        };
+    }
+
+    public (int Count, PdfPage FirstPage) Read(ReadOnlyMemory<byte> document, CancellationToken token)
+    {
+        lock (Gate)
+        {
+            token.ThrowIfCancellationRequested();
+            using var pdf = new Document(document);
+            var count = Native.FPDF_GetPageCount(pdf.Handle);
+            using var page = OpenPage(pdf, 0);
+            using var text = new Resource(Native.FPDFText_LoadPage(page.Handle), Native.FPDFText_ClosePage, "无法打开 PDF 文本层。");
+            var length = Native.FPDFText_CountChars(text.Handle);
+            if (length is < 0 or > 100_000) throw new InvalidDataException("PDF 文本层大小异常。");
+            var glyphs = new List<Glyph>(length);
+            for (var i = 0; i < length; i++)
+            {
+                if (i % 256 == 0) token.ThrowIfCancellationRequested();
+                var unicode = Native.FPDFText_GetUnicode(text.Handle, i);
+                if (Native.FPDFText_IsGenerated(text.Handle, i) == 1) continue;
+                var value = Rune.TryCreate((int)unicode, out var rune) ? rune.ToString() : "\uFFFD";
+                if (string.IsNullOrWhiteSpace(value) || unicode == 0x200B) continue;
+                var textObject = Native.FPDFText_GetTextObject(text.Handle, i);
+                var renderMode = textObject == 0 ? -1 : Native.FPDFTextObj_GetTextRenderMode(textObject);
+                bool transparentFill = Native.FPDFText_GetFillColor(text.Handle, i, out _, out _, out _, out var fillAlpha) == 1 && fillAlpha == 0;
+                bool transparentStroke = Native.FPDFText_GetStrokeColor(text.Handle, i, out _, out _, out _, out var strokeAlpha) == 1 && strokeAlpha == 0;
+                var suspicious = unicode is 0 or 0xFFFD || Native.FPDFText_HasUnicodeMapError(text.Handle, i) == 1 ||
+                    renderMode is 3 or 7 || value.Any(char.IsControl) ||
+                    (renderMode is 0 or 4 && transparentFill) || (renderMode is 1 or 5 && transparentStroke) ||
+                    (renderMode is 2 or 6 && transparentFill && transparentStroke);
+                if (Native.FPDFText_GetCharBox(text.Handle, i, out var left, out var right, out var bottom, out var top) != 0)
+                    glyphs.Add(new Glyph(value, left, bottom, right, top, suspicious)
+                    {
+                        Baseline = Native.FPDFText_GetCharOrigin(text.Handle, i, out _, out var baseline) != 0 &&
+                            double.IsFinite(baseline) ? baseline : null
+                    });
+                else if (suspicious)
+                    glyphs.Add(new(value, 0, 0, 0, 0, true));
+            }
+            var rotation = Native.FPDFPage_GetRotation(page.Handle);
+            // Character boxes are in unrotated page coordinates. PDFium applies /Rotate for rendering.
+            var width = Native.FPDF_GetPageWidthF(page.Handle);
+            var height = Native.FPDF_GetPageHeightF(page.Handle);
+            // PDFium supplies the MediaBox/CropBox intersection in the same page space as character boxes.
+            PageBounds? bounds = Native.FPDF_GetPageBoundingBox(page.Handle, out var box) != 0
+                ? new(box.Left, box.Bottom, box.Right, box.Top) : null;
+            return (count, rotation % 2 == 0 ? new(width, height, rotation, glyphs, bounds) :
+                new(height, width, rotation, glyphs, bounds));
+        }
+    }
+
+    public PageImage Render(ReadOnlyMemory<byte> document, int pageIndex, int maxEdge = 1600)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(maxEdge, 1);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(maxEdge, 4096);
+        lock (Gate)
+        {
+            using var pdf = new Document(document);
+            int count = Native.FPDF_GetPageCount(pdf.Handle);
+            using var page = OpenPage(pdf, Math.Clamp(pageIndex, 0, Math.Max(count - 1, 0)));
+            double width = Native.FPDF_GetPageWidthF(page.Handle), height = Native.FPDF_GetPageHeightF(page.Handle);
+            if (!double.IsFinite(width) || !double.IsFinite(height) || width <= 0 || height <= 0)
+                throw new InvalidDataException("PDF 页面尺寸无效。");
+            var scale = maxEdge / Math.Max(width, height);
+            int w = Math.Max(1, (int)Math.Round(scale * width));
+            int h = Math.Max(1, (int)Math.Round(scale * height));
+            using var bitmap = new Resource(Native.FPDFBitmap_Create(w, h, 0), Native.FPDFBitmap_Destroy, "无法创建 PDF 预览图。");
+            Native.FPDFBitmap_FillRect(bitmap.Handle, 0, 0, w, h, 0xFFFFFFFF);
+            Native.FPDF_RenderPageBitmap(bitmap.Handle, page.Handle, 0, 0, w, h, 0, 1);
+            var pixels = new byte[w * h * 4];
+            int stride = Native.FPDFBitmap_GetStride(bitmap.Handle);
+            var buffer = Native.FPDFBitmap_GetBuffer(bitmap.Handle);
+            for (int y = 0; y < h; y++) Marshal.Copy(buffer + y * stride, pixels, y * w * 4, w * 4);
+            return new(w, h, count, pixels);
+        }
+    }
+
+    private static Resource OpenPage(Document pdf, int index) =>
+        new(Native.FPDF_LoadPage(pdf.Handle, index), Native.FPDF_ClosePage, "无法打开 PDF 页面。");
+
+    private sealed class Document : IDisposable
+    {
+        private readonly System.Buffers.MemoryHandle pin;
+        public nint Handle { get; }
+        public unsafe Document(ReadOnlyMemory<byte> data)
+        {
+            pin = data.Pin();
+            Handle = Native.FPDF_LoadMemDocument64((nint)pin.Pointer, (nuint)data.Length, 0);
+            if (Handle != 0) return;
+            pin.Dispose();
+            throw new InvalidDataException(Native.FPDF_GetLastError() switch
+            {
+                4 => "PDF 已加密，需要密码。", 5 => "PDF 安全设置不受支持。", _ => "PDF 损坏或无法打开。"
+            });
+        }
+        public void Dispose()
+        {
+            Native.FPDF_CloseDocument(Handle);
+            pin.Dispose();
+        }
+    }
+
+    private sealed class Resource : IDisposable
+    {
+        private readonly Action<nint> release;
+        public Resource(nint handle, Action<nint> release, string failure)
+        {
+            if (handle == 0) throw new InvalidDataException(failure);
+            Handle = handle;
+            this.release = release;
+        }
+        public nint Handle { get; }
+        public void Dispose() => release(Handle);
+    }
+
+    private static class Native
+    {
+        private const string Dll = "pdfium";
+        [DllImport(Dll)] internal static extern void FPDF_InitLibrary();
+        [DllImport(Dll)] internal static extern void FPDF_DestroyLibrary();
+        [DllImport(Dll)] internal static extern nint FPDF_LoadMemDocument64(nint data, nuint size, nint password);
+        [DllImport(Dll)] internal static extern uint FPDF_GetLastError();
+        [DllImport(Dll)] internal static extern void FPDF_CloseDocument(nint doc);
+        [DllImport(Dll)] internal static extern int FPDF_GetPageCount(nint doc);
+        [DllImport(Dll)] internal static extern nint FPDF_LoadPage(nint doc, int page);
+        [DllImport(Dll)] internal static extern void FPDF_ClosePage(nint page);
+        [DllImport(Dll)] internal static extern int FPDFPage_GetRotation(nint page);
+        [DllImport(Dll)] internal static extern float FPDF_GetPageWidthF(nint page);
+        [DllImport(Dll)] internal static extern float FPDF_GetPageHeightF(nint page);
+        [DllImport(Dll)] internal static extern int FPDF_GetPageBoundingBox(nint page, out NativeRect rect);
+        [DllImport(Dll)] internal static extern nint FPDFText_LoadPage(nint page);
+        [DllImport(Dll)] internal static extern void FPDFText_ClosePage(nint text);
+        [DllImport(Dll)] internal static extern int FPDFText_CountChars(nint text);
+        [DllImport(Dll)] internal static extern uint FPDFText_GetUnicode(nint text, int index);
+        [DllImport(Dll)] internal static extern int FPDFText_IsGenerated(nint text, int index);
+        [DllImport(Dll)] internal static extern int FPDFText_HasUnicodeMapError(nint text, int index);
+        [DllImport(Dll)] internal static extern nint FPDFText_GetTextObject(nint text, int index);
+        [DllImport(Dll)] internal static extern int FPDFTextObj_GetTextRenderMode(nint textObject);
+        [DllImport(Dll)] internal static extern int FPDFText_GetFillColor(nint text, int index, out uint r, out uint g, out uint b, out uint a);
+        [DllImport(Dll)] internal static extern int FPDFText_GetStrokeColor(nint text, int index, out uint r, out uint g, out uint b, out uint a);
+        [DllImport(Dll)] internal static extern int FPDFText_GetCharBox(nint text, int index, out double left, out double right, out double bottom, out double top);
+        [DllImport(Dll)] internal static extern int FPDFText_GetCharOrigin(nint text, int index, out double x, out double y);
+        [DllImport(Dll)] internal static extern nint FPDFBitmap_Create(int width, int height, int alpha);
+        [DllImport(Dll)] internal static extern void FPDFBitmap_FillRect(nint bitmap, int x, int y, int width, int height, uint color);
+        [DllImport(Dll)] internal static extern int FPDFBitmap_GetStride(nint bitmap);
+        [DllImport(Dll)] internal static extern nint FPDFBitmap_GetBuffer(nint bitmap);
+        [DllImport(Dll)] internal static extern void FPDFBitmap_Destroy(nint bitmap);
+        [DllImport(Dll)] internal static extern void FPDF_RenderPageBitmap(nint bitmap, nint page, int x, int y, int width, int height, int rotate, int flags);
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativeRect
+    {
+        public float Left, Top, Right, Bottom;
+    }
+}

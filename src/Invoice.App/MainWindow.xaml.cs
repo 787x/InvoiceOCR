@@ -1,0 +1,488 @@
+using System.ComponentModel;
+using System.Diagnostics;
+using System.IO;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Data;
+using System.Windows.Input;
+using Invoice.Core;
+using Microsoft.Win32;
+
+namespace Invoice.App;
+
+public partial class MainWindow : Window
+{
+    private readonly string database;
+    private readonly WorkspaceView view = new();
+    private readonly Pdfium pdf = new();
+    private static readonly string[] StatusChoices = ["全部状态", "合格", "购买方税号不匹配", "待 OCR", "待人工复核", "重复／冲突",
+        "读取或解析失败", "文件状态已变化", "已重命名", "文件操作失败", "文件操作待恢复", "Excel 需重新导出", "待处理", "文件名需处理"];
+    private CancellationTokenSource? batchCancellation;
+    private CancellationTokenSource? previewCancellation;
+    private Preferences preferences = new();
+    private ClassicWorkspace? classic;
+    private bool classicActive, changingHistory, closeRequested;
+    private TextBox FolderBox => classicActive ? classic!.Folder : Folder;
+    private TextBox TaxBox => classicActive ? classic!.TaxId : TaxId;
+    private CheckBox IncludeChildren => classicActive ? classic!.Recursive : Recursive;
+    private ComboBox JobPicker => classicActive ? classic!.History : History;
+    private TextBox SearchBox => classicActive ? classic!.Search : Search;
+    private ComboBox StatusPicker => classicActive ? classic!.Filter : Filter;
+    private DataGrid ResultGrid => classicActive ? classic!.Results : Results;
+
+    public MainWindow(string database)
+    {
+        this.database = database;
+        InitializeComponent();
+        DataContext = view;
+        Filter.ItemsSource = StatusChoices;
+        Filter.SelectedIndex = 0;
+    }
+
+    private async void OnLoaded(object sender, RoutedEventArgs e)
+    {
+        await Operation("正在读取本地任务…", async () =>
+        {
+            preferences = await WithStore(store =>
+            {
+                new Renaming(store).Recover();
+                return store.ReadPreferences();
+            });
+            App.Rendering(preferences.SoftwareRendering);
+            SwitchLayout(preferences.ClassicLayout);
+            await Reload(null, useLatest: true, loadSettings: true);
+            view.Status(view.Job is { Finished: false } ? "上次任务尚未完成，可以继续整理。" : "");
+        });
+    }
+
+    private void OnClosing(object? sender, CancelEventArgs e)
+    {
+        if (!view.Idle)
+        {
+            e.Cancel = true;
+            closeRequested = true;
+            batchCancellation?.Cancel();
+            view.Status("正在保存任务，完成当前操作后关闭。");
+            return;
+        }
+        previewCancellation?.Cancel();
+    }
+
+    private async void OnFolder(object sender, RoutedEventArgs e)
+    {
+        var dialog = new OpenFolderDialog { Title = "选择包含发票的文件夹", InitialDirectory = FolderBox.Text };
+        if (dialog.ShowDialog(this) != true) return;
+        if (view.Job is null)
+        {
+            FolderBox.Text = dialog.FolderName;
+            return;
+        }
+        await Operation("正在准备新任务…", async () =>
+        {
+            await Reload(null, loadSettings: true);
+            FolderBox.Text = dialog.FolderName;
+            view.Status("已载入新任务默认设置。历史任务可从任务列表重新打开。");
+        });
+    }
+
+    private async void OnStart(object sender, RoutedEventArgs e)
+    {
+        string folder = FolderBox.Text;
+        string? tax = Normalize.TargetTaxId(TaxBox.Text);
+        if (!Path.IsPathFullyQualified(folder)) { Notice("请选择有效文件夹。"); return; }
+        if (tax is null) { Notice(Normalize.TargetTaxIdHint); return; }
+        var settings = new JobSettings(tax, IncludeChildren.IsChecked == true, preferences.AutoRename, preferences.OutputDirectory);
+        await RunBatch(null, folder, settings);
+    }
+
+    private async void OnResume(object sender, RoutedEventArgs e)
+    {
+        if (view.Job is { } job) await RunBatch(job, job.Folder, job.Settings);
+    }
+    private void OnPause(object sender, RoutedEventArgs e)
+    {
+        batchCancellation?.Cancel();
+        view.Status("正在暂停并保存…");
+    }
+
+    private async Task RunBatch(Job? job, string folder, JobSettings settings)
+    {
+        using var cancellation = new CancellationTokenSource();
+        batchCancellation = cancellation;
+        long? id = job?.Id;
+        var clock = Stopwatch.StartNew();
+        long last = -100;
+        IProgress<BatchProgress> progress = new Progress<BatchProgress>(view.Report);
+        await Operation("正在准备任务…", async () =>
+        {
+            view.Load(job is null ? null : job with { Finished = false }, []);
+            var outcome = await WithStore(store =>
+            {
+                var renaming = new Renaming(store);
+                renaming.Recover();
+                var active = job ?? store.AddJob(folder, settings);
+                id = active.Id;
+                var batch = new Batch(store, new NativeRecognizer(pdf));
+                var result = batch.Run(active, new ProgressAdapter(update =>
+                {
+                    var ticks = clock.ElapsedMilliseconds;
+                    if (update.Processed == update.Total || ticks - last >= 100)
+                    {
+                        last = ticks;
+                        progress.Report(update);
+                    }
+                }), cancellation.Token);
+                if (result.Job.Finished && active.Settings.AutoRename && !cancellation.IsCancellationRequested)
+                {
+                    progress.Report(new(0, 0, "正在执行设定的自动重命名…"));
+                    batch.CheckCurrent(result.Job);
+                    try
+                    {
+                        var initialPlan = renaming.Plan(result.Job, includePreviouslyRenamed: false);
+                        renaming.Execute(result.Job, initialPlan, cancellation.Token, includePreviouslyRenamed: false);
+                    }
+                    catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+                    {
+                        return new BatchResult(result.Job, [.. result.Warnings, "自动重命名已暂停，已完成的操作已保存。"]);
+                    }
+                }
+                return result;
+            });
+            await Reload(id, loadSettings: true);
+            view.ShowBatchOutcome(outcome.Warnings);
+        }, canPause: true, reloadId: () => id);
+        batchCancellation = null;
+    }
+
+    private async void OnTax(object sender, RoutedEventArgs e)
+    {
+        if (view.Job is not { } job) return;
+        string? tax = Normalize.TargetTaxId(TaxBox.Text);
+        if (tax is null) { Notice(Normalize.TargetTaxIdHint); return; }
+        await Operation("正在重新校验…", async () =>
+        {
+            await WithStore(store =>
+            {
+                new Batch(store, new NativeRecognizer(pdf)).Revalidate(job, tax);
+                return true;
+            });
+            await Reload(job.Id, loadSettings: true);
+            view.Status("已按当前税号重新校验。旧工作簿可重新导出。");
+        });
+    }
+
+    private async void OnHistory(object sender, SelectionChangedEventArgs e)
+    {
+        if (changingHistory || !view.Idle || sender != JobPicker || JobPicker.SelectedItem is not Job job || job.Id == view.Job?.Id) return;
+        await Operation("正在打开历史任务…", async () =>
+        {
+            await Reload(job.Id, loadSettings: true);
+            view.Status(job.Finished ? "已打开历史任务。" : "此任务尚未完成，可恢复继续。");
+        });
+    }
+
+    private void OnFilter(object sender, RoutedEventArgs e)
+    {
+        if (ResultGrid is null) return;
+        var collection = CollectionViewSource.GetDefaultView(ResultGrid.ItemsSource);
+        if (collection is null) return;
+        string query = SearchBox?.Text.Trim() ?? "";
+        int category = StatusPicker?.SelectedIndex ?? 0;
+        collection.Filter = item => item is InvoiceRow row &&
+            (query.Length == 0 || row.Name.Contains(query, StringComparison.OrdinalIgnoreCase) ||
+             row.CurrentPath.Contains(query, StringComparison.OrdinalIgnoreCase) ||
+             row.Fields.InvoiceNumber?.Contains(query, StringComparison.OrdinalIgnoreCase) == true ||
+             row.Fields.BuyerTaxId?.Contains(query, StringComparison.OrdinalIgnoreCase) == true) &&
+            category switch
+            {
+                1 => row.IsQualified,
+                2 => row.Validation == ValidationState.TaxMismatch,
+                3 => row.Status == "待 OCR",
+                4 => row.Status == "待人工复核",
+                5 => row.Validation is ValidationState.Conflict or ValidationState.DuplicateFile or ValidationState.DuplicateInvoice,
+                6 => row.Status == "读取或解析失败",
+                7 => row.Validation == ValidationState.Stale,
+                8 => row.Move == MoveState.Renamed && row.NameAdvice.Length == 0,
+                9 => row.Move == MoveState.Failed,
+                10 => row.FileOperationPending,
+                11 => row.Export == ExportState.Outdated,
+                12 => row.Validation == ValidationState.AwaitingScan || row.Automatic is null,
+                13 => row.NameAdvice.Length > 0,
+                _ => true
+            };
+    }
+
+    private void OnColumns(object sender, RoutedEventArgs e)
+    {
+        var visible = sender is CheckBox { IsChecked: true } ? Visibility.Visible : Visibility.Collapsed;
+        NumberColumn.Visibility = TaxColumn.Visibility = SourceColumn.Visibility = ExportColumn.Visibility = visible;
+    }
+
+    private void OnExpandTaskTools(object sender, RoutedEventArgs e) => SearchTools.IsExpanded = false;
+    private void OnExpandSearchTools(object sender, RoutedEventArgs e) => TaskTools.IsExpanded = false;
+
+    private void OnViewInvoice(object sender, RoutedEventArgs e) => ShowInvoice(this);
+
+    private void OnRowDoubleClick(object sender, MouseButtonEventArgs e)
+    {
+        if (e.OriginalSource is DependencyObject element && ItemsControl.ContainerFromElement(Results, element) is DataGridRow)
+            ShowInvoice(this);
+    }
+
+    private void ShowInvoice(Window owner)
+    {
+        if (view.Selected is not { } row) return;
+        new PreviewWindow(view, row, Preview) { Owner = owner }.ShowDialog();
+        previewCancellation?.Cancel();
+        if (classicActive) _ = Preview(row, 0);
+        else view.ShowPage(null, "", 0, 0);
+    }
+
+    private async Task Preview(InvoiceRow row, int index)
+    {
+        previewCancellation?.Cancel();
+        using var request = new CancellationTokenSource();
+        previewCancellation = request;
+        view.ShowPage(null, "正在载入预览…", 0, 0);
+        try
+        {
+            if (classicActive) await Task.Delay(75, request.Token);
+            var preview = await Task.Run(() => new PreviewReader(pdf).Read(row.CurrentPath, index, request.Token), request.Token);
+            if (!request.IsCancellationRequested)
+                view.ShowPage(preview.Image, "", Math.Clamp(index, 0, preview.Count - 1), preview.Count);
+        }
+        catch (OperationCanceledException) when (request.IsCancellationRequested) { }
+        catch (Exception ex)
+        {
+            if (!request.IsCancellationRequested) view.ShowPage(null, $"无法预览：{ex.Message}", 0, 0);
+        }
+        finally { if (previewCancellation == request) previewCancellation = null; }
+    }
+
+    private async void OnReview(object sender, RoutedEventArgs e)
+    {
+        if (view.Selected is not { } row || view.Job is not { } job) return;
+        if (row.Hash is null || row.FileOperationPending ||
+            row.Validation is ValidationState.Stale or ValidationState.AwaitingScan ||
+            row.Automatic?.Cardinality == Cardinality.Multiple)
+        {
+            Notice("当前文件不可确认。请检查文件状态；多张发票须先在其他工具中分开，再重新扫描。");
+            return;
+        }
+        var dialog = new ReviewDialog(row, ShowInvoice) { Owner = this };
+        if (dialog.ShowDialog() != true) return;
+        await Operation("正在保存复核并重新校验…", async () =>
+        {
+            await WithStore(store =>
+            {
+                new Batch(store, new NativeRecognizer(pdf)).CompleteReview(job, row.Id, dialog.Reviewed!, dialog.Note);
+                return true;
+            });
+            await Reload(job.Id);
+            view.Status("复核已保存。若已导出，请重新导出；重命名计划需重新预览。");
+        });
+    }
+
+    private async void OnExport(object sender, RoutedEventArgs e)
+    {
+        if (view.Job is not { } job) return;
+        var dialog = new SaveFileDialog
+        {
+            Title = "保存 Excel 工作簿", Filter = "Excel 工作簿 (*.xlsx)|*.xlsx", DefaultExt = ".xlsx",
+            FileName = $"发票汇总-{DateTime.Now:yyyyMMdd-HHmmss}.xlsx", OverwritePrompt = false,
+            InitialDirectory = Directory.Exists(job.Settings.OutputDirectory) ? job.Settings.OutputDirectory : job.Folder
+        };
+        if (dialog.ShowDialog(this) != true) return;
+        await Operation("正在核对文件并导出工作簿…", async () =>
+        {
+            await WithStore(store =>
+            {
+                var batch = new Batch(store, new NativeRecognizer(pdf));
+                batch.CheckCurrent(job);
+                new ExcelExport(store).Save(job, dialog.FileName, () => batch.CheckCurrent(job));
+                return true;
+            });
+            await Reload(job.Id);
+            view.Status($"已导出  {dialog.FileName}");
+        });
+    }
+
+    private async void OnRename(object sender, RoutedEventArgs e)
+    {
+        if (view.Job is not { } job) return;
+        await Operation("正在生成重命名计划…", async () =>
+        {
+            var plan = await WithStore(store =>
+            {
+                new Batch(store, new NativeRecognizer(pdf)).CheckCurrent(job);
+                return new Renaming(store).Plan(job);
+            });
+            if (plan.Count == 0) { Notice("当前任务没有符合文件操作条件的发票。"); return; }
+            var dialog = new PlanDialog(plan) { Owner = this };
+            if (dialog.ShowDialog() != true) { view.Status("已关闭重命名计划。"); return; }
+            view.Status("正在执行重命名…");
+            await WithStore(store =>
+            {
+                new Batch(store, new NativeRecognizer(pdf)).CheckCurrent(job);
+                new Renaming(store).Execute(job, plan);
+                return true;
+            });
+            await Reload(job.Id);
+                view.Status("改名处理结束。可在「文件操作」列查看结果。");
+        });
+    }
+
+    private async void OnUndo(object sender, RoutedEventArgs e)
+    {
+        if (view.Job is not { } job || MessageBox.Show(this, "撤销此任务中仍可撤销的重命名？", Title,
+            MessageBoxButton.OKCancel, MessageBoxImage.Question) != MessageBoxResult.OK) return;
+        await Operation("正在撤销重命名…", async () =>
+        {
+            await WithStore(store =>
+            {
+                var service = new Renaming(store);
+                service.Recover();
+                service.Undo(job);
+                return true;
+            });
+            await Reload(job.Id);
+            view.Status("撤销处理结束，请查看各文件的操作状态。");
+        });
+    }
+
+    private async void OnSettings(object sender, RoutedEventArgs e)
+    {
+        var dialog = new SettingsDialog(preferences) { Owner = this };
+        if (dialog.ShowDialog() != true) return;
+        var chosen = dialog.Value;
+        await Operation("正在保存设置…", async () =>
+        {
+            await WithStore(store => { store.SavePreferences(chosen); return true; });
+            preferences = chosen;
+            SwitchLayout(chosen.ClassicLayout);
+            if (view.Job is null)
+            {
+                TaxBox.Text = chosen.BuyerTaxId;
+                IncludeChildren.IsChecked = chosen.Recursive;
+            }
+            App.Rendering(chosen.SoftwareRendering);
+            view.Status("新任务默认设置已保存。当前历史任务继续使用自己的设置。");
+        });
+    }
+
+    private async Task Reload(long? id, bool useLatest = false, bool loadSettings = false)
+    {
+        var saved = await WithStore(store =>
+        {
+            var jobs = store.Jobs();
+            var job = id is { } key ? jobs.FirstOrDefault(j => j.Id == key) : useLatest ? jobs.FirstOrDefault() : null;
+            return (jobs, job, rows: job is null ? Array.Empty<InvoiceRow>() : store.Rows(job.Id));
+        });
+        long? selected = view.Selected?.Id;
+        changingHistory = true;
+        try
+        {
+            JobPicker.ItemsSource = saved.jobs;
+            JobPicker.SelectedItem = saved.job;
+            view.Load(saved.job, saved.rows);
+            OnFilter(this, new RoutedEventArgs());
+            ResultGrid.SelectedItem = saved.rows.FirstOrDefault(r => r.Id == selected) ?? ResultGrid.Items.OfType<InvoiceRow>().FirstOrDefault();
+            if (loadSettings)
+            {
+                FolderBox.Text = saved.job?.Folder ?? "";
+                TaxBox.Text = saved.job?.Settings.BuyerTaxId ?? preferences.BuyerTaxId;
+                IncludeChildren.IsChecked = saved.job?.Settings.Recursive ?? preferences.Recursive;
+            }
+        }
+        finally { changingHistory = false; }
+    }
+
+    private void SwitchLayout(bool useClassic)
+    {
+        if (classicActive == useClassic) return;
+        string folder = FolderBox.Text, tax = TaxBox.Text, query = SearchBox.Text;
+        bool? recursive = IncludeChildren.IsChecked;
+        int filter = StatusPicker.SelectedIndex;
+        var jobs = JobPicker.ItemsSource;
+        var selected = view.Selected;
+        previewCancellation?.Cancel();
+        if (useClassic && classic is null)
+        {
+            classic = new ClassicWorkspace();
+            classic.Filter.ItemsSource = StatusChoices;
+            classic.Settings.Click += OnSettings;
+            classic.SelectFolder.Click += OnFolder;
+            classic.Start.Click += OnStart;
+            classic.Pause.Click += OnPause;
+            classic.Resume.Click += OnResume;
+            classic.Revalidate.Click += OnTax;
+            classic.Review.Click += OnReview;
+            classic.Export.Click += OnExport;
+            classic.Rename.Click += OnRename;
+            classic.Undo.Click += OnUndo;
+            classic.History.SelectionChanged += OnHistory;
+            classic.Search.TextChanged += OnFilter;
+            classic.Filter.SelectionChanged += OnFilter;
+            classic.Results.SelectionChanged += async (_, _) =>
+            {
+                if (!classicActive) return;
+                if (classic.Results.SelectedItem is InvoiceRow row) await Preview(row, 0);
+                else
+                {
+                    previewCancellation?.Cancel();
+                    view.ShowPage(null, "选择文件以查看预览", 0, 0);
+                }
+            };
+            classic.Previous.Click += async (_, _) => { if (view.Selected is { } row) await Preview(row, view.PageIndex - 1); };
+            classic.Next.Click += async (_, _) => { if (view.Selected is { } row) await Preview(row, view.PageIndex + 1); };
+            ClassicHost.Content = classic;
+        }
+        classicActive = useClassic;
+        ClassicHost.Visibility = useClassic ? Visibility.Visible : Visibility.Collapsed;
+        LargeWorkspace.Visibility = useClassic ? Visibility.Collapsed : Visibility.Visible;
+        FolderBox.Text = folder;
+        TaxBox.Text = tax;
+        IncludeChildren.IsChecked = recursive;
+        SearchBox.Text = query;
+        StatusPicker.SelectedIndex = Math.Max(filter, 0);
+        JobPicker.ItemsSource = jobs;
+        JobPicker.SelectedItem = view.Job;
+        ResultGrid.SelectedItem = selected;
+        if (useClassic && selected is not null) _ = Preview(selected, 0);
+        else view.ShowPage(null, "选择文件以查看预览", 0, 0);
+    }
+
+    private async Task Operation(string message, Func<Task> action, bool canPause = false, Func<long?>? reloadId = null)
+    {
+        if (!view.Idle) return;
+        view.Busy(true, canPause);
+        view.Status(message);
+        try { await action(); }
+        catch (Exception ex)
+        {
+            try { await Reload(reloadId?.Invoke() ?? view.Job?.Id); }
+            catch (Exception reload) { view.Status($"无法刷新任务：{reload.Message}"); }
+            if (!closeRequested) Notice(ex.Message);
+        }
+        finally
+        {
+            view.Busy(false);
+            if (closeRequested) Close();
+        }
+    }
+
+    private Task<T> WithStore<T>(Func<Store, T> action) => Task.Run(() =>
+    {
+        using var store = new Store(database);
+        return action(store);
+    });
+    private void Notice(string message)
+    {
+        view.Status(message);
+        MessageBox.Show(this, message, Title, MessageBoxButton.OK, MessageBoxImage.Information);
+    }
+    private sealed class ProgressAdapter(Action<BatchProgress> report) : IProgress<BatchProgress>
+    {
+        public void Report(BatchProgress value) => report(value);
+    }
+}

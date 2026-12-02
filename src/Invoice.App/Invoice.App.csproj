@@ -1,0 +1,38 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows10.0.19041.0</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <AssemblyName>InvoiceDesk</AssemblyName>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../Invoice.Core/Invoice.Core.csproj" />
+    <PackageReference Include="PhotoSauce.NativeCodecs.Libwebp" Version="1.6.0-preview1" />
+    <None Include="../../third-party/**/*" Link="licenses/%(RecursiveDir)%(Filename)%(Extension)"
+          CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
+  <Target Name="IncludeRuntimeLicenseFiles" AfterTargets="ComputeResolvedFilesToPublishList" Condition="'$(SelfContained)' == 'true'">
+    <ItemGroup>
+      <_RuntimeLicenseDirectory Include="@(ResolvedRuntimePack)"
+          Condition="'%(ResolvedRuntimePack.NuGetPackageId)' != 'Microsoft.AspNetCore.App.Runtime.win-x64'" />
+      <_RuntimeLicense Include="%(_RuntimeLicenseDirectory.PackageDirectory)/LICENSE.TXT"
+                       Condition="Exists('%(_RuntimeLicenseDirectory.PackageDirectory)/LICENSE.TXT')">
+        <PackageId>%(_RuntimeLicenseDirectory.NuGetPackageId)</PackageId>
+      </_RuntimeLicense>
+      <_RuntimeLicense Include="%(_RuntimeLicenseDirectory.PackageDirectory)/LICENSE"
+                       Condition="Exists('%(_RuntimeLicenseDirectory.PackageDirectory)/LICENSE')">
+        <PackageId>%(_RuntimeLicenseDirectory.NuGetPackageId)</PackageId>
+      </_RuntimeLicense>
+      <_RuntimeLicense Include="%(_RuntimeLicenseDirectory.PackageDirectory)/THIRD-PARTY-NOTICES.TXT"
+                       Condition="Exists('%(_RuntimeLicenseDirectory.PackageDirectory)/THIRD-PARTY-NOTICES.TXT')">
+        <PackageId>%(_RuntimeLicenseDirectory.NuGetPackageId)</PackageId>
+      </_RuntimeLicense>
+      <ResolvedFileToPublish Include="@(_RuntimeLicense)">
+        <RelativePath>licenses/dotnet/%(_RuntimeLicense.PackageId)/%(_RuntimeLicense.Filename)%(_RuntimeLicense.Extension)</RelativePath>
+        <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+      </ResolvedFileToPublish>
+    </ItemGroup>
+  </Target>
+</Project>
