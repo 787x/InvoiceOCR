@@ -115,7 +115,7 @@
                     </DataGrid.Columns>
                 </DataGrid>
                 <WrapPanel Grid.Row="3" IsEnabled="{Binding Idle}" Margin="0,8,0,0"
-                           Visibility="{Binding HasRows, Converter={StaticResource ShowWhenTrue}}">
+                           Visibility="{Binding HasJob, Converter={StaticResource ShowWhenTrue}}">
                     <Button Content="查看原件和详情" Click="OnViewInvoice" IsEnabled="{Binding HasSelection}"/>
                     <Button Content="重跑本地 OCR" Click="OnRetryOcr" IsEnabled="{Binding HasSelection}"/>
                     <Button Content="人工复核…" Click="OnReview" IsEnabled="{Binding HasSelection}"/>

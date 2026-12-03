@@ -51,6 +51,8 @@ public sealed class WpfWorkflowTests
                     Assert.Equal(historyFolder, ((TextBox)window.FindName("Folder")).Text);
                     Assert.Equal(PdfFixture.Buyer, ((TextBox)window.FindName("TaxId")).Text);
                     Assert.False(((CheckBox)window.FindName("Recursive")).IsChecked);
+                    Assert.Contains(Children<Button>(window), button =>
+                        Equals(button.Content, "导出 Excel…") && button.IsVisible && button.IsEnabled);
                     var saveTaxes = InDialog(app, "软件设置", dialog =>
                     {
                         var input = Children<TextBox>(dialog).Single(box =>
