@@ -137,6 +137,53 @@ public sealed class RealOcrTests(ITestOutputHelper output)
         output.WriteLine(WorkspaceView.DescribeLocal(result));
     }
 
+    [InstalledOcrFact]
+    [Trait("Category", "RealOcrDirection")]
+    public void OptionalContentRotationConfirmsAnUnmarkedSidewaysInvoice()
+    {
+        var settings = InstalledSettings(Environment.GetEnvironmentVariable("INVOICE_DESK_OCR_TEST_CONFIG")!) with { Rotate = 0, AutoRotate = true };
+        var pdf = new Pdfium();
+        var rotated = new OcrImageReader(pdf, 270).Read(PdfFixture.Invoice(reversed: false,
+            upperAmount: "陆拾捌元玖角整", printedNumber: ExpectedNumber), true, settings.MaxEdge, default);
+        using var ocr = new LocalInvoiceOcr(settings, new OcrImageReader(pdf, 0), WorkerPath);
+        var result = ocr.Recognize(rotated.Png, false, null, ocr.Version(default) ?? "", default);
+        output.WriteLine(WorkspaceView.DescribeLocal(result));
+        AssertNormal(result, PdfFixture.Buyer);
+        Assert.Equal(90, result.Local?.ContentRotation);
+    }
+
+    [InstalledOcrFact]
+    [Trait("Category", "RealOcrPages")]
+    public void VerificationOnlyTestsEveryPdfPageAndTiffFrame()
+    {
+        var settings = InstalledSettings(Environment.GetEnvironmentVariable("INVOICE_DESK_OCR_TEST_CONFIG")!);
+        var pdf = new Pdfium();
+        var reader = new OcrImageReader(pdf, 0);
+        using var ocr = new LocalInvoiceOcr(settings, reader, WorkerPath);
+        var pdfResult = ocr.TestImage(PdfFixture.Invoice(pages: 2), true, false, true, default);
+        var tiff = new TiffBitmapEncoder();
+        var first = pdf.Render(PdfFixture.Invoice(), 0, 1280);
+        var pixels = BitmapSource.Create(first.Width, first.Height, 96, 96, System.Windows.Media.PixelFormats.Bgr32, null, first.Bgra, first.Width * 4);
+        tiff.Frames.Add(BitmapFrame.Create(pixels));
+        tiff.Frames.Add(BitmapFrame.Create(pixels));
+        using var buffer = new MemoryStream();
+        tiff.Save(buffer);
+        var tiffResult = ocr.TestImage(buffer.ToArray(), false, false, true, default);
+        foreach (var result in new[] { pdfResult, tiffResult })
+        {
+            var pages = Assert.IsType<OcrPageResult[]>(result.Local?.Pages);
+            Assert.Equal(new[] { 1, 2 }, pages.Select(page => page.Page));
+            Assert.All(pages, page =>
+            {
+                Assert.False(page.Result.IsTrusted);
+                Assert.Null(page.Result.Local?.Xiaomi);
+                var reading = Assert.IsType<OcrReading>(page.Result.Local?.Paddle);
+                Assert.False(reading.Failed, string.Join(" ", reading.Issues));
+                Assert.Equal("CPU / ONNX Runtime", reading.Execution?.Device);
+            });
+        }
+    }
+
     [InstalledOcrFact(extended: true)]
     [Trait("Category", "RealOcrExtended")]
     public void DetectsRotatedAndCompressedImageInvoices()

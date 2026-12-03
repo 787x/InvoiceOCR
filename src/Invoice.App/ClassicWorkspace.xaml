@@ -82,6 +82,7 @@
                 <ComboBox x:Name="CategoryFilter" Width="110" Margin="0,0,12,4" AutomationProperties.Name="消费分类筛选"/>
                 <StackPanel Orientation="Horizontal" IsEnabled="{Binding Idle}">
                     <Button x:Name="RetryOcr" Content="重跑本地 OCR" IsEnabled="{Binding HasSelection}"/>
+                    <Button x:Name="RotateOcr" Content="旋转后重跑…" IsEnabled="{Binding HasSelection}"/>
                     <Button x:Name="Review" Content="人工复核" IsEnabled="{Binding HasSelection}"/>
                     <Button x:Name="Classification" Content="发票分类…" IsEnabled="{Binding HasJob}"/>
                     <Button x:Name="Export" Content="导出 Excel" IsEnabled="{Binding Finished}"/>

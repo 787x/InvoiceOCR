@@ -56,6 +56,7 @@ public sealed class WorkspaceView : INotifyPropertyChanged
     public string PreviewMessage { get; private set; } = "选择文件以查看预览";
     public int PageIndex { get; private set; }
     private int PageCount { get; set; }
+    public bool HasMultiplePages => PageCount > 1;
     public bool HasPreviousPage => PageIndex > 0;
     public bool HasNextPage => PageIndex + 1 < PageCount;
     public string PageLabel => PageCount == 0 ? "" : $"{PageIndex + 1} / {PageCount}";
@@ -140,6 +141,7 @@ public sealed class WorkspaceView : INotifyPropertyChanged
     {
         var local = recognition.Local;
         var lines = new List<string> { recognition.State == RecognitionState.LocalConsensus ? "本地双模型一致" : "本地 OCR 详情" };
+        if (local?.ContentRotation is int angle) lines.Add($"按票面复识确认额外旋转 {angle}°");
         if (local?.PreparationMs is long prepare) lines.Add($"图像预处理 {prepare / 1000d:F3} 秒");
         if (local?.Pages is { Length: > 0 } pages)
             foreach (var item in pages)
@@ -171,6 +173,8 @@ public sealed class WorkspaceView : INotifyPropertyChanged
                 if (profile.DriverFreeMiBAtLoad is int free) lines.Add($"加载时驱动报告可用 {free} MiB");
                 if (profile.ResourceReferenceMiB is int target) lines.Add($"日志缓冲区参考目标 {target} MiB");
                 if (profile.ProcessCpuTimeMs is double cpuTime) lines.Add($"进程累计 CPU 时间 {cpuTime / 1000:F2} 秒");
+                if (profile.ParameterSources is { Length: > 0 } parameters) lines.AddRange(parameters);
+                if (profile.ResourceFailure is { } resource) lines.Add("内存分配错误类型 " + resource);
                 if (profile.RetryReason is { } retry) lines.Add(retry);
                 if (profile.FinishReason is { } finish) lines.Add($"生成结束状态 {finish} · token 预算 {profile.MaxTokens}");
             }

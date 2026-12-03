@@ -8,6 +8,8 @@ namespace Invoice.App;
 
 internal sealed class OcrImageReader(IPdfPageRenderer pdf, int rotate) : IOcrImageReader
 {
+    public IOcrImageReader WithRotation(int degrees) => new OcrImageReader(pdf, degrees);
+
     public OcrPage Read(byte[] snapshot, bool isPdf, int maxEdge, CancellationToken token)
     {
         var page = ReadPage(snapshot, isPdf, maxEdge, 0, token);
@@ -23,7 +25,7 @@ internal sealed class OcrImageReader(IPdfPageRenderer pdf, int rotate) : IOcrIma
         PageBounds? pdfBounds = null;
         if (isPdf)
         {
-            var page = pdf.Render(snapshot, index, maxEdge);
+            var page = pdf.Render(snapshot, index, maxEdge, token);
             pageCount = page.PageCount;
             pdfBounds = page.Bounds;
             pdfRotation = page.Rotation;
@@ -43,7 +45,7 @@ internal sealed class OcrImageReader(IPdfPageRenderer pdf, int rotate) : IOcrIma
             if (orientation >= 5) (width, height) = (height, width);
             if (width < 1 || height < 1)
                 throw new InvalidDataException("图片尺寸超出处理范围。");
-            using var scaled = new MemoryStream();
+            using var scaled = new CancellableBuffer(token);
             var settings = new ProcessImageSettings
             {
                 Width = Math.Min(maxEdge, frame.Width), Height = Math.Min(maxEdge, frame.Height), ResizeMode = CropScaleMode.Max,
@@ -51,7 +53,7 @@ internal sealed class OcrImageReader(IPdfPageRenderer pdf, int rotate) : IOcrIma
                 DecoderOptions = pageCount > 1 ? new TiffDecoderOptions(index..(index + 1)) : null
             };
             settings.TrySetEncoderFormat(ImageMimeTypes.Png);
-            using var input = new MemoryStream(snapshot, writable: false);
+            using var input = new CancellableBuffer(snapshot, token);
             MagicImageProcessor.ProcessImage(input, scaled, settings);
             token.ThrowIfCancellationRequested();
             if (extraRotation == 0)
@@ -66,12 +68,39 @@ internal sealed class OcrImageReader(IPdfPageRenderer pdf, int rotate) : IOcrIma
         }
         token.ThrowIfCancellationRequested();
         if (extraRotation != 0) image = new TransformedBitmap(image, new RotateTransform(extraRotation));
-        using var output = new MemoryStream();
+        using var output = new CancellableBuffer(token);
         var encoder = new PngBitmapEncoder();
         encoder.Frames.Add(BitmapFrame.Create(image));
         encoder.Save(output);
         return new(output.ToArray(), image.PixelWidth, image.PixelHeight, width, height, orientation, Page: index + 1, ExtraRotation: extraRotation,
             PdfBounds: pdfBounds, PdfRotation: pdfRotation, PageCount: pageCount);
+    }
+
+    private sealed class CancellableBuffer : MemoryStream
+    {
+        private readonly CancellationToken token;
+        public CancellableBuffer(CancellationToken token) => this.token = token;
+        public CancellableBuffer(byte[] bytes, CancellationToken token) : base(bytes, writable: false) => this.token = token;
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            token.ThrowIfCancellationRequested();
+            return base.Read(buffer, offset, count);
+        }
+        public override int Read(Span<byte> buffer)
+        {
+            token.ThrowIfCancellationRequested();
+            return base.Read(buffer);
+        }
+        public override void Write(byte[] buffer, int offset, int count)
+        {
+            token.ThrowIfCancellationRequested();
+            base.Write(buffer, offset, count);
+        }
+        public override void Write(ReadOnlySpan<byte> buffer)
+        {
+            token.ThrowIfCancellationRequested();
+            base.Write(buffer);
+        }
     }
 
     private static bool Animated(ReadOnlySpan<byte> data)

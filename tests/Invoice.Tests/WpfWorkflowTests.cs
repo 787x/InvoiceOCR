@@ -202,13 +202,14 @@ public sealed class WpfWorkflowTests
                     Assert.False(((CheckBox)window.FindName("Recursive")).IsChecked);
                     var modelSettings = InDialog(app, "软件设置", async settings =>
                     {
-                        var ocr = InDialog(app, "本地 OCR 设置", dialog =>
+                        var ocr = InDialog(app, "本地 OCR 设置", async dialog =>
                         {
                             var models = Children<Expander>(dialog).Single(expander => Equals(expander.Header, "模型管理"));
                             var hardware = Children<Expander>(dialog).Single(expander => Equals(expander.Header, "硬件与性能"));
                             models.IsExpanded = hardware.IsExpanded = true;
                             dialog.UpdateLayout();
                             Assert.Contains(Children<ComboBox>(models), box => Equals(box.SelectedValue, "built-in"));
+                            await WaitFor(() => Children<TextBlock>(models).Any(t => t.IsVisible && t.Text.Contains("Xiaomi-OCR-0.gguf")));
                             var visibleText = string.Join(" ", Children<TextBlock>(models).Where(t => t.IsVisible).Select(t => t.Text));
                             Assert.Contains("Xiaomi-OCR-0.gguf", visibleText);
                             Assert.Contains("mmproj-f16.gguf", visibleText);
@@ -217,16 +218,23 @@ public sealed class WpfWorkflowTests
                                 System.Windows.Automation.AutomationProperties.GetName(box) == "llama-server.exe（留空用内置）");
                             customServer.Text = Path.Combine(temp.Root, "missing", "llama-server.exe");
                             Click(dialog, "刷新解析路径、模型和规格");
-                            Assert.Contains(Children<TextBlock>(models), text => text.Text.Contains(customServer.Text));
+                            await WaitFor(() => Children<TextBlock>(models).Any(text => text.Text.Contains(customServer.Text)));
                             Children<Button>(models).Single(b => Equals(b.Content, "恢复本组默认")).RaiseEvent(new(Button.ClickEvent));
                             Assert.Empty(customServer.Text);
 
+                            var gpuMode = Children<ComboBox>(hardware).Single(box =>
+                                System.Windows.Automation.AutomationProperties.GetName(box) == "GPU 卸载方式");
+                            Assert.Equal("auto", gpuMode.SelectedValue);
+                            gpuMode.SelectedValue = "manual";
+                            dialog.UpdateLayout();
                             var gpuLayers = Children<TextBox>(hardware).Single(box =>
-                                System.Windows.Automation.AutomationProperties.GetName(box).StartsWith("GPU 层数"));
+                                System.Windows.Automation.AutomationProperties.GetName(box) == "手动 GPU 卸载层数");
+                            gpuLayers.Text = "abc";
+                            Assert.Equal(Brushes.Firebrick, gpuLayers.BorderBrush);
                             gpuLayers.Text = "128";
                             Assert.Equal("128", gpuLayers.Text);
                             Children<Button>(hardware).Single(b => Equals(b.Content, "恢复本组默认")).RaiseEvent(new(Button.ClickEvent));
-                            Assert.Equal("-1", gpuLayers.Text);
+                            Assert.Equal("auto", gpuMode.SelectedValue);
                             dialog.Close();
                         });
                         try

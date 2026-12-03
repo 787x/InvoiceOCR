@@ -1,6 +1,6 @@
 # Windows 本地双 OCR
 
-当前整改、BF16 实测及未完成事项见 [本地 OCR 整改与验收记录](ocr-overhaul.md)。
+初次整改见 [本地 OCR 整改与验收记录](ocr-overhaul.md)。当前行为和复验见 [PR #4 第二轮审查整改](ocr-review-2.md)。
 
 可靠原生 PDF 继续直接解析。扫描 PDF、TIFF 和普通图片可用双本地 OCR。多页 PDF 和多帧 TIFF 分页保留证据，整份多页文件继续按多票保护处理。两个引擎各自读取同一哈希对应的文件快照，然后比较发票号码、开票日期、价税合计和购买方税号。填写一个或多个目标税号时，真实税号未匹配清单中的任何一项会进入税号异常。留空时跳过此项核对。模型意见不一致、缺少字段、版式或单票条件不明时，可在原件旁查看证据并人工复核。
 
@@ -38,7 +38,7 @@
 
 PP-OCRv6 工作进程直接复用官方检测、裁剪、识别、字典和解码，强制使用 `CPUExecutionProvider`。识别字典位于识别模型的 `inference.yml`。发布基线为 medium。切换 small 时，在准备脚本中使用 `-Variant small`，并在界面选择 small 和对应的两个模型目录。
 
-Xiaomi 模型使用 Qwen3.5 多模态 GGUF、匹配的视觉投影器和 llama.cpp 图像预处理。KIE 提示词和 JSON 协议在 `src/Invoice.Core/Ocr/invoice-kie.txt`。自定义内容会与内置协议一起提交，可在设置中预览。默认使用 GGUF 的 Jinja 模板，发送单图和单条用户消息，并用 JSON Schema 约束响应。C# 验证生成是否正常结束，并独立检查 JSON、字段类型、字段证据及业务约束。PP-OCRv6 的文本框坐标为处理后图像的像素坐标，原点在左上。关联记录含输出尺寸、原件尺寸、EXIF 方向、追加旋转及 PDF 页框和旋转。Xiaomi 的 KIE 返回文本证据。全页复核读不到票头而关键字段已有证据时，PP-OCRv6 会对原页上方局部降低亮色印章干扰，再单独读取票头。仍需两边确认一致的票种与单票条件。主引擎在大写栏重复小写金额时，只在复核引擎读到的中文大写与两边小写金额精确一致的情况下完成金额核对。
+Xiaomi 模型使用 Qwen3.5 多模态 GGUF、匹配的视觉投影器和 llama.cpp 图像预处理。KIE 提示词和 JSON 协议在 `src/Invoice.Core/Ocr/invoice-kie.txt`。模型按票面中文标签返回金额和其他字段，解析到原有业务字段后继续独立核验。自定义内容会与内置协议一起提交，可在设置中预览。默认使用 GGUF 的 Jinja 模板，发送单图和单条用户消息，并用 JSON Schema 约束响应。C# 验证生成是否正常结束，并独立检查 JSON、字段类型、字段证据及业务约束。PP-OCRv6 的文本框坐标为处理后图像的像素坐标，原点在左上。关联记录含输出尺寸、原件尺寸、EXIF 方向、追加旋转及 PDF 页框和旋转。Xiaomi 的 KIE 返回文本证据。全页复核读不到票头而关键字段已有证据时，PP-OCRv6 会对原页上方局部降低亮色印章干扰，再单独读取票头。仍需两边确认一致的票种与单票条件。主引擎在大写栏重复小写金额时，只在复核引擎读到的中文大写与两边小写金额精确一致的情况下完成金额核对。
 
 [llama.cpp b10568](https://github.com/ggml-org/llama.cpp/releases/tag/b10568) · [Xiaomi-OCR-0](https://github.com/xiaomi-research/Xiaomi-OCR-0) · [prithivMLmods 权重](https://huggingface.co/prithivMLmods/Xiaomi-OCR-0-GGUF/tree/7bbfa072e0f3d70ac722e26fbccef5b9f64b7121) · [xzl01 F16 投影器](https://github.com/xzl01/Xiaomi-OCR-0-GGUF/releases/tag/v1.0.0) · [richardyoung 量化](https://huggingface.co/richardyoung/Xiaomi-OCR-0-GGUF/tree/a0cb6d2813d1bf778f06d22bb7a78e35bc4287b8) · [PaddleOCR 文档](https://www.paddleocr.ai/latest/en/version3.x/algorithm/PP-OCRv6/PP-OCRv6.html)
 
@@ -96,8 +96,8 @@ build-mx150\bin\llama-server.exe --list-devices
 | 参数关系 | 手动 UBatch 不得超过手动 Batch，手动视觉下限不得超过手动上限。实际模板、视觉输入和输出可用上下文由服务检查。概率域、正图像尺寸、90° 像素旋转步长和发票证据置信度要求保留。 |
 | llama.cpp 默认 | 打包 b10568 支持已移除的 `--fit off`、`--flash-attn off`、`--parallel 1`、`--cache-ram 0`、`--ctx-checkpoints 0`、`--no-context-shift`、`--image-min-tokens 1024`、`--no-warmup`。该版本默认 fit 开启、Flash Attention 自动、并发槽自动、缓存 8192 MiB、检查点 32、上下文移位关闭、视觉下限由模型决定、预热开启。默认请求由聊天接口选择非流式和提示缓存行为，推理输出采用模板的思考格式。Flash Attention 和 KV 类型可手动指定。 |
 | 进程隔离 | llama-server 保留随机回环端口、一次性密钥、连接 PID 校验、限制跨源、离线模式及关闭 Web UI。仅移除可能改变服务路由、来源和暴露面的环境项。继承其他 llama/ggml/CUDA 环境参数并计入缓存指纹。实际生效值依后端可提供的信息展示。 |
-| OOM 和超时 | 后端实际报告分配失败才允许一次可取消重试。GPU 投影已生效时可改 CPU 投影，否则使用已观测卸载层数减半。无法知道原卸载层数时会报告失败。原配置不会写回。启动和推理分别默认 180 秒，0 停用应用层计时器，仍可取消。正数上限来自 .NET 计时器约 49 天的范围。截断可配置一次更大的生成预算。每个文件最多额外运行一次重试。 |
-| 图像及输入保护 | EXIF/PDF 旋转和追加旋转使用共同坐标几何。PDF 按页、TIFF 按帧处理。动画 APNG/WebP 延续多图保护。保留 128 MiB 文件快照上限、PDF 的 .NET 缓冲区容量及每条 OCR 响应的 64 MiB 级协议边界，用于控制分配和异常响应，原有像素和框数/长度上限已移除。个别非法文本框会跳过。 |
+| OOM 和超时 | 已识别的 GPU 分配失败才触发降载，尝试一次。已有实际卸载数据时使用实测层数，早期失败可参考 GGUF 层数，无法获得层数时尝试纯 CPU。成功的临时降载在当前实例内保留。启动和推理分别默认 180 秒，0 停用应用层计时器。明确截断最多使用配置的更高预算重试一次，与资源重试独立。每页最多三次尝试，均可取消。 |
+| 图像及输入保护 | EXIF/PDF 旋转和追加旋转使用共同坐标几何。PDF 按页、TIFF 按帧处理，单引擎测试也可逐页诊断。原件预览可另存单页图像供独立核对。可为一个文件追加旋转，也可开启仅在双模型一致时采用的内容方向复识。动画 APNG/WebP 延续多图保护。保留 128 MiB 文件快照上限、PDF 的 .NET 缓冲区容量及每条 OCR 响应的 64 MiB 级协议边界，用于控制分配和异常响应，原有像素和框数/长度上限已移除。个别非法文本框会跳过。 |
 
 Genuine CUDA OOM、共享内存使用及后端日志缓冲区可同时存在。Windows 共享 GPU 内存与独立显存的性能和适用条件由驱动决定。检查 **NVIDIA 控制面板** 当前策略时，在不更改应用配置的情况下用同一样本记录处理结果和 WDDM 计数器。测试真实 OOM 应使用实际分配失败的日志，并分别用 `RetryOom=true` 和 `false` 重跑，保留原始请求、重试请求及最终证据。 [固定版本 llama.cpp 服务文档](https://github.com/ggml-org/llama.cpp/blob/873e5d8e39feb34a376e0efd01bf3f665dfffeb5/tools/server/README.md) · [Windows GPU 内存监控](https://devblogs.microsoft.com/directx/gpus-in-the-task-manager/)
 

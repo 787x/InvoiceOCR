@@ -64,7 +64,7 @@ public record DuplicateEvidence(Fields Fields, ConfirmedFields Confirmed, bool B
 public record Recognition(RecognitionState State, string Source, string Version, Cardinality Cardinality,
     Fields Fields, Evidence[] Evidence, string[] Reasons, ConfirmedFields? Confirmed = null, LocalOcrDetails? Local = null, bool ForcedOcr = false, bool ModelMultipleRisk = false, string? OcrRulesVersion = null, bool StoredConflictOnly = false, DuplicateEvidence? RetainedDuplicateEvidence = null,
     ConfirmedFields RetainedNativeConflicts = ConfirmedFields.None, bool RetainedDefiniteMultipleRisk = false,
-    CategoryEvidence? ClassificationEvidence = null)
+    CategoryEvidence? ClassificationEvidence = null, int? OcrRotation = null)
 {
     [JsonIgnore] public bool IsTrusted => State == RecognitionState.Native ||
         State == RecognitionState.LocalConsensus && Cardinality == Cardinality.Single &&

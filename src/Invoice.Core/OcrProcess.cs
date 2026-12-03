@@ -119,10 +119,11 @@ internal sealed class OcrProcess : IDisposable
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool AssignProcessToJobObject(SafeFileHandle job, SafeProcessHandle child);
 
-    internal static async Task<string> Probe(string executable, string[] args, int seconds, CancellationToken token)
+    internal static async Task<string> Probe(string executable, string[] args, int seconds, CancellationToken token,
+        Action<ProcessStartInfo>? configure = null)
     {
         using var deadline = Deadline(seconds, token);
-        using var process = new OcrProcess(executable, args, true, _ => { });
+        using var process = new OcrProcess(executable, args, true, configure ?? (_ => { }));
         process.Process.StandardInput.Close();
         var output = await process.Process.StandardOutput.ReadToEndAsync(deadline.Token).ConfigureAwait(false);
         await process.Process.WaitForExitAsync(deadline.Token).ConfigureAwait(false);
@@ -273,7 +274,7 @@ internal sealed class PaddleOcr(LocalOcrSettings settings, string worker) : IDis
     public void Dispose() { process?.Dispose(); process = null; }
 }
 
-internal sealed partial class LlamaOcr(LocalOcrSettings settings) : IDisposable
+internal sealed partial class LlamaOcr(LocalOcrSettings settings, Func<string[], OcrProcess>? testServer = null) : IDisposable
 {
     private const string ModelName = "Xiaomi-OCR-0";
     private OcrProcess? process;
@@ -320,11 +321,14 @@ internal sealed partial class LlamaOcr(LocalOcrSettings settings) : IDisposable
         int originalTokens = maxTokens;
         long? startupMs = null;
         long inferenceMs = 0;
-        for (int attempt = 0; ; attempt++)
+        bool retriedMemory = false, retriedLength = false;
+        var previousPlacement = (retryLayers, retryCpuProjector, retryReason);
+        while (true)
         {
             bool starting = true;
             long lastLine = 0;
             string raw = "";
+            BackendError? backendError = null;
             try
             {
                 if (process is null || process.Process.HasExited)
@@ -366,7 +370,10 @@ internal sealed partial class LlamaOcr(LocalOcrSettings settings) : IDisposable
                 }
                 raw = Encoding.UTF8.GetString(data.GetBuffer(), 0, (int)data.Length);
                 if (!response.IsSuccessStatusCode)
-                    throw new IOException($"llama-server HTTP {(int)response.StatusCode}: {ServerError(raw)}");
+                {
+                    backendError = ServerError(raw);
+                    throw new IOException($"llama-server HTTP {(int)response.StatusCode}: {backendError.Message}");
+                }
                 using var parsed = JsonDocument.Parse(raw, new() { MaxDepth = 24 });
                 var choices = parsed.RootElement.GetProperty("choices");
                 if (choices.GetArrayLength() != 1) throw new InvalidDataException("返回的候选数量不等于 1。");
@@ -377,8 +384,9 @@ internal sealed partial class LlamaOcr(LocalOcrSettings settings) : IDisposable
                 string measured = used is double estimate ? $" · 日志缓冲区约 {estimate:F0} MiB" : "";
                 string? finish = choice.GetProperty("finish_reason").GetString();
                 inferenceMs += inference.ElapsedMilliseconds;
-                if (finish == "length" && retryMaxTokens > 0 && attempt == 0)
+                if (finish == "length" && retryMaxTokens > 0 && !retriedLength)
                 {
+                    retriedLength = true;
                     maxTokens = retryMaxTokens;
                     continue;
                 }
@@ -387,7 +395,7 @@ internal sealed partial class LlamaOcr(LocalOcrSettings settings) : IDisposable
                     LogBufferMiB = used, EarlierProcessIds = [.. earlier], StartupMs = startupMs,
                     InferenceMs = inferenceMs, FinishReason = finish, MaxTokens = maxTokens,
                     ProcessCpuTimeMs = OcrProcess.ReadCpuTime(process.Process),
-                    RetryReason = retryReason ?? (maxTokens != originalTokens ? $"生成截断，token 预算 {originalTokens} → {maxTokens}。" : null)
+                    RetryReason = RetryNote()
                 }, measured);
             }
             catch (Exception e) when (e is IOException or InvalidDataException or InvalidOperationException or JsonException or KeyNotFoundException or
@@ -399,44 +407,65 @@ internal sealed partial class LlamaOcr(LocalOcrSettings settings) : IDisposable
                 var lastExecution = execution;
                 if (process?.Process.Id is int pid) earlier.Add(pid);
                 Dispose();
-                token.ThrowIfCancellationRequested();
-                bool oom = e is not OperationCanceledException && Oom().IsMatch(e.Message + "\n" + recent);
-                if (oom && settings.RetryOom && attempt == 0 && ConfigureRetry(log, lastExecution))
+                if (token.IsCancellationRequested)
+                {
+                    (retryLayers, retryCpuProjector, retryReason) = previousPlacement;
+                    token.ThrowIfCancellationRequested();
+                }
+                var resource = e is OperationCanceledException ? AllocationFailure.None :
+                    ClassifyAllocationFailure(backendError, starting ? recent + "\n" + e.Message : recent);
+                if (resource is AllocationFailure.Cuda or AllocationFailure.OtherGpu && settings.RetryOom &&
+                    !retriedMemory && ConfigureRetry(resource, log, recent, lastExecution))
+                {
+                    retriedMemory = true;
                     continue;
+                }
                 string reason = e is OperationCanceledException
                     ? (starting ? "Xiaomi-OCR-0 启动超时。" : "Xiaomi-OCR-0 推理超时。")
                     : e.Message;
-                if (oom) reason = "推理后端报告内存分配失败。" + reason;
-                if (retryReason is not null) reason = retryReason + reason;
+                if (resource != AllocationFailure.None) reason = $"内存分配失败（{resource}）。" + reason;
+                string? retry = RetryNote();
+                if (retry is not null) reason = retry + reason;
+                if (retriedMemory) (retryLayers, retryCpuProjector, retryReason) = previousPlacement;
                 return failed(reason.Length > 3000 ? reason[..3000] : reason, raw,
-                    lastExecution is null ? null : lastExecution with { EarlierProcessIds = [.. earlier] }, executionDevice);
+                    lastExecution is null ? null : lastExecution with
+                    {
+                        EarlierProcessIds = [.. earlier], RetryReason = retry,
+                        ResourceFailure = resource == AllocationFailure.None ? null : resource.ToString()
+                    }, executionDevice);
             }
-            finally
-            {
-                if (attempt > 0 && retryReason is not null)
-                {
-                    Dispose();
-                    retryLayers = null;
-                    retryCpuProjector = false;
-                    retryReason = null;
-                }
-            }
+        }
+
+        string? RetryNote()
+        {
+            string? length = retriedLength ? $"生成截断，token 预算 {originalTokens} → {maxTokens}。" : null;
+            return retryReason is null ? length : retryReason + length;
         }
     }
 
-    private bool ConfigureRetry(string log, OcrExecution? previous)
+    private bool ConfigureRetry(AllocationFailure resource, string log, string recent, OcrExecution? previous)
     {
-        if (settings.ProjectorOnGpu && (previous?.ProjectorDevice == "CUDA" ||
-            log.Contains("CLIP using CUDA", StringComparison.OrdinalIgnoreCase)))
+        if (!retryCpuProjector && (retryLayers ?? settings.GpuLayers) != 0 && settings.ProjectorOnGpu &&
+            recent.Split('\n').Any(line => Oom().IsMatch(line) && VisionFailure().IsMatch(line)))
         {
             retryCpuProjector = true;
-            retryReason = "后端分配失败，视觉投影 CUDA → CPU。";
+            retryReason = $"{resource} 视觉投影分配失败，改用 CPU 投影。";
             return true;
         }
-        retryLayers = ReducedLayerCount(log, previous?.GpuLayers);
-        if (retryLayers is null) return false;
-        int? loaded = previous?.GpuLayers ?? OffloadedLayers(log);
-        retryReason = $"后端分配失败，实际卸载 {loaded} 层 → 请求卸载 {retryLayers} 层（保存值 {settings.GpuLayers}）。";
+
+        int? observed = previous?.GpuLayers ?? OffloadedLayers(log);
+        int configured = retryLayers ?? settings.GpuLayers;
+        if (observed == 0 || configured == 0) return false;
+        int? modelLayers = observed is null ? GgufModel.Read(settings.Model)?.Layers : null;
+        // GGUF block count excludes the output layer. If neither runtime nor metadata can
+        // describe the failed offload, a CPU attempt is the only known change in placement.
+        int? upper = modelLayers is > 0 and < int.MaxValue ? modelLayers + 1 : null;
+        if (configured > 0 && upper is int limit) upper = Math.Min(limit, configured);
+        retryLayers = observed is > 0 ? observed / 2 : upper is > 0 ? upper / 2 : 0;
+        if (retryLayers == 0) retryCpuProjector = true;
+        string basis = observed is int actual ? $"已报告卸载 {actual} 层" :
+            upper is int cap ? $"模型与请求的层数上界 {cap}（后端尚未报告实际层数）" : "后端尚未报告层数，尝试 CPU";
+        retryReason = $"{resource} 分配失败，{basis}，本批次临时请求卸载 {retryLayers} 层。";
         return true;
     }
 
@@ -446,17 +475,52 @@ internal sealed partial class LlamaOcr(LocalOcrSettings settings) : IDisposable
     private static int? OffloadedLayers(string log) =>
         int.TryParse(Offload().Match(log).Groups[1].Value, CultureInfo.InvariantCulture, out var count) ? count : null;
 
-    private static string ServerError(string raw)
+    internal enum AllocationFailure { None, Cuda, Cpu, OtherGpu, Unknown }
+
+    internal record BackendError(string? Type, string? Code, string? Backend, string Message);
+
+    internal static AllocationFailure ClassifyAllocationFailure(BackendError? error, string diagnostics)
+    {
+        if (error is not null)
+        {
+            string structured = $"{error.Code} {error.Type}";
+            if (OwnAllocationFailure().IsMatch(structured))
+            {
+                var backend = Identify(error.Backend ?? "");
+                return backend != AllocationFailure.Unknown ? backend : Identify($"{structured} {error.Message}");
+            }
+            if (structured.Contains("invalid_request", StringComparison.OrdinalIgnoreCase) ||
+                structured.Contains("bad_request", StringComparison.OrdinalIgnoreCase)) return AllocationFailure.None;
+            if (Oom().IsMatch(error.Message))
+            {
+                var failure = Identify($"{error.Backend} {error.Message}");
+                if (failure != AllocationFailure.Unknown) return failure;
+                if (!Oom().IsMatch(diagnostics)) return failure;
+            }
+        }
+        var lines = diagnostics.Split('\n').Where(line => Oom().IsMatch(line)).ToArray();
+        return lines.Length == 0 ? AllocationFailure.None : Identify(string.Join(' ', lines));
+
+        static AllocationFailure Identify(string text)
+        {
+            if (HostMemory().IsMatch(text)) return AllocationFailure.Cpu;
+            if (CudaMemory().IsMatch(text)) return AllocationFailure.Cuda;
+            if (AcceleratorMemory().IsMatch(text)) return AllocationFailure.OtherGpu;
+            return AllocationFailure.Unknown;
+        }
+    }
+
+    private static BackendError ServerError(string raw)
     {
         try
         {
             using var json = JsonDocument.Parse(raw);
             if (json.RootElement.TryGetProperty("error", out var error) && error.ValueKind == JsonValueKind.Object)
-                return (error.TryGetProperty("type", out var type) ? type.ToString() + " " : "") +
-                    (error.TryGetProperty("message", out var message) ? message.ToString() : "");
+                return new(Get("type"), Get("code"), Get("backend"), Get("message") ?? "后端未提供错误描述。");
+            string? Get(string key) => error.TryGetProperty(key, out var value) ? value.ToString() : null;
         }
-        catch (JsonException) { }
-        return "服务端返回了无法解析的错误响应。";
+        catch (Exception e) when (e is JsonException or InvalidOperationException) { }
+        return new(null, null, null, "服务端返回了无法解析的错误响应。");
     }
 
     private async Task Start(CancellationToken ct)
@@ -469,11 +533,15 @@ internal sealed partial class LlamaOcr(LocalOcrSettings settings) : IDisposable
         listener.Stop();
         string key = Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32));
         var arguments = ServerArguments(settings, port, retryLayers, retryCpuProjector);
-        process = new(settings.Server, arguments, false, info =>
+        var inherited = Environment.GetEnvironmentVariables().Cast<System.Collections.DictionaryEntry>()
+            .Where(entry => entry.Key is string).ToDictionary(entry => (string)entry.Key, entry => entry.Value?.ToString(),
+                StringComparer.OrdinalIgnoreCase);
+        var parameters = ApplyPerformanceEnvironment(settings, arguments, inherited);
+        ValidatePlacement(settings, arguments, inherited);
+        process = testServer?.Invoke(arguments) ?? new(settings.Server, arguments, false, info =>
         {
-            CheckEnvironmentConflicts(arguments, info.Environment, retryLayers is not null);
             // These variables control network access, routing, or model sources of our private local server.
-            foreach (var name in IsolatedVariables) info.Environment.Remove(name);
+            IsolateServerEnvironment(info);
             info.Environment["LLAMA_API_KEY"] = key;
             if (settings.Gpu >= 0) info.Environment.TryAdd("CUDA_DEVICE_ORDER", "PCI_BUS_ID");
             // The pinned server emits model allocations at trace level. Inherited verbosity remains available.
@@ -495,7 +563,10 @@ internal sealed partial class LlamaOcr(LocalOcrSettings settings) : IDisposable
                 if (response.IsSuccessStatusCode)
                 {
                     var log = process.Log;
-                    execution = ExecutionFromLog(settings, log, pid, retryLayers, retryReason);
+                    execution = ExecutionFromLog(settings, log, pid, retryLayers, retryReason) with
+                    {
+                        ParameterSources = parameters
+                    };
                     device = execution.Device;
                     visionCuda = execution.ProjectorDevice == "CUDA";
                     return;
@@ -504,6 +575,7 @@ internal sealed partial class LlamaOcr(LocalOcrSettings settings) : IDisposable
             catch (HttpRequestException) { }
             await Task.Delay(200, ct).ConfigureAwait(false);
         }
+        await process.Process.WaitForExitAsync(ct).ConfigureAwait(false);
         throw new IOException("llama-server 已退出：" + process.Log);
     }
 
@@ -542,24 +614,67 @@ internal sealed partial class LlamaOcr(LocalOcrSettings settings) : IDisposable
         "LLAMA_ARG_MMPROJ_URL", "LLAMA_ARG_LOG_FILE", "LLAMA_ARG_RPC", "LLAMA_ARG_MODELS_DIR", "LLAMA_ARG_MODELS_PRESET"
     ];
 
-    internal static void CheckEnvironmentConflicts(string[] arguments, IDictionary<string, string?> environment, bool retryingLayers = false)
+    internal static void IsolateServerEnvironment(ProcessStartInfo info)
     {
-        (string Argument, string Environment)[] pairs =
+        foreach (var name in IsolatedVariables) info.Environment.Remove(name);
+    }
+
+    internal static string[] ApplyPerformanceEnvironment(LocalOcrSettings settings, string[] arguments,
+        IReadOnlyDictionary<string, string?> environment)
+    {
+        var defaults = new LocalOcrSettings();
+        (string Argument, string Environment, bool DefaultValue)[] pairs =
         [
-            ("--device", "LLAMA_ARG_DEVICE"), ("--gpu-layers", "LLAMA_ARG_N_GPU_LAYERS"),
-            ("--ctx-size", "LLAMA_ARG_CTX_SIZE"), ("--batch-size", "LLAMA_ARG_BATCH"),
-            ("--ubatch-size", "LLAMA_ARG_UBATCH"), ("--threads", "LLAMA_ARG_THREADS"),
-            ("--image-min-tokens", "LLAMA_ARG_IMAGE_MIN_TOKENS"), ("--image-max-tokens", "LLAMA_ARG_IMAGE_MAX_TOKENS"),
-            ("--flash-attn", "LLAMA_ARG_FLASH_ATTN"), ("--cache-type-k", "LLAMA_ARG_CACHE_TYPE_K"),
-            ("--cache-type-v", "LLAMA_ARG_CACHE_TYPE_V"), ("--timeout", "LLAMA_ARG_TIMEOUT")
+            ("--device", "LLAMA_ARG_DEVICE", false), ("--gpu-layers", "LLAMA_ARG_N_GPU_LAYERS", false),
+            ("--ctx-size", "LLAMA_ARG_CTX_SIZE", settings.Context == defaults.Context),
+            ("--batch-size", "LLAMA_ARG_BATCH", settings.Batch == defaults.Batch),
+            ("--ubatch-size", "LLAMA_ARG_UBATCH", settings.UBatch == defaults.UBatch),
+            ("--threads", "LLAMA_ARG_THREADS", false),
+            ("--image-min-tokens", "LLAMA_ARG_IMAGE_MIN_TOKENS", false),
+            ("--image-max-tokens", "LLAMA_ARG_IMAGE_MAX_TOKENS", settings.ImageTokens == defaults.ImageTokens),
+            ("--mmproj-device", "MTMD_BACKEND_DEVICE", false),
+            ("--flash-attn", "LLAMA_ARG_FLASH_ATTN", false), ("--cache-type-k", "LLAMA_ARG_CACHE_TYPE_K", false),
+            ("--cache-type-v", "LLAMA_ARG_CACHE_TYPE_V", false), ("--timeout", "LLAMA_ARG_TIMEOUT", settings.TimeoutSeconds == defaults.TimeoutSeconds)
         ];
-        foreach (var (argument, variable) in pairs)
+        var notes = new List<string>();
+        foreach (var (argument, variable, defaultValue) in pairs)
         {
             int index = Array.IndexOf(arguments, argument);
-            if (index < 0 || retryingLayers && (argument is "--gpu-layers" or "--device") ||
-                !environment.TryGetValue(variable, out var inherited) || string.IsNullOrWhiteSpace(inherited)) continue;
-            if (!arguments[index + 1].Equals(inherited.Trim(), StringComparison.OrdinalIgnoreCase))
-                throw new InvalidDataException($"设置中的 {argument} 与环境变量 {variable} 冲突，请选择相同值或改为框架默认。");
+            if (!environment.TryGetValue(variable, out var value) || string.IsNullOrWhiteSpace(value)) continue;
+            string inherited = value.Trim();
+            if (index < 0)
+                notes.Add($"{argument} = {inherited}（环境变量 {variable}）");
+            else if (defaultValue)
+            {
+                // Keep the flag/value pair. Applying the inherited value here also makes the
+                // command line and the source report agree on hosts that preparse the environment.
+                arguments[index + 1] = inherited;
+                notes.Add($"{argument} = {inherited}（环境变量 {variable} 优先于应用初始值）");
+            }
+            else
+                notes.Add($"{argument} = {arguments[index + 1]}（显式设置优先于 {variable}）");
+        }
+        return [.. notes];
+    }
+
+    private static void ValidatePlacement(LocalOcrSettings settings, string[] arguments,
+        IReadOnlyDictionary<string, string?> environment)
+    {
+        var device = Effective("--device", "LLAMA_ARG_DEVICE");
+        var layers = Effective("--gpu-layers", "LLAMA_ARG_N_GPU_LAYERS");
+        bool cpu = int.TryParse(layers, NumberStyles.Integer, CultureInfo.InvariantCulture, out int count) && count == 0;
+        bool noDevice = string.Equals(device, "none", StringComparison.OrdinalIgnoreCase);
+        bool cpuProjector = string.Equals(Effective("--mmproj-device", "MTMD_BACKEND_DEVICE"), "none", StringComparison.OrdinalIgnoreCase);
+        if (cpu && !string.IsNullOrWhiteSpace(device) && !noDevice ||
+            noDevice && !cpu && layers is not (null or "" or "auto") ||
+            settings.ProjectorOnGpu && (cpu || noDevice) && !cpuProjector ||
+            cpuProjector && arguments.Contains("--mmproj-offload", StringComparer.Ordinal))
+            throw new InvalidDataException("实际设备、卸载层数与视觉投影配置冲突，请检查硬件设置和对应环境变量。");
+
+        string? Effective(string flag, string variable)
+        {
+            int index = Array.IndexOf(arguments, flag);
+            return index < 0 ? environment.GetValueOrDefault(variable)?.Trim() : arguments[index + 1];
         }
     }
 
@@ -583,7 +698,7 @@ internal sealed partial class LlamaOcr(LocalOcrSettings settings) : IDisposable
         if (settings.FlashAttention.Length > 0) args.AddRange(["--flash-attn", settings.FlashAttention]);
         if (settings.CacheTypeK.Length > 0) args.AddRange(["--cache-type-k", settings.CacheTypeK]);
         if (settings.CacheTypeV.Length > 0) args.AddRange(["--cache-type-v", settings.CacheTypeV]);
-        if (!settings.ProjectorOnGpu || retryCpuProjector || layers == 0) args.Add("--no-mmproj-offload");
+        if (!settings.ProjectorOnGpu || retryCpuProjector || layers == 0) args.AddRange(["--mmproj-device", "none"]);
         else
         {
             if (settings.Device.Length != 0) args.AddRange(["--mmproj-device", settings.Device]);
@@ -623,8 +738,19 @@ internal sealed partial class LlamaOcr(LocalOcrSettings settings) : IDisposable
     private static partial Regex VisionDevice();
     [GeneratedRegex(@"load_hparams: model size:\s*([0-9.]+) MiB")]
     private static partial Regex VisionSize();
-    [GeneratedRegex(@"out of memory|failed to allocate|cudaMalloc.{0,80}(?:fail|error)|CUBLAS_STATUS_ALLOC_FAILED", RegexOptions.IgnoreCase)]
+    [GeneratedRegex(@"out[_ ]of[_ ](?:device[_ ]|host[_ ])?memory|failed to allocate|allocation failed|bad_alloc|cudaMalloc.{0,80}(?:fail|error)|CUBLAS_STATUS_ALLOC_FAILED", RegexOptions.IgnoreCase)]
     private static partial Regex Oom();
+    [GeneratedRegex(@"out[_ -]of[_ -]memory|oom\b|allocation[_ -](?:failed|failure)|alloc_failed", RegexOptions.IgnoreCase)]
+    private static partial Regex OwnAllocationFailure();
+    [GeneratedRegex(@"\bcuda\w*|\bcublas\b|\bcublas_status", RegexOptions.IgnoreCase)]
+    private static partial Regex CudaMemory();
+    [GeneratedRegex(@"\bcpu\b|\bhost(?: memory| buffer| allocation)|\bbad_alloc\b|\bCUDA_Host\b|out_of_host_memory", RegexOptions.IgnoreCase)]
+    private static partial Regex HostMemory();
+    [GeneratedRegex(@"vulkan|hip(?:blas|malloc|_error)?\b|rocm|metal|sycl|opencl|directml|\bgpu\b", RegexOptions.IgnoreCase)]
+    private static partial Regex AcceleratorMemory();
+    [GeneratedRegex(@"\bclip\b|mmproj|projector|vision encoder", RegexOptions.IgnoreCase)]
+    private static partial Regex VisionFailure();
+
 
     public void Dispose()
     {

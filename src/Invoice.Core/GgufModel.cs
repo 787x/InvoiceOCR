@@ -12,61 +12,92 @@ public record GgufModel(string Architecture, string? Name, int? FileType, int? L
         int type => $"general.file_type={type}", _ => "未声明"
     };
 
-    public static GgufModel? Read(string path)
+    public static GgufModel? Read(string path, CancellationToken token = default)
     {
         try
         {
             using var stream = File.OpenRead(path);
             using var reader = new BinaryReader(stream, Encoding.UTF8);
+            token.ThrowIfCancellationRequested();
             if (reader.ReadUInt32() != 0x46554747) return null;
             uint formatVersion = reader.ReadUInt32();
             if (formatVersion is not (2 or 3)) return null;
             _ = reader.ReadUInt64(); // Tensor count
             ulong count = reader.ReadUInt64();
             string? architecture = null, name = null;
-            int? fileType = null, layers = null;
-            for (ulong i = 0; i < count; i++)
+            int? fileType = null;
+            var layers = new Dictionary<string, int>();
+            // Discovery examines metadata only. Seeking over data does not consume the read budget.
+            int remaining = 8 * 1024 * 1024;
+            for (ulong i = 0; i < count && remaining >= 16; i++)
             {
-                string key = ReadString(reader);
+                token.ThrowIfCancellationRequested();
+                string key = ReadString(256);
                 uint type = reader.ReadUInt32();
-                if (type == 8 && key == "general.architecture") architecture = ReadString(reader);
-                else if (type == 8 && key == "general.name") name = ReadString(reader);
-                else if (type == 4 && key == "general.file_type") fileType = reader.ReadInt32();
-                else if (type == 4 && key.EndsWith(".block_count", StringComparison.Ordinal) &&
-                    !key.StartsWith("clip.", StringComparison.Ordinal)) layers = reader.ReadInt32();
-                else Skip(reader, type);
+                remaining -= sizeof(uint);
+                if (type == 8 && key == "general.architecture") architecture = ReadString(256);
+                else if (type == 8 && key == "general.name") name = ReadString(4096);
+                else if (type == 4 && key == "general.file_type") fileType = ReadInt();
+                else if (type == 4 && key.EndsWith(".block_count", StringComparison.Ordinal))
+                    layers[key[..^".block_count".Length]] = ReadInt();
+                else if (!Skip(type)) break;
+
+                if (architecture is not null && name is not null && fileType is not null &&
+                    (architecture == "clip" || layers.ContainsKey(architecture))) break;
             }
-            return architecture is null ? null : new(architecture, name, fileType, layers, formatVersion);
+            return architecture is null or "" ? null : new(architecture, name, fileType,
+                layers.TryGetValue(architecture, out int layerCount) ? layerCount : null, formatVersion);
+
+            int ReadInt()
+            {
+                remaining -= sizeof(int);
+                return reader.ReadInt32();
+            }
+
+            ulong ReadLength()
+            {
+                remaining -= sizeof(ulong);
+                return reader.ReadUInt64();
+            }
+
+            string ReadString(int displayLimit)
+            {
+                ulong length = ReadLength();
+                if (length <= (ulong)Math.Min(displayLimit, Math.Max(0, remaining)))
+                {
+                    remaining -= (int)length;
+                    return Encoding.UTF8.GetString(reader.ReadBytes((int)length));
+                }
+                Advance(length);
+                return "";
+            }
+
+            bool Skip(uint type)
+            {
+                if (type == 8) { Advance(ReadLength()); return true; }
+                if (type != 9) { Advance(Size(type)); return true; }
+                uint element = reader.ReadUInt32();
+                remaining -= sizeof(uint);
+                ulong elements = ReadLength();
+                if (element != 8) { Advance(checked(Size(element) * elements)); return true; }
+                if (elements > (ulong)(Math.Max(0, remaining) / sizeof(ulong))) return false;
+                for (ulong i = 0; i < elements; i++)
+                {
+                    if (i % 256 == 0) token.ThrowIfCancellationRequested();
+                    Advance(ReadLength());
+                }
+                return true;
+            }
+
+            void Advance(ulong bytes)
+            {
+                if (bytes > (ulong)(stream.Length - stream.Position)) throw new InvalidDataException("GGUF 元数据长度无效。");
+                stream.Seek((long)bytes, SeekOrigin.Current);
+            }
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException or OverflowException)
         {
             return null;
-        }
-    }
-
-    private static string ReadString(BinaryReader reader)
-    {
-        ulong length = reader.ReadUInt64();
-        if (length > (ulong)(reader.BaseStream.Length - reader.BaseStream.Position) || length > (ulong)Array.MaxLength)
-            throw new InvalidDataException("GGUF 字符串长度无效。");
-        return Encoding.UTF8.GetString(reader.ReadBytes((int)length));
-    }
-
-    private static void Skip(BinaryReader reader, uint type)
-    {
-        var stream = reader.BaseStream;
-        if (type == 8) { Advance(reader.ReadUInt64()); return; }
-        if (type != 9) { Advance(Size(type)); return; }
-        uint element = reader.ReadUInt32();
-        ulong count = reader.ReadUInt64();
-        if (element == 8)
-            for (ulong i = 0; i < count; i++) Advance(reader.ReadUInt64());
-        else Advance(checked(Size(element) * count));
-
-        void Advance(ulong bytes)
-        {
-            if (bytes > (ulong)(stream.Length - stream.Position)) throw new InvalidDataException("GGUF 元数据长度无效。");
-            stream.Seek((long)bytes, SeekOrigin.Current);
         }
     }
 

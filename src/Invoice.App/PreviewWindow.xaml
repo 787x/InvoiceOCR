@@ -15,6 +15,7 @@
                         <Button Content="上一页" Click="OnPreviousPage" IsEnabled="{Binding HasPreviousPage}"/>
                         <TextBlock Text="{Binding PageLabel}" MinWidth="52" TextAlignment="Center" VerticalAlignment="Center" Margin="4,0,10,6"/>
                         <Button Content="下一页" Click="OnNextPage" IsEnabled="{Binding HasNextPage}"/>
+                        <Button Content="另存当前页…" Click="OnSavePage" IsEnabled="{Binding HasMultiplePages}"/>
                         <CheckBox x:Name="Zoom" Content="放大查看" VerticalAlignment="Center" Margin="12,0,0,6" Checked="OnZoom" Unchecked="OnZoom"/>
                     </WrapPanel>
                     <Grid Background="#EDF3F6">

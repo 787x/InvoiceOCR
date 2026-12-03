@@ -20,10 +20,12 @@ public record LocalOcrSettings(
     int Rotate = 0, int CpuRecognitionBatch = 4, bool ReuseWorkers = true, string ModelDirectory = "",
     int StartupTimeoutSeconds = 180, int PrimaryThreads = -1, string FlashAttention = "",
     int ImageMinTokens = 0, bool ParallelEngines = false, string ModelMode = "", string Device = "", int RetryMaxTokens = 0,
-    string CacheTypeK = "", string CacheTypeV = "")
+    string CacheTypeK = "", string CacheTypeV = "", bool AutoRotate = false)
 {
     [System.Text.Json.Serialization.JsonIgnore]
     public string? ModelResolutionIssue { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore]
+    public string? VerificationResolutionIssue { get; init; }
 
     public void Validate()
     {
@@ -55,7 +57,12 @@ public record LocalOcrSettings(
         Require(ModelMode is "" or "built-in" or "suite" or "expert", "未知的模型配置方式。");
         Require(!string.IsNullOrWhiteSpace(Variant) && Variant.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_'),
             "PP-OCRv6 规格应为本地模型名称中的规格标识。");
-        Require(!(ProjectorOnGpu && GpuLayers == 0), "纯 CPU 模式与 GPU 视觉投影冲突。");
+        Require(GpuLayers != 0 || !ProjectorOnGpu && Gpu == -1 && string.IsNullOrEmpty(Device),
+            "纯 CPU 模式须使用自动设备和 CPU 视觉投影。");
+        Require(!string.Equals(Device, "none", StringComparison.OrdinalIgnoreCase),
+            "纯 CPU 请通过卸载模式选择。");
+        Require(!ProjectorOnGpu || Device is not null && !Device.Contains(','),
+            "GPU 视觉投影需要单个设备，或由后端自动选择。");
         Require(Device is not null && (Device.Length == 0 || Gpu == -1), "请从设备列表选择或填写旧 GPU 编号，二者只能指定一项。");
         foreach (var path in new[] { Server, Model, Projector, Python, Detection, Recognition, PromptFile, TemplateFile, ModelDirectory })
             Require(path is not null && !path.Any(char.IsControl), "OCR 路径包含无效字符。");
@@ -72,27 +79,29 @@ public record LocalOcrSettings(
 public sealed class LocalInvoiceOcr(LocalOcrSettings settings, IOcrImageReader reader, string worker)
     : ILocalInvoiceOcr, IInvoiceCategoryModel, IDisposable
 {
-    internal const string RulesVersion = "local-ocr-6";
+    internal const string RulesVersion = "local-ocr-7";
     private LlamaOcr? llama;
     private PaddleOcr? paddle;
     private string? version;
     private bool versionRead;
     private string? prompt;
     private string? gpuIssue, cpuIssue, kieIssue, classificationVersion;
-    private byte[]? gpuHash;
-    private bool gpuVersionRead;
+    private byte[]? gpuHash, cpuHash;
+    private bool gpuVersionRead, cpuVersionRead, promptRead;
     private WeakReference<byte[]>? preparedSnapshot;
     private OcrPage? preparedPage;
+    private int? preparedRotation;
     public bool SupportsPageSequences => true;
     private readonly List<FileStream> componentSnapshots = [];
 
     public static async Task<string> ProbeServer(LocalOcrSettings settings, CancellationToken token)
     {
-        var help = await OcrProcess.Probe(settings.Server, ["--help"], settings.StartupTimeoutSeconds, token).ConfigureAwait(false);
-        var devices = await OcrProcess.Probe(settings.Server, ["--list-devices"], settings.StartupTimeoutSeconds, token).ConfigureAwait(false);
+        var help = await OcrProcess.Probe(settings.Server, ["--help"], settings.StartupTimeoutSeconds, token, LlamaOcr.IsolateServerEnvironment).ConfigureAwait(false);
+        var runtimeVersion = await OcrProcess.Probe(settings.Server, ["--version"], settings.StartupTimeoutSeconds, token, LlamaOcr.IsolateServerEnvironment).ConfigureAwait(false);
+        var devices = await OcrProcess.Probe(settings.Server, ["--list-devices"], settings.StartupTimeoutSeconds, token, LlamaOcr.IsolateServerEnvironment).ConfigureAwait(false);
         var required = LlamaOcr.ServerArguments(settings, 1).Where(arg => arg.StartsWith("--", StringComparison.Ordinal));
         var missing = required.Where(arg => !help.Contains(arg, StringComparison.Ordinal)).ToArray();
-        return missing.Length == 0 ? devices : devices + "\n当前设置需要后端支持：" + string.Join("、", missing);
+        return runtimeVersion + "\n" + devices + (missing.Length == 0 ? "" : "\n当前设置需要后端支持：" + string.Join("、", missing));
     }
 
     public static Task<string> ProbePython(LocalOcrSettings settings, string workerFile, CancellationToken token) =>
@@ -101,26 +110,33 @@ public sealed class LocalInvoiceOcr(LocalOcrSettings settings, IOcrImageReader r
     public Recognition TestImage(byte[] snapshot, bool pdf, bool mainOnly, bool verificationOnly, CancellationToken token)
     {
         if (!mainOnly && !verificationOnly) return Recognize(snapshot, pdf, null, Version(token) ?? "", token);
+        if (mainOnly == verificationOnly) throw new ArgumentException("请选择一个测试引擎。");
         settings.Validate();
-        var clock = Stopwatch.StartNew();
-        var page = reader.Read(snapshot, pdf, settings.MaxEdge, token);
-        long preparationMs = clock.ElapsedMilliseconds;
-        OcrReading? main = null, verification = null;
-        if (mainOnly)
+        if (mainOnly) PreparePrimary(token);
+        else PrepareVerification(token);
+        string? issue = mainOnly ? gpuIssue ?? kieIssue : cpuIssue;
+        var checksum = mainOnly ? gpuHash : cpuHash;
+        string version = checksum is null ? "不可用" : RulesVersion + "/" + Convert.ToHexString(checksum);
+        if (mainOnly && prompt is not null) version += "/" + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(prompt)));
+
+        return ReadPages(snapshot, pdf, null, version, token, (page, _, preparation) =>
         {
-            if (settings.ModelResolutionIssue is { } issue) throw new InvalidDataException(issue);
-            main = Timed(() => (llama ??= new(settings)).Read(page, LoadPrompt(), token)).GetAwaiter().GetResult();
-        }
-        else
-        {
-            verification = Timed(() => (paddle ??= new(settings, worker)).Read(page, token)).GetAwaiter().GetResult();
-        }
-        if (!settings.ReuseWorkers) ReleaseWorkers();
-        var geometry = new OcrGeometry(page.Page, page.Width, page.Height, page.SourceWidth, page.SourceHeight,
-            page.Orientation, page.ExtraRotation, page.PdfBounds, page.PdfRotation);
-        return new(RecognitionState.LocalDisputed, "单引擎测试", "", Cardinality.Unknown, new(), [],
-            ["单引擎测试结果仅供诊断。"], ConfirmedFields.None,
-            new(geometry, main, verification, [], null, PreparationMs: preparationMs));
+            OcrReading? main = null, verification = null;
+            try
+            {
+                if (mainOnly) main = ReadPrimary(page, token).GetAwaiter().GetResult();
+                else verification = ReadVerification(page, token).GetAwaiter().GetResult();
+            }
+            finally { if (!settings.ReuseWorkers || token.IsCancellationRequested) ReleaseWorkers(); }
+            var geometry = new OcrGeometry(page.Page, page.Width, page.Height, page.SourceWidth, page.SourceHeight,
+                page.Orientation, page.ExtraRotation, page.PdfBounds, page.PdfRotation);
+            var reading = main ?? verification!;
+            var state = issue is not null ? RecognitionState.OcrUnavailable :
+                reading.Failed ? RecognitionState.OcrFailed : RecognitionState.LocalDisputed;
+            return new(state, "单引擎测试", version, Cardinality.Unknown, new(), [],
+                ["单引擎结果仅供诊断，包含实际加载、推理与字段候选。"], ConfirmedFields.None,
+                new(geometry, main, verification, [], null, PreparationMs: preparation));
+        }, keepPrepared: false);
     }
 
     public string? Version(CancellationToken token)
@@ -135,7 +151,29 @@ public sealed class LocalInvoiceOcr(LocalOcrSettings settings, IOcrImageReader r
             return null;
         }
 
+        PreparePrimary(token);
+        PrepareVerification(token);
+        if (gpuHash is not null && cpuHash is not null && kieIssue is null)
+        {
+            using var fingerprint = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            fingerprint.AppendData(JsonSerializer.SerializeToUtf8Bytes(settings with
+            {
+                GpuMemoryMiB = 0, StartupTimeoutSeconds = 0, TimeoutSeconds = 0, ReuseWorkers = true, ParallelEngines = false
+            }));
+            fingerprint.AppendData(gpuHash);
+            fingerprint.AppendData(JsonSerializer.SerializeToUtf8Bytes(RuntimeEnvironment()));
+            fingerprint.AppendData(cpuHash);
+            fingerprint.AppendData(Encoding.UTF8.GetBytes(prompt!));
+            version = RulesVersion + "/" + Convert.ToHexString(fingerprint.GetHashAndReset());
+        }
+        versionRead = true;
+        return version;
+    }
+
+    private void PreparePrimary(CancellationToken token)
+    {
         ClassificationVersion(token);
+        if (promptRead || gpuIssue is not null) return;
         try
         {
             prompt = LoadPrompt();
@@ -144,8 +182,15 @@ public sealed class LocalInvoiceOcr(LocalOcrSettings settings, IOcrImageReader r
         {
             kieIssue = e.Message;
         }
-        byte[]? cpuHash = Fingerprint(() =>
+        promptRead = true;
+    }
+
+    private void PrepareVerification(CancellationToken token)
+    {
+        if (cpuVersionRead) return;
+        cpuHash = Fingerprint(() =>
         {
+            if (settings.VerificationResolutionIssue is { } issue) throw new InvalidDataException(issue);
             var files = new List<string> { settings.Python, worker };
             foreach (var folder in new[] { settings.Detection, settings.Recognition })
             {
@@ -158,18 +203,7 @@ public sealed class LocalInvoiceOcr(LocalOcrSettings settings, IOcrImageReader r
             files.AddRange(PythonRuntimeFiles(settings.Python, settings.StartupTimeoutSeconds, token));
             return files;
         }, token, out cpuIssue);
-        if (gpuHash is not null && cpuHash is not null && kieIssue is null)
-        {
-            using var fingerprint = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-            fingerprint.AppendData(JsonSerializer.SerializeToUtf8Bytes(settings with { GpuMemoryMiB = 0 }));
-            fingerprint.AppendData(gpuHash);
-            fingerprint.AppendData(JsonSerializer.SerializeToUtf8Bytes(RuntimeEnvironment()));
-            fingerprint.AppendData(cpuHash);
-            fingerprint.AppendData(Encoding.UTF8.GetBytes(prompt!));
-            version = RulesVersion + "/" + Convert.ToHexString(fingerprint.GetHashAndReset());
-        }
-        versionRead = true;
-        return version;
+        cpuVersionRead = true;
     }
 
     public string? ClassificationVersion(CancellationToken token)
@@ -201,8 +235,8 @@ public sealed class LocalInvoiceOcr(LocalOcrSettings settings, IOcrImageReader r
                 RuntimeEnvironment = RuntimeEnvironment(),
                 settings.Gpu, settings.Device, settings.GpuLayers, settings.ProjectorOnGpu, settings.FlashAttention, settings.CacheTypeK, settings.CacheTypeV,
                 settings.Context, settings.Batch, settings.UBatch, settings.ImageTokens, settings.MaxEdge,
-                settings.Temperature, settings.TopP, settings.TopK, PrimaryThreads = settings.PrimaryThreads < 0 ? settings.CpuThreads : settings.PrimaryThreads, settings.ImageMinTokens, settings.StartupTimeoutSeconds,
-                settings.Rotate, settings.RetryOom, settings.TimeoutSeconds
+                settings.Temperature, settings.TopP, settings.TopK, PrimaryThreads = settings.PrimaryThreads < 0 ? settings.CpuThreads : settings.PrimaryThreads, settings.ImageMinTokens,
+                settings.Rotate, settings.RetryOom
             });
         gpuVersionRead = true;
         return classificationVersion;
@@ -317,47 +351,90 @@ public sealed class LocalInvoiceOcr(LocalOcrSettings settings, IOcrImageReader r
             : [];
     }
 
-    public Recognition Recognize(byte[] snapshot, bool pdf, Recognition? native, string version, CancellationToken token)
+    public Recognition Recognize(byte[] snapshot, bool pdf, Recognition? native, string version, CancellationToken token) =>
+        Recognize(snapshot, pdf, native, version, null, token);
+
+    public Recognition Recognize(byte[] snapshot, bool pdf, Recognition? native, string version, int? rotation, CancellationToken token)
     {
+        preparedRotation = rotation;
         preparedPage = null;
         preparedSnapshot = null;
+        Version(token);
+        return ReadPages(snapshot, pdf, native, version, token,
+            (page, source, time) => ReadPrepared(page, source, version, time, token), keepPrepared: true, rotation);
+    }
+
+    private Recognition ReadPages(byte[] snapshot, bool pdf, Recognition? native, string version, CancellationToken token,
+        Func<OcrPage, Recognition?, long, Recognition> recognize, bool keepPrepared, int? rotation = null)
+    {
         if (!settings.Enabled)
             return Blocked(RecognitionState.NeedsOcr, native?.Cardinality ?? Cardinality.Unknown, "本地 OCR 已关闭。", native);
-        Version(token);
-
+        var input = rotation is int degrees ? reader.WithRotation(degrees) : reader;
         var clock = Stopwatch.StartNew();
         OcrPage first;
-        try { first = reader.ReadPage(snapshot, pdf, settings.MaxEdge, 0, token); }
+        try { first = input.ReadPage(snapshot, pdf, settings.MaxEdge, 0, token); }
         catch (MultipleOcrPagesException e) { return Blocked(RecognitionState.LocalDisputed, Cardinality.Multiple, e.Message, native); }
         catch (Exception e) when (IsImageError(e))
         {
             return Blocked(RecognitionState.Error, native?.Cardinality ?? Cardinality.Unknown, "无法准备 OCR 图像：" + e.Message, native);
         }
-        if (first.PageCount == 1)
-        {
-            preparedSnapshot = new(snapshot);
-            preparedPage = first;
-            return ReadPrepared(first, native, version, clock.ElapsedMilliseconds, token);
-        }
+        if (first.PageCount == 1) return ReadAndOrient(first, native, clock.ElapsedMilliseconds, keepPrepared);
 
         var pages = new List<OcrPageResult>();
-        pages.Add(new(1, ReadPrepared(first, null, version, clock.ElapsedMilliseconds, token)));
+        pages.Add(new(first.Page, ReadAndOrient(first, null, clock.ElapsedMilliseconds, retain: false)));
         for (int index = 1; index < first.PageCount; index++)
         {
             token.ThrowIfCancellationRequested();
             clock.Restart();
             OcrPage page;
-            try { page = reader.ReadPage(snapshot, pdf, settings.MaxEdge, index, token); }
+            try { page = input.ReadPage(snapshot, pdf, settings.MaxEdge, index, token); }
             catch (Exception e) when (IsImageError(e))
             {
                 pages.Add(new(index + 1, Blocked(RecognitionState.Error, Cardinality.Unknown, "无法准备此页：" + e.Message, null)));
                 continue;
             }
-            pages.Add(new(page.Page, ReadPrepared(page, null, version, clock.ElapsedMilliseconds, token)));
+            pages.Add(new(page.Page, ReadAndOrient(page, null, clock.ElapsedMilliseconds, retain: false)));
         }
         var container = Blocked(RecognitionState.LocalDisputed, Cardinality.Multiple,
             $"已分别识别 {pages.Count} 页/帧。请按来源页查看结果，原文件应先拆分再进行导出或改名。", native);
         return container with { Local = container.Local! with { Pages = [.. pages] } };
+
+        Recognition ReadAndOrient(OcrPage page, Recognition? nativePage, long preparation, bool retain)
+        {
+            var result = recognize(page, nativePage, preparation);
+            OcrPage usedPage = page;
+            int? usedRotation = rotation;
+            if (keepPrepared && settings.AutoRotate && rotation is null && !result.IsTrusted &&
+                result.Cardinality == Cardinality.Unknown && Completed(result.Local?.Xiaomi) && Completed(result.Local?.Paddle) &&
+                (result.Local?.Xiaomi?.Fields.InvoiceNumber is null || result.Local?.Paddle?.Fields.InvoiceNumber is null))
+            {
+                foreach (int offset in new[] { 90, 180, 270 })
+                {
+                    token.ThrowIfCancellationRequested();
+                    int angle = (page.ExtraRotation + offset) % 360;
+                    var turnClock = Stopwatch.StartNew();
+                    OcrPage turned;
+                    try { turned = reader.WithRotation(angle).ReadPage(snapshot, pdf, settings.MaxEdge, page.Page - 1, token); }
+                    catch (Exception e) when (IsImageError(e)) { break; }
+                    var candidate = recognize(turned, nativePage, turnClock.ElapsedMilliseconds);
+                    if (!candidate.IsTrusted) continue;
+                    usedPage = turned;
+                    usedRotation = angle;
+                    result = candidate with { Local = candidate.Local! with { ContentRotation = angle } };
+                    break;
+                }
+            }
+            if (retain)
+            {
+                preparedSnapshot = new(snapshot);
+                preparedPage = usedPage;
+                preparedRotation = usedRotation;
+            }
+            return result;
+
+            static bool Completed(OcrReading? reading) => reading is { Execution: not null } &&
+                (!reading.Failed || reading.Execution.FinishReason == "stop");
+        }
 
         Recognition Blocked(RecognitionState state, Cardinality cardinality, string issue, Recognition? source) =>
             new(state, "本地 OCR", version, cardinality, source?.Fields ?? new(), source?.Evidence ?? [], [issue],
@@ -365,25 +442,28 @@ public sealed class LocalInvoiceOcr(LocalOcrSettings settings, IOcrImageReader r
                 new(null, null, null, [issue], source));
     }
 
-    private static bool IsImageError(Exception e) => e is IOException or InvalidDataException or ArgumentException or
-        NotSupportedException or FormatException or InvalidOperationException or System.Runtime.InteropServices.COMException;
+    public static bool IsImageError(Exception e) => e is IOException or InvalidDataException or ArgumentException or
+        NotSupportedException or FormatException or InvalidOperationException or UnauthorizedAccessException or
+        System.Runtime.InteropServices.COMException;
+
+    private Task<OcrReading> ReadPrimary(OcrPage page, CancellationToken token) => (gpuIssue ?? kieIssue) is { } issue
+        ? Task.FromResult(OcrProcess.Failed("Xiaomi-OCR-0", "未运行", issue))
+        : Timed(() => (llama ??= new(settings)).Read(page, prompt!, token));
+
+    private Task<OcrReading> ReadVerification(OcrPage page, CancellationToken token) => cpuIssue is not null
+        ? Task.FromResult(OcrProcess.Failed("PP-OCRv6", "CPU 未运行", cpuIssue))
+        : Timed(() => (paddle ??= new(settings, worker)).Read(page, token));
 
     private Recognition ReadPrepared(OcrPage page, Recognition? native, string version, long preparationMs, CancellationToken token)
     {
         string? primaryIssue = gpuIssue ?? kieIssue;
         // Each engine receives only the prepared image; native evidence is applied after both return.
-        Task<OcrReading> ReadPrimary() => primaryIssue is not null
-            ? Task.FromResult(OcrProcess.Failed("Xiaomi-OCR-0", "未运行", primaryIssue))
-            : Timed(() => (llama ??= new(settings)).Read(page, prompt!, token));
-        Task<OcrReading> ReadVerification() => cpuIssue is not null
-            ? Task.FromResult(OcrProcess.Failed("PP-OCRv6", "CPU 未运行", cpuIssue))
-            : Timed(() => (paddle ??= new(settings, worker)).Read(page, token));
-        var gpu = ReadPrimary();
+        var gpu = ReadPrimary(page, token);
         Task<OcrReading> cpu;
         try
         {
             if (!settings.ParallelEngines) gpu.GetAwaiter().GetResult();
-            cpu = ReadVerification();
+            cpu = ReadVerification(page, token);
             Task.WhenAll(gpu, cpu).GetAwaiter().GetResult();
         }
         finally { if (!settings.ReuseWorkers || token.IsCancellationRequested) ReleaseWorkers(); }
@@ -397,15 +477,20 @@ public sealed class LocalInvoiceOcr(LocalOcrSettings settings, IOcrImageReader r
     }
 
     public CategoryPrediction Classify(byte[] snapshot, bool pdf, ClassificationSettings categories,
-        CategoryEvidence evidence, CancellationToken token)
+        CategoryEvidence evidence, CancellationToken token) => Classify(snapshot, pdf, categories, evidence, null, token);
+
+    public CategoryPrediction Classify(byte[] snapshot, bool pdf, ClassificationSettings categories,
+        CategoryEvidence evidence, int? rotation, CancellationToken token)
     {
         if (ClassificationVersion(token) is null)
             return new(null, null, gpuIssue ?? "本地 Xiaomi-OCR 已关闭或不可用。");
         var clock = Stopwatch.StartNew();
         try
         {
-            var page = preparedSnapshot?.TryGetTarget(out var original) == true && ReferenceEquals(original, snapshot)
-                ? preparedPage! : reader.Read(snapshot, pdf, settings.MaxEdge, token);
+            var input = rotation is int degrees ? reader.WithRotation(degrees) : reader;
+            var page = rotation == preparedRotation &&
+                preparedSnapshot?.TryGetTarget(out var original) == true && ReferenceEquals(original, snapshot)
+                ? preparedPage! : input.Read(snapshot, pdf, settings.MaxEdge, token);
             var prediction = (llama ??= new(settings)).Classify(page, categories, evidence, token).GetAwaiter().GetResult();
             return prediction with { ElapsedMs = clock.ElapsedMilliseconds };
         }

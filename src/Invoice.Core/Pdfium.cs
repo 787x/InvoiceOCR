@@ -22,6 +22,11 @@ public record PageImage(int Width, int Height, int PageCount, byte[] Bgra, PageB
 public interface IPdfPageRenderer
 {
     PageImage Render(ReadOnlyMemory<byte> document, int pageIndex, int maxEdge = 1600);
+    PageImage Render(ReadOnlyMemory<byte> document, int pageIndex, int maxEdge, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        return Render(document, pageIndex, maxEdge);
+    }
 }
 
 public sealed class Pdfium : IPdfPageRenderer
@@ -112,11 +117,16 @@ public sealed class Pdfium : IPdfPageRenderer
         return graphics;
     }
 
-    public PageImage Render(ReadOnlyMemory<byte> document, int pageIndex, int maxEdge = 1600)
+    public PageImage Render(ReadOnlyMemory<byte> document, int pageIndex, int maxEdge = 1600) =>
+        Render(document, pageIndex, maxEdge, CancellationToken.None);
+
+    public unsafe PageImage Render(ReadOnlyMemory<byte> document, int pageIndex, int maxEdge, CancellationToken token)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(maxEdge, 1);
+        token.ThrowIfCancellationRequested();
         lock (Gate)
         {
+            token.ThrowIfCancellationRequested();
             using var pdf = new Document(document);
             int count = Native.FPDF_GetPageCount(pdf.Handle);
             using var page = OpenPage(pdf, Math.Clamp(pageIndex, 0, Math.Max(count - 1, 0)));
@@ -128,16 +138,45 @@ public sealed class Pdfium : IPdfPageRenderer
             int h = Math.Max(1, (int)Math.Round(scale * height));
             if ((long)w * h > Array.MaxLength / 4)
                 throw new InvalidDataException("PDF 页面栅格超出 32 位像素数组容量。");
-            using var bitmap = new Resource(Native.FPDFBitmap_Create(w, h, 0), Native.FPDFBitmap_Destroy, "无法创建 PDF 预览图。");
-            Native.FPDFBitmap_FillRect(bitmap.Handle, 0, 0, w, h, 0xFFFFFFFF);
-            Native.FPDF_RenderPageBitmap(bitmap.Handle, page.Handle, 0, 0, w, h, 0, 1);
-            var pixels = new byte[w * h * 4];
-            int stride = Native.FPDFBitmap_GetStride(bitmap.Handle);
-            var buffer = Native.FPDFBitmap_GetBuffer(bitmap.Handle);
-            for (int y = 0; y < h; y++) Marshal.Copy(buffer + y * stride, pixels, y * w * 4, w * 4);
+            int stride = checked(w * 4);
+            var pixels = new byte[stride * h];
+            fixed (byte* buffer = pixels)
+            {
+                using var bitmap = new Resource(Native.FPDFBitmap_CreateEx(w, h, 3, (nint)buffer, stride),
+                    Native.FPDFBitmap_Destroy, "无法创建 PDF 栅格。");
+                Native.FPDFBitmap_FillRect(bitmap.Handle, 0, 0, w, h, 0xFFFFFFFF);
+                RenderBitmap(bitmap.Handle, page.Handle, w, h, token);
+            }
             PageBounds? bounds = Native.FPDF_GetPageBoundingBox(page.Handle, out var box) != 0
                 ? new(box.Left, box.Bottom, box.Right, box.Top) : null;
             return new(w, h, count, pixels, bounds, Native.FPDFPage_GetRotation(page.Handle) * 90);
+        }
+    }
+
+    private static void RenderBitmap(nint bitmap, nint page, int width, int height, CancellationToken token)
+    {
+        if (!token.CanBeCanceled)
+        {
+            Native.FPDF_RenderPageBitmap(bitmap, page, 0, 0, width, height, 0, 1);
+            return;
+        }
+        Native.PauseCallback callback = _ => token.IsCancellationRequested ? 1 : 0;
+        var pause = new Native.Pause { Version = 1, NeedToPause = Marshal.GetFunctionPointerForDelegate(callback) };
+        try
+        {
+            int result = Native.FPDF_RenderPageBitmap_Start(bitmap, page, 0, 0, width, height, 0, 1, ref pause);
+            while (result == 1)
+            {
+                token.ThrowIfCancellationRequested();
+                result = Native.FPDF_RenderPage_Continue(page, ref pause);
+            }
+            token.ThrowIfCancellationRequested();
+            if (result != 2) throw new InvalidDataException("PDF 渲染未完成。");
+        }
+        finally
+        {
+            Native.FPDF_RenderPage_Close(page);
+            GC.KeepAlive(callback);
         }
     }
 
@@ -211,11 +250,18 @@ public sealed class Pdfium : IPdfPageRenderer
         [DllImport(Dll)] internal static extern int FPDFText_GetStrokeColor(nint text, int index, out uint r, out uint g, out uint b, out uint a);
         [DllImport(Dll)] internal static extern int FPDFText_GetCharBox(nint text, int index, out double left, out double right, out double bottom, out double top);
         [DllImport(Dll)] internal static extern int FPDFText_GetCharOrigin(nint text, int index, out double x, out double y);
-        [DllImport(Dll)] internal static extern nint FPDFBitmap_Create(int width, int height, int alpha);
         [DllImport(Dll)] internal static extern void FPDFBitmap_FillRect(nint bitmap, int x, int y, int width, int height, uint color);
-        [DllImport(Dll)] internal static extern int FPDFBitmap_GetStride(nint bitmap);
-        [DllImport(Dll)] internal static extern nint FPDFBitmap_GetBuffer(nint bitmap);
         [DllImport(Dll)] internal static extern void FPDFBitmap_Destroy(nint bitmap);
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        internal delegate int PauseCallback(nint pause);
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct Pause { public int Version; public nint NeedToPause, User; }
+
+        [DllImport(Dll)] internal static extern nint FPDFBitmap_CreateEx(int width, int height, int format, nint buffer, int stride);
+        [DllImport(Dll)] internal static extern int FPDF_RenderPageBitmap_Start(nint bitmap, nint page, int x, int y,
+            int width, int height, int rotate, int flags, ref Pause pause);
+        [DllImport(Dll)] internal static extern int FPDF_RenderPage_Continue(nint page, ref Pause pause);
+        [DllImport(Dll)] internal static extern void FPDF_RenderPage_Close(nint page);
         [DllImport(Dll)] internal static extern void FPDF_RenderPageBitmap(nint bitmap, nint page, int x, int y, int width, int height, int rotate, int flags);
     }
 

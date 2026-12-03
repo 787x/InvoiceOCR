@@ -15,18 +15,19 @@ internal sealed class PreviewReader(IPdfPageRenderer renderer)
         string extension = Path.GetExtension(path);
         if (extension.Equals(".pdf", StringComparison.OrdinalIgnoreCase))
         {
-            var page = renderer.Render(bytes, index, maxEdge);
-            var image = BitmapSource.Create(page.Width, page.Height, 96, 96, PixelFormats.Bgr32, null, page.Bgra, page.Width * 4);
+            var page = renderer.Render(bytes, index, maxEdge, token);
+            BitmapSource image = BitmapSource.Create(page.Width, page.Height, 96, 96, PixelFormats.Bgr32, null, page.Bgra, page.Width * 4);
+            if (reviewRotation is int extra && extra % 360 != 0) image = new TransformedBitmap(image, new RotateTransform(extra));
             image.Freeze();
             return (image, page.PageCount);
         }
         if (reviewRotation is int rotation)
         {
-            var prepared = new OcrImageReader(renderer, rotation).Read(bytes, false, maxEdge, token);
+            var prepared = new OcrImageReader(renderer, rotation).ReadPage(bytes, false, maxEdge, index, token);
             using var normalized = new MemoryStream(prepared.Png);
             var frame = BitmapFrame.Create(normalized, BitmapCreateOptions.PreservePixelFormat, BitmapCacheOption.OnLoad);
             frame.Freeze();
-            return (frame, 1);
+            return (frame, prepared.PageCount);
         }
         using var input = new MemoryStream(bytes);
         if (extension.Equals(".webp", StringComparison.OrdinalIgnoreCase))

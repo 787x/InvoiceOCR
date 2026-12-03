@@ -6,6 +6,24 @@ namespace Invoice.Tests;
 public sealed class OcrInstallationTests
 {
     [Fact]
+    public void PaddleDiscoveryUsesModelMetadataInRenamedDirectories()
+    {
+        using var folder = new TestFolder();
+        string root = Directory.CreateDirectory(Path.Combine(folder.Root, "suite")).FullName;
+        foreach (var (path, role) in new[] { ("arbitrary-one", "det"), ("arbitrary-two", "rec") })
+        {
+            string directory = Directory.CreateDirectory(Path.Combine(root, path)).FullName;
+            File.WriteAllBytes(Path.Combine(directory, "inference.onnx"), []);
+            File.WriteAllText(Path.Combine(directory, "inference.yml"), $"Global:\n  model_name: PP-OCRv6_custom_{role}\n");
+        }
+        var profile = new LocalOcrSettings(ModelDirectory: root, ModelMode: "suite", Variant: "custom");
+        var effective = OcrInstallation.Resolve(profile, folder.Root);
+        Assert.Equal("custom", Assert.Single(OcrInstallation.Variants(root)));
+        Assert.Equal(Path.Combine(root, "arbitrary-one"), effective.Detection);
+        Assert.Equal(Path.Combine(root, "arbitrary-two"), effective.Recognition);
+    }
+
+    [Fact]
     public void ExplicitRuntimesOverrideBundledFilesEvenIfTheExplicitPathIsMissing()
     {
         using var folder = new TestFolder();

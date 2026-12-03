@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using Invoice.App;
@@ -49,6 +50,33 @@ public sealed class OcrImageTests
         var second = reader.ReadPage(pdf, true, 4200, 1, default);
         Assert.Equal((2, 2, 4200), (second.Page, second.PageCount, Math.Max(second.Width, second.Height)));
         Assert.Throws<MultipleOcrPagesException>(() => reader.Read(pdf, true, 1600, default));
+    }
+
+    [Fact]
+    public void SeparatePageExportUsesTheOriginalHashAndCannotOverwrite()
+    {
+        using var folder = new TestFolder();
+        var input = PdfFixture.Invoice(pages: 2);
+        string source = folder.Write("source.pdf", input);
+        var row = new InvoiceRow(1, 1, source, source, Convert.ToHexString(SHA256.HashData(input)), null, null,
+            ValidationState.Pending, "", MoveState.None, ExportState.None, "");
+        string target = Path.Combine(folder.Root, "page.png");
+        PreviewWindow.SavePage(row, 1, target, default);
+        var page = new OcrImageReader(new Pdfium(), 0).Read(File.ReadAllBytes(target), false, 2560, default);
+        Assert.Equal(1, page.PageCount);
+        Assert.Throws<IOException>(() => PreviewWindow.SavePage(row, 1, target, default));
+        Assert.Throws<IOException>(() => PreviewWindow.SavePage(row with { Hash = "changed" }, 1,
+            Path.Combine(folder.Root, "different.png"), default));
+        Assert.Equal(input, File.ReadAllBytes(source));
+    }
+
+    [Fact]
+    public void CancelledPdfRenderDoesNotProducePixels()
+    {
+        using var cancelled = new CancellationTokenSource();
+        cancelled.Cancel();
+        Assert.Throws<OperationCanceledException>(() =>
+            new Pdfium().Render(PdfFixture.Invoice(), 0, 6000, cancelled.Token));
     }
 
     [Fact]
