@@ -154,8 +154,25 @@ public sealed class RealOcrTests(ITestOutputHelper output)
         using var ocr = new LocalInvoiceOcr(settings, reader, Path.Combine(InstallDirectory, "Ocr", "paddle_worker.py"));
         using var folder = new TestFolder();
         using var store = new Store(folder.Database);
+        var tracked = new TrackedClassification(ocr);
         var config = ClassificationSettings.Defaults with { Mode = ClassificationMode.XiaomiOnly };
         var custom = config with { Categories = [new("会议\"*?\n物资", "专用于会议的茶歇，提供饮料和小食", ""), new("客房费用", "酒店客房及住宿")] };
+        var meeting = config with
+        {
+            Mode = ClassificationMode.RulesFirst,
+            Categories = [new("餐饮", "日常工作用餐或个人餐费", "餐饮服务、餐费"),
+                new("会议费", "为会议活动安排的茶点及相关餐饮", "会议茶歇")]
+        };
+        var procurement = config with
+        {
+            Categories = [new("办公用品", "日常办公设备及耗材", ExcludedItems: "笔记本电脑、手机"),
+                new("固定资产", "长期使用的耐用设备，包括便携计算机", "")]
+        };
+        var travel = config with
+        {
+            Categories = [new("餐饮", "日常用餐", "餐饮服务、工作餐"), new("住宿", "单独的客房开支", "住宿服务、住宿费"),
+                new("差旅费", "因公出行发生的住宿与餐食等合并报销开支")]
+        };
         var samples = new (string Name, string[]? Items, string? Expected, ClassificationSettings Config)[]
         {
             ("餐饮原生 PDF", ["*餐饮服务*工作餐"], "餐饮", config),
@@ -163,29 +180,50 @@ public sealed class RealOcrTests(ITestOutputHelper output)
             ("交通 PNG", ["*运输服务*出租车客运"], "交通", config),
             ("自定义", ["*餐饮服务*会议茶歇"], "会议\"*?\n物资", custom),
             ("项目栏已确认空白", [], null, config),
-            ("宽泛词出现在商品名", ["手机充电器"], null, config with { Mode = ClassificationMode.RulesFirst }),
+            ("宽泛词出现在商品名", ["手机充电器"], null, config with
+                { Mode = ClassificationMode.RulesFirst, Categories = config.Categories.Where(c => !c.Fallback).ToArray() }),
             ("餐饮与住宿混合", ["*餐饮服务*工作餐", "*住宿服务*住宿费"], null, config with { Mode = ClassificationMode.RulesFirst }),
-            ("无法定位项目栏", null, null, config)
+            ("无法定位项目栏", null, null, config),
+            ("会议茶歇与税收简称冲突", ["*餐饮服务*会议茶歇"], "会议费", meeting),
+            ("存在排除项及适用候选", ["*计算机设备*笔记本电脑"], "固定资产", procurement),
+            ("餐饮及住宿统一报销", ["*餐饮服务*出差工作餐", "*住宿服务*差旅住宿费"], "差旅费", travel),
+            ("仅有酒店销售方的图片", null, null, config)
         };
         var results = new List<(string? Expected, string Actual)>();
         foreach (var sample in samples)
         {
-            var original = PdfFixture.Invoice(number: 991 + results.Count, reversed: false, upperAmount: "陆拾捌元玖角整",
-                items: sample.Items, buyerName: "采购方餐饮酒店有限公司");
             int index = results.Count;
+            bool pngInput = index == 2 || index == samples.Length - 1;
+            var original = PdfFixture.Invoice(number: 991 + index, reversed: false, upperAmount: "陆拾捌元玖角整",
+                items: sample.Items, buyerName: "采购方餐饮酒店有限公司",
+                sellerName: index == samples.Length - 1 ? "悦安酒店管理有限公司" : "测试销售方");
             var path = Path.Combine(folder.Files, $"batch-{index}");
             Directory.CreateDirectory(path);
-            var file = index == 2 ? reader.Read(original, true, settings.MaxEdge, default).Png
+            var file = pngInput ? reader.Read(original, true, settings.MaxEdge, default).Png
                 : index == 1 ? ScannedPdf(pdf.Render(original, 0, settings.MaxEdge)) : original;
-            File.WriteAllBytes(Path.Combine(path, index == 2 ? "样本.png" : "样本.pdf"), file);
+            File.WriteAllBytes(Path.Combine(path, pngInput ? "样本.png" : "样本.pdf"), file);
             var job = store.AddJob(path, new("", false, false, "", sample.Config));
-            job = new Batch(store, new NativeRecognizer(pdf), ocr).Run(job, null, default).Job;
+            tracked.LastPrediction = null;
+            job = new Batch(store, new NativeRecognizer(pdf), tracked).Run(job, null, default).Job;
             var row = Assert.Single(store.Rows(job.Id));
             results.Add((sample.Expected, row.Category));
             output.WriteLine($"CATEGORY {sample.Name} expected={sample.Expected ?? "待分类"} actual={row.CategoryDetail}");
             output.WriteLine($"CATEGORY-CUDA {JsonSerializer.Serialize(row.CurrentClassification)}");
+            output.WriteLine($"CATEGORY-PREDICTION {JsonSerializer.Serialize(tracked.LastPrediction)}");
         }
         Assert.All(results, result => Assert.Equal(result.Expected ?? ClassificationSettings.Pending, result.Actual));
+    }
+
+    private sealed class TrackedClassification(LocalInvoiceOcr ocr) : ILocalInvoiceOcr, IInvoiceCategoryModel
+    {
+        public CategoryPrediction? LastPrediction { get; set; }
+        public string? Version(CancellationToken token) => ocr.Version(token);
+        public string? ClassificationVersion(CancellationToken token) => ocr.ClassificationVersion(token);
+        public Recognition Recognize(byte[] snapshot, bool pdf, Recognition? native, string version, CancellationToken token) =>
+            ocr.Recognize(snapshot, pdf, native, version, token);
+        public CategoryPrediction Classify(byte[] snapshot, bool pdf, ClassificationSettings settings,
+            CategoryEvidence evidence, CancellationToken token) =>
+            LastPrediction = ocr.Classify(snapshot, pdf, settings, evidence, token);
     }
 
     private static void AssertNormal(Recognition result, string taxId)

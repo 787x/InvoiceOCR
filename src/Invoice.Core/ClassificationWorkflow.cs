@@ -150,14 +150,11 @@ public sealed class ClassificationWorkflow(Store store, IInvoiceRecognizer recog
             return row with { Classification = Unassign(saved, "需先核对原件是否为单张发票。") };
 
         // The observation came from the same bytes. Prefer newly produced reliable evidence during a scan.
-        var observation = evidence is { ConfirmedEmpty: true } or { Items.Length: > 0 }
-            ? evidence : saved.Observation ?? evidence ?? ReadEvidence(row.Automatic);
-        if (evidence is not null && !ReferenceEquals(observation, evidence))
-            observation = observation with
-            {
-                Seller = evidence.Seller ?? observation.Seller,
-                ExcludedText = (observation.ExcludedText ?? []).Concat(evidence.ExcludedText ?? []).Distinct().ToArray()
-            };
+        var current = evidence ?? ReadEvidence(row.Automatic);
+        var observation = saved.Observation is null ? current :
+            current is { ConfirmedEmpty: true } or { CompleteItems: true }
+                ? CategoryLayout.MergeMetadata(current, saved.Observation)
+                : CategoryLayout.MergeMetadata(saved.Observation, current);
         var result = saved.Source == ClassificationSource.Xiaomi
             ? InvoiceClassification.VerifyPrediction(row, settings, observation, saved)
             : InvoiceClassification.Match(settings, observation)?.Name == saved.Category
@@ -207,8 +204,6 @@ public sealed class ClassificationWorkflow(Store store, IInvoiceRecognizer recog
                 native = recognizer.Recognize(snapshot, token).ClassificationEvidence ?? native;
         }
         catch (Exception ex) when (IsClassificationFailure(ex)) { }
-        if (native is not null && native.LayoutVersion != CategoryLayout.Version)
-            native = native with { CompleteItems = false, ConfirmedEmpty = false };
         var evidence = ReadEvidence(automatic, previous, native);
         string evidenceVersion = InvoiceClassification.Digest(evidence);
         var baseResult = new ClassificationResult(null, null, ClassificationSource.Unclassified, hash, config,
@@ -252,7 +247,8 @@ public sealed class ClassificationWorkflow(Store store, IInvoiceRecognizer recog
             if (reply.Failure is not null) return prediction with { Failure = reply.Failure };
             if (!InvoiceClassification.IsWellFormed(settings, reply.Category, reply.Evidence))
                 return prediction with { Failure = "模型分类响应无效。" };
-            prediction = prediction with { Category = reply.Category, Evidence = reply.Evidence, Source = ClassificationSource.Xiaomi };
+            prediction = prediction with { Category = reply.Category, Evidence = reply.Evidence, Source = ClassificationSource.Xiaomi,
+                ItemEvidence = reply.ItemEvidence };
             // Cache the raw, well-formed prediction. Its acceptance always depends on the current row.
             if (reply.Execution?.Reduced != true) store.CacheClassification(modelKey, prediction with { Observation = null });
             return InvoiceClassification.VerifyPrediction(row, settings, evidence, prediction);
@@ -266,19 +262,18 @@ public sealed class ClassificationWorkflow(Store store, IInvoiceRecognizer recog
     private static CategoryEvidence? NativeEvidence(Recognition? automatic) => automatic?.State == RecognitionState.Native
         ? automatic.ClassificationEvidence : automatic?.Local?.Native?.ClassificationEvidence;
 
-    private static CategoryEvidence ReadEvidence(Recognition? automatic, Recognition? previous = null, CategoryEvidence? native = null)
+    internal static CategoryEvidence ReadEvidence(Recognition? automatic, Recognition? previous = null, CategoryEvidence? native = null)
     {
         native ??= NativeEvidence(automatic) ?? NativeEvidence(previous);
+        if (native is not null && native.LayoutVersion != CategoryLayout.Version)
+            native = native with { CompleteItems = false, ConfirmedEmpty = false };
         var paddle = CategoryLayout.FromOcr(automatic?.Local?.Paddle is { Failed: false } ? automatic.Local : previous?.Local);
         if (native is null) return paddle;
         var items = native.ConfirmedEmpty || native.CompleteItems && native.Items.Length > 0 || paddle.Items.Length == 0
             ? native : paddle;
-        return items with
-        {
-            CompleteItems = items.CompleteItems && items.Items.Length > 0,
-            Seller = native.Seller,
-            ExcludedText = (native.ExcludedText ?? []).Concat(paddle.ExcludedText ?? []).Distinct().ToArray()
-        };
+        var metadata = CategoryLayout.MergeMetadata(native, paddle);
+        return items with { CompleteItems = items.CompleteItems && items.Items.Length > 0,
+            Seller = metadata.Seller, Buyer = metadata.Buyer, ExcludedText = metadata.ExcludedText };
     }
 
     private static bool IsClassificationFailure(Exception ex) => ex is IOException or UnauthorizedAccessException or

@@ -242,12 +242,19 @@ internal sealed partial class LlamaOcr(LocalOcrSettings settings) : IDisposable
 
     internal async Task<CategoryPrediction> Classify(OcrPage page, ClassificationSettings categories, CategoryEvidence evidence, CancellationToken token)
     {
+        int items = InvoiceClassification.ItemEvidenceCount(evidence);
+        string prompt = InvoiceClassification.Prompt(categories, evidence);
+        if (items > 24 || Encoding.UTF8.GetByteCount(prompt) > 12_288)
+            return new(null, null, "分类条件和项目明细过长，无法完整提交给模型，请精简分类设置或人工确认。");
         bool wasReduced = reduced;
         try
         {
-            return await Request(page, InvoiceClassification.Prompt(categories, evidence), InvoiceClassification.Schema(categories), 256,
-                (raw, complete, run, _) => InvoiceClassification.Parse(raw, complete, categories) with { Execution = run },
-                (reason, _, run, _) => new CategoryPrediction(null, null, reason, Execution: run, RuntimeFailure: true), token)
+            return await Request(page, prompt, InvoiceClassification.Schema(categories, items, evidence), 256,
+                (raw, complete, run, _) => InvoiceClassification.Parse(raw, complete, categories, items) with { Execution = run },
+                (reason, raw, run, _) => raw.Contains("exceed_context_size", StringComparison.OrdinalIgnoreCase) ||
+                    reason.Contains("context size", StringComparison.OrdinalIgnoreCase)
+                    ? new CategoryPrediction(null, null, "当前模型上下文无法容纳发票和完整分类条件，请精简分类设置或人工确认。", Execution: run)
+                    : new CategoryPrediction(null, null, reason, Execution: run, RuntimeFailure: true), token)
                 .ConfigureAwait(false);
         }
         finally

@@ -6,6 +6,207 @@ namespace Invoice.Tests;
 
 public sealed class ClassificationReliabilityTests
 {
+    [Theory]
+    [InlineData(ClassificationMode.RulesFirst, "会议茶歇")]
+    [InlineData(ClassificationMode.XiaomiOnly, "")]
+    public void ModelUsesCustomSemanticsDespiteTheTaxAbbreviation(ClassificationMode mode, string meetingKeyword)
+    {
+        using var folder = new TestFolder();
+        using var store = new Store(folder.Database);
+        folder.Write("meeting.pdf", PdfFixture.Invoice(items: ["*餐饮服务*会议茶歇"]));
+        var settings = new ClassificationSettings(true, mode,
+        [
+            new("餐饮", "日常人员用餐", "餐饮服务、餐费"),
+            new("会议费", "为会场来宾提供的饮料和轻食", meetingKeyword),
+            new("住宿", "差旅过程中支付给酒店的费用", "住宿服务")
+        ]);
+        var recognizer = new CountingRecognizer(new NativeRecognizer(new Pdfium()));
+        var model = new FakeModel { Prediction = new("会议费", "会议茶歇") };
+        var batch = new Batch(store, recognizer, model);
+        var job = batch.Run(store.AddJob(folder.Files, new("", false, false, "", settings)), null, default).Job;
+        var row = Assert.Single(store.Rows(job.Id));
+        Assert.Equal("会议费", row.Category);
+        Assert.Equal(ClassificationSource.Xiaomi, row.CurrentClassification!.Source);
+        Assert.Equal(ClassificationSupport.IndependentText, row.CurrentClassification.Support);
+        batch.CompleteReview(job, row.Id, row.Fields with { BuyerName = "经复核的购买方" }, "");
+        Assert.Equal("会议费", store.GetRow(row.Id).Category);
+        batch.Run(job, null, default);
+        Assert.Equal("会议费", store.GetRow(row.Id).Category);
+        Assert.Equal(1, model.Calls);
+        Assert.Equal(0, model.OcrCalls);
+        Assert.Equal(1, recognizer.Calls);
+    }
+
+    [Fact]
+    public void ExclusionsAreSerializedAndChangingThemCannotReuseThePriorPrediction()
+    {
+        using var folder = new TestFolder();
+        using var store = new Store(folder.Database);
+        folder.Write("computer.pdf", PdfFixture.Invoice(items: ["*计算机设备*笔记本电脑"]));
+        var settings = new ClassificationSettings(true, ClassificationMode.XiaomiOnly,
+            [new("办公用品", "日常办公设备及耗材"), new("固定资产", "可持续使用的耐用设备")]);
+        var recognizer = new CountingRecognizer(new NativeRecognizer(new Pdfium()));
+        var model = new FakeModel { Prediction = new("办公用品", "笔记本电脑") };
+        var batch = new Batch(store, recognizer, model);
+        var job = batch.Run(store.AddJob(folder.Files, new("", false, false, "", settings)), null, default).Job;
+        Assert.Equal("办公用品", Assert.Single(store.Rows(job.Id)).Category);
+        Assert.DoesNotContain("ExcludedItems", model.LastPrompt!);
+
+        var changed = settings with
+        {
+            Categories = [settings.Categories[0] with { ExcludedItems = "笔记本电脑\n显示器 \"Pro\"、<手机>" }, settings.Categories[1]]
+        };
+        var workflow = new ClassificationWorkflow(store, recognizer, model);
+        workflow.Reclassify(job, null, false, changed, null, default);
+        var row = Assert.Single(store.Rows(job.Id));
+        AssertPending(row, "明确排除");
+        using (var json = System.Text.Json.JsonDocument.Parse(CandidateJson(model.LastPrompt!)))
+        {
+            var entries = json.RootElement;
+            Assert.Equal(new[] { "笔记本电脑", "显示器 \"Pro\"", "<手机>" },
+                entries[0].GetProperty("ExcludedItems").EnumerateArray().Select(x => x.GetString()));
+            Assert.False(entries[1].TryGetProperty("ExcludedItems", out _));
+        }
+        Assert.Equal(2, model.Calls);
+        batch.Run(job, null, default);
+        AssertPending(store.GetRow(row.Id), "明确排除");
+        Assert.Equal(2, model.Calls);
+        model.Prediction = new("固定资产", "笔记本电脑");
+        workflow.Reclassify(job, row.Id, false, null, null, default);
+        Assert.Equal("固定资产", store.GetRow(row.Id).Category);
+        Assert.Equal(1, recognizer.Calls);
+        Assert.Equal(0, model.OcrCalls);
+
+        static string CandidateJson(string prompt) => prompt.Split("\n候选（JSON 数据）：", StringSplitOptions.None)[1]
+            .Split("\n定位到的原件摘录（JSON 数据）：", StringSplitOptions.None)[0];
+    }
+
+    [Fact]
+    public async Task OversizedItemListFailsBeforeTheModelStarts()
+    {
+        var evidence = new CategoryEvidence(Enumerable.Range(1, 25).Select(i => $"采购项目{i}").ToArray(), CompleteItems: true);
+        var settings = ClassificationSettings.Defaults;
+        var prompt = InvoiceClassification.Prompt(settings, evidence);
+        Assert.Contains("采购项目25", prompt);
+        using var model = new LlamaOcr(new LocalOcrSettings());
+        var result = await model.Classify(new([], 1, 1, 1, 1, 1), settings, evidence, default);
+        Assert.Null(result.Category);
+        Assert.Contains("过长", result.Failure);
+        Assert.False(result.RuntimeFailure);
+    }
+
+    [Fact]
+    public void MultiItemResponseRequiresAWellFormedCitationList()
+    {
+        var settings = ClassificationSettings.Defaults;
+        Assert.Equal(new[] { "出差用餐", "酒店住宿" }, InvoiceClassification.Parse(
+            """{"Category":"其他","Evidence":"出差用餐","ItemEvidence":["出差用餐","酒店住宿"]}""",
+            true, settings, 2).ItemEvidence);
+        Assert.NotNull(InvoiceClassification.Parse(
+            """{"Category":"其他","Evidence":"出差用餐","ItemEvidence":["出差用餐",123]}""",
+            true, settings, 2).Failure);
+        Assert.NotNull(InvoiceClassification.Parse(
+            """{"Category":"其他","Evidence":"出差用餐","ItemEvidence":[],"ItemEvidence":[]}""",
+            true, settings, 2).Failure);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ScannedPartyNamesAndDetachedRemarksUseReliableRegions(bool stacked)
+    {
+        const string buyer = "华南采购有限公司";
+        const string seller = "悦安酒店管理有限公司";
+        const string remark = "仅供内部行政核对";
+        const string item = "酒店住宿一晚";
+        int sellerX = stacked ? 20 : 250, sellerY = stacked ? 83 : 20;
+        OcrBlock[] parties =
+        [
+            Box("购买方信息", 20, 20, 65), Box("名称：", 39, 40, 28), Box(buyer, 81, 40, 110),
+            Box("销售方信息", sellerX, sellerY, 65),
+            Box("名称：", sellerX + 19, sellerY + 20, 28),
+            Box(seller, sellerX + 19, sellerY + 34, 125),
+            Box("备注：", 20, 253, 35), Box(remark, 62, 253, 140)
+        ];
+        var unknown = Observe(parties, Cardinality.Unknown);
+        Assert.Equal(seller, unknown.Seller);
+        Assert.Equal(buyer, unknown.Buyer);
+        Assert.Contains(remark, unknown.ExcludedText!);
+        Assert.Empty(unknown.Items);
+        AssertPending(Verify(unknown, seller), "销售方");
+        AssertPending(Verify(unknown, buyer), "购买方");
+        AssertPending(Verify(unknown with { Buyer = "江苏华南采购有限公司" }, "江苏华安采购有限公司"), "购买方");
+        AssertPending(Verify(unknown, remark), "无关区域");
+        Assert.Equal(ClassificationSupport.ImageOnly, Verify(unknown, item).CurrentClassification!.Support);
+
+        OcrBlock[] table = [.. parties, Box("项目名称", 30, 150, 60), Box("规格型号", 210, 150, 65),
+            Box("合计", 30, 212, 35), Box("价税合计", 30, 230, 55)];
+        var items = Observe([.. table, Box(item, 30, 180, 110)]);
+        Assert.Equal(new[] { item }, items.Items);
+        Assert.Equal(ClassificationSupport.IndependentText, Verify(items, item).CurrentClassification!.Support);
+        Assert.Equal(ClassificationSupport.IndependentText,
+            Verify(Observe([.. table, Box(seller, 30, 180, 125)]), seller).CurrentClassification!.Support);
+        Assert.Equal(ClassificationSupport.IndependentText,
+            Verify(Observe([.. table, Box(remark, 30, 180, 140)]), remark).CurrentClassification!.Support);
+
+        var unclear = Observe(parties.Select(b => b.Text == seller ? b with { Score = .65 } : b).ToArray());
+        Assert.Null(unclear.Seller);
+        Assert.Equal(ClassificationSupport.ImageOnly, Verify(unclear, item).CurrentClassification!.Support);
+
+        var local = Reading(parties, Cardinality.Unknown);
+        var native = new Recognition(RecognitionState.Native, "native", "native-v1", Cardinality.Single,
+            new(), [], [], ClassificationEvidence: new([], ExcludedText: ["备注：原生记录"], LayoutVersion: CategoryLayout.Version));
+        var combined = ClassificationWorkflow.ReadEvidence(native with { State = RecognitionState.LocalConsensus,
+            Local = new(null, null, local, [], native) });
+        Assert.Equal(seller, combined.Seller);
+        Assert.Equal(buyer, combined.Buyer);
+        Assert.Contains(remark, combined.ExcludedText!);
+        Assert.Contains("备注：原生记录", combined.ExcludedText!);
+        AssertPending(Verify(combined, seller), "销售方");
+    }
+
+    [Fact]
+    public void ScannedNamesCanBeInlineAndDoNotCrossTheConfirmedTaxBoundary()
+    {
+        var blocks = new[]
+        {
+            Box("购买方信息", 18, 15, 68), Box("销售方信息", 220, 15, 65),
+            Box("名称：业务采购公司", 33, 42, 147),
+            Box("纳税人识别号：91300000987654321X", 229, 70, 220),
+            Box("名称：票据附注", 237, 94, 137)
+        };
+        var paddle = Reading(blocks, Cardinality.Unknown) with
+        {
+            Fields = new(SellerTaxId: PdfFixture.Seller),
+            Evidence = [new(nameof(Fields.SellerTaxId), PdfFixture.Seller, [3])]
+        };
+        var evidence = CategoryLayout.FromOcr(new(null, null, paddle, [], null));
+        Assert.Equal("业务采购公司", evidence.Buyer);
+        Assert.Null(evidence.Seller);
+        paddle = paddle with { Blocks = [.. blocks, Box("名称：悦安酒店有限公司", 237, 44, 160)] };
+        evidence = CategoryLayout.FromOcr(new(null, null, paddle, [], null));
+        Assert.Equal("悦安酒店有限公司", evidence.Seller);
+    }
+
+    private static OcrBlock Box(string text, int x, int y, int width) =>
+        new(text, .98, [new(x, y), new(x + width, y), new(x + width, y + 10), new(x, y + 10)]);
+
+    private static OcrReading Reading(OcrBlock[] boxes, Cardinality cardinality) =>
+        new("PP-OCRv6", "CPU", new(), cardinality, "", [], boxes, []);
+
+    private static CategoryEvidence Observe(OcrBlock[] boxes, Cardinality cardinality = Cardinality.Single) =>
+        CategoryLayout.FromOcr(new(null, null, Reading(boxes, cardinality), [], null));
+
+    private static InvoiceRow Verify(CategoryEvidence evidence, string quote)
+    {
+        var settings = ClassificationSettings.Defaults;
+        InvoiceRow row = new(1, 1, "invoice.png", "invoice.png", "hash", null, null,
+            ValidationState.Qualified, "", MoveState.None, ExportState.None, "");
+        var prediction = new ClassificationResult("住宿", quote, ClassificationSource.Xiaomi,
+            row.Hash!, settings.Fingerprint, InvoiceClassification.Version);
+        return row with { Classification = InvoiceClassification.VerifyPrediction(row, settings, evidence, prediction) };
+    }
+
     [Fact]
     public void NativeRulesRequireAnExactItemOrTaxAbbreviation()
     {
@@ -80,7 +281,7 @@ public sealed class ClassificationReliabilityTests
 
         var partial = Classify(PdfFixture.Invoice(8, items: ["餐费", "备注：缺少可靠项目"]), new("住宿", "酒店过夜住宿"));
         Assert.False(partial.Automatic!.ClassificationEvidence!.CompleteItems);
-        AssertPending(partial, "冲突");
+        AssertPending(partial, "未覆盖");
 
         var graphic = Classify(PdfFixture.Invoice(9, items: [], imageInItemRegion: true), new("住宿", "酒店过夜住宿"));
         Assert.False(graphic.Automatic!.ClassificationEvidence!.ConfirmedEmpty);
@@ -110,15 +311,18 @@ public sealed class ClassificationReliabilityTests
         var config = new ClassificationSettings(true, ClassificationMode.XiaomiOnly,
         [
             new("餐饮", Keywords: "餐费"), new("住宿", Keywords: "住宿费"),
-            new("出差支出", "餐费、住宿费"),
+            new("出差支出", "代表公司外出办理公务产生的过夜开支和途中用餐"),
             new("其他", "实验室仪器", "检测仪"),
             new("通用采购", "已明确但不属于其他类别", IsFallback: true)
         ]);
         int number = 0;
-        AssertPending(Classify(["餐费", "住宿费"], new("餐饮", "餐费")), "无法覆盖所有项目");
-        AssertPending(Classify(["餐费、住宿费"], new("餐饮", "餐费")), "无法覆盖所有项目");
-        AssertPending(Classify(["餐费", "住宿费"], new("通用采购", "餐费")), "无法覆盖所有项目");
-        Assert.Equal("出差支出", Classify(["餐费", "住宿费"], new("出差支出", "住宿费")).Category);
+        AssertPending(Classify(["餐费", "住宿费"], new("餐饮", "餐费")), "未覆盖所有已确认项目");
+        AssertPending(Classify(["餐费、住宿费"], new("餐饮", "餐费")), "未覆盖所有已确认项目");
+        AssertPending(Classify(["餐费", "住宿费"], new("通用采购", "餐费")), "未覆盖所有已确认项目");
+        AssertPending(Classify(["餐费", "住宿费"], new("餐饮", "餐费", ItemEvidence: ["餐费", "酒店"])), "未覆盖所有已确认项目");
+        Assert.Equal("出差支出", Classify(["*餐饮服务*餐费", "住宿费"],
+            new("出差支出", "*餐饮服务*餐费，住宿费", ItemEvidence: ["住宿费", "*餐饮服务*餐费"])).Category);
+        Assert.Equal("通用采购", Classify(["餐费"], new("通用采购", "餐费")).Category);
         Assert.Equal("其他", Classify(["检测仪"], new("其他", "检测仪")).Category);
         Assert.Equal("通用采购", Classify(["木制衣架"], new("通用采购", "木制衣架")).Category);
         AssertPending(Classify([], new("通用采购", "测试销售方")), "项目栏为空");
@@ -251,12 +455,12 @@ public sealed class ClassificationReliabilityTests
             var rows = store.Rows(job.Id);
             firstId = rows[0].Id;
             secondId = rows[1].Id;
-            var legacy = new ClassificationResult("车辆费用", "充电", ClassificationSource.Rule, rows[0].Hash!, "rules-v1", "invoice-category-1");
+            var legacy = new ClassificationResult("车辆费用", "充电", ClassificationSource.Rule, rows[0].Hash!, "rules-v2", "invoice-category-2");
             store.SaveRow(rows[0] with { Classification = legacy, Export = ExportState.Exported });
-            store.CacheClassification("rules-v1", legacy);
+            store.CacheClassification("rules-v2", legacy);
             store.SaveRow(rows[1] with
             {
-                Classification = new("住宿", null, ClassificationSource.Manual, rows[1].Hash!, "rules-v1", "invoice-category-1"),
+                Classification = new("住宿", null, ClassificationSource.Manual, rows[1].Hash!, "rules-v2", "invoice-category-2"),
                 Export = ExportState.Exported
             });
         }
@@ -264,7 +468,7 @@ public sealed class ClassificationReliabilityTests
         {
             db.Open();
             using var command = db.CreateCommand();
-            command.CommandText = "PRAGMA user_version=2;";
+            command.CommandText = "PRAGMA user_version=3;";
             command.ExecuteNonQuery();
         }
         using var upgraded = new Store(folder.Database);
@@ -299,6 +503,7 @@ public sealed class ClassificationReliabilityTests
         public int Calls { get; private set; }
         public int OcrCalls { get; private set; }
         public int Fingerprints { get; private set; }
+        public string? LastPrompt { get; private set; }
 
         public string? Version(CancellationToken token) => null;
         public Recognition Recognize(byte[] snapshot, bool pdf, Recognition? native, string version, CancellationToken token)
@@ -316,6 +521,7 @@ public sealed class ClassificationReliabilityTests
         public CategoryPrediction Classify(byte[] snapshot, bool pdf, ClassificationSettings settings, CategoryEvidence evidence, CancellationToken token)
         {
             Calls++;
+            LastPrompt = InvoiceClassification.Prompt(settings, evidence);
             return Prediction;
         }
     }

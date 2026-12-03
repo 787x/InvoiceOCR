@@ -131,7 +131,8 @@ public record InvoiceRow(long Id, long JobId, string OriginalPath, string Curren
                 ClassificationSource.Manual => "人工",
                 _ => "未分类"
             };
-            return string.Join(" · ", new[] { Category, source, value?.Evidence, value?.Failure }
+            string? quote = value?.ItemEvidence is { Length: > 0 } items ? string.Join("；", items) : value?.Evidence;
+            return string.Join(" · ", new[] { Category, source, quote, value?.Failure }
                 .Where(text => !string.IsNullOrWhiteSpace(text)));
         }
     }
