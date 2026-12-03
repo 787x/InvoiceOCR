@@ -39,6 +39,7 @@ public record LocalOcrSettings(
 
 public sealed class LocalInvoiceOcr(LocalOcrSettings settings, IOcrImageReader reader, string worker) : ILocalInvoiceOcr, IDisposable
 {
+    internal const string RulesVersion = "local-ocr-4";
     private LlamaOcr? llama;
     private PaddleOcr? paddle;
     private string? version;
@@ -94,7 +95,7 @@ public sealed class LocalInvoiceOcr(LocalOcrSettings settings, IOcrImageReader r
             fingerprint.AppendData(gpuHash);
             fingerprint.AppendData(cpuHash);
             fingerprint.AppendData(Encoding.UTF8.GetBytes(prompt!));
-            version = "local-ocr-3/" + Convert.ToHexString(fingerprint.GetHashAndReset());
+            version = RulesVersion + "/" + Convert.ToHexString(fingerprint.GetHashAndReset());
         }
         versionRead = true;
         return version;

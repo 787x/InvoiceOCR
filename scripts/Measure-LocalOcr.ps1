@@ -177,11 +177,16 @@ $summary = [pscustomobject]@{
     BaselineBoardMiB = if ($validBaseline) { $baseline } else { $null }
     PeakOcrProcessMiB = $processPeak
     ProcessTelemetry = $processSource
+    ProcessTelemetryScope = switch ($processSource) {
+        'NvidiaSmi' { 'TargetAdapter' }
+        'WddmDedicatedUsage' { 'AllAdaptersForOcrProcess' }
+        default { 'Unavailable' }
+    }
     TestDurationSeconds = if ($test -and $test.GetAttribute('duration')) { ([timespan]::Parse($test.GetAttribute('duration'))).TotalSeconds } else { $null }
     LogBufferMiB = @($runtime.LogBufferMiB | Sort-Object -Unique)
     TargetMiB = $TargetMiB
     TargetVerdict = $verdict
-    ProcessTargetVerdict = if ($real -ne 'Passed' -or !$matchedGpu -or !$processPeak) { 'NotEvaluated' }
+    ProcessTargetVerdict = if ($real -ne 'Passed' -or !$matchedGpu -or !$processPeak -or $processSource -ne 'NvidiaSmi') { 'NotEvaluated' }
         elseif ($processPeak -lt $TargetMiB) { 'Passed' } else { 'Exceeded' }
     Execution = $runtime
 }

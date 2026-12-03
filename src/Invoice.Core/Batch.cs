@@ -158,7 +158,7 @@ public sealed class Batch(Store store, IInvoiceRecognizer recognizer, ILocalInvo
                 token.ThrowIfCancellationRequested();
                 if (HashFile(row.CurrentPath, token) != hash)
                     return row with { Validation = ValidationState.Stale, Message = "OCR 期间文件内容已变化，请重新读取。" };
-                result = result with { ForcedOcr = forced };
+                result = result with { ForcedOcr = forced, OcrRulesVersion = LocalInvoiceOcr.RulesVersion };
                 if (cached is null && local is not null && result.Version == local &&
                     result.CanReuseLocalCache)
                     store.SaveCache(hash, result);
@@ -241,10 +241,16 @@ public sealed class Batch(Store store, IInvoiceRecognizer recognizer, ILocalInvo
             bool pdf = Path.GetExtension(row.CurrentPath).Equals(".pdf", StringComparison.OrdinalIgnoreCase);
             string sourceVersion = pdf ? recognizer.Version : "image-1";
             var automatic = row.Automatic;
-            bool outdatedNative = automatic?.Local is null && pdf && automatic?.Version != sourceVersion;
-            bool outdatedOcr = row.Review is null && automatic?.State == RecognitionState.LocalConsensus &&
+            bool outdatedNative = pdf && (automatic?.Local is null ? automatic?.Version != sourceVersion :
+                row.Review is null && automatic.Local.Native is { } native && native.Version != sourceVersion);
+            // Fresh execution failures contain at most trusted native fields. They can protect a
+            // duplicate without a working runtime or a repeat OCR attempt just to export exceptions.
+            bool usesModelEvidence = row.UsesLocalEvidenceForOutput &&
+                (automatic?.State == RecognitionState.LocalConsensus ||
+                    automatic is { State: RecognitionState.LocalDisputed, Local: null or { Xiaomi.Failed: false, Paddle.Failed: false } });
+            bool outdatedOcr = row.UsesOldOcrRules || usesModelEvidence &&
                 (OcrVersion(sourceVersion, CancellationToken.None) is not { } version ||
-                    automatic.Version != (automatic.ForcedOcr ? version + "/forced" : version));
+                    automatic!.Version != (automatic.ForcedOcr ? version + "/forced" : version));
             if (outdatedNative || outdatedOcr)
             {
                 changed.Add((row, "解析规则已更新，请恢复任务重新读取。"));
@@ -260,6 +266,12 @@ public sealed class Batch(Store store, IInvoiceRecognizer recognizer, ILocalInvo
             Validate(job);
         });
         throw new InvalidOperationException($"{changed.Count} 个文件的内容、可用性或解析版本已变化，请先恢复任务重新读取。");
+    }
+
+    internal static void RequireCurrentOcrRules(IReadOnlyList<InvoiceRow> rows)
+    {
+        if (rows.Any(row => row.UsesOldOcrRules))
+            throw new InvalidOperationException("历史任务含旧版 OCR 记录，请先恢复任务重新核对。");
     }
 
     internal void MarkStale(InvoiceRow row, string reason)

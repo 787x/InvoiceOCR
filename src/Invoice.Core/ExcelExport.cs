@@ -14,6 +14,7 @@ public sealed class ExcelExport(Store store)
         string temporary = Path.Combine(Path.GetDirectoryName(destination)!, $".invoice-{Guid.NewGuid():N}.tmp");
         bool created = false;
         var rows = store.Rows(job.Id);
+        Batch.RequireCurrentOcrRules(rows);
         try
         {
             if (File.Exists(destination) || Directory.Exists(destination)) throw new IOException("导出路径已被占用。");
@@ -93,6 +94,7 @@ public sealed class ExcelExport(Store store)
                 var currentJob = store.GetJob(job.Id);
                 if (!currentJob.Finished || currentJob.Settings != job.Settings)
                     throw new IOException("任务设置或核对状态已变化，请完成核对后重新导出。");
+                Batch.RequireCurrentOcrRules(store.Rows(job.Id));
                 var protectedPaths = store.PendingFilePaths();
                 if (rows.Any(row => row.IsQualified && Store.IsProtectedPath(protectedPaths, row.CurrentPath)))
                     throw new IOException("汇总中有文件刚进入待恢复状态，请重新导出。");

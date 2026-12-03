@@ -55,7 +55,7 @@ build-mx150\bin\llama-server.exe --list-devices
 
 ### 实际推理验收
 
-从仓库根目录执行。验收读取临时目录中的合成票，核对人工已知的字段，走完扫描 PDF、图片、双模型确认、查重、Excel 导出及安全重命名。测量脚本按配置中的 CUDA PCI 顺序选卡，也可用 `-GpuPciBusId` 明确目标。脚本通过测试报告中 llama.cpp 的实际 PCI 地址核实选卡。整卡和 NVIDIA 进程计数器按 100 ms 采样。Windows WDDM 的 NVIDIA 进程值不可用时，另用 Windows 性能计数器读取该 llama-server PID 的专用显存，采样较慢，读不到时标为 Unavailable。输出 `summary.json` 分别记录实际测试、采样、整卡目标和进程目标的结果。脚本退出成功要求实际双模型测试通过、目标卡有效采样、整卡峰值严格低于 `-TargetMiB`（未传时使用配置值或 1900 MiB）。报告保留整卡空闲基线和 llama.cpp 日志缓冲区估算。采样峰值可能低于瞬时峰值。 [NVIDIA 监控文档](https://docs.nvidia.com/deploy/nvidia-smi/index.html) · [Windows GPU 内存监控](https://devblogs.microsoft.com/directx/gpus-in-the-task-manager/)
+从仓库根目录执行。验收读取临时目录中的合成票，核对人工已知的字段，走完扫描 PDF、图片、双模型确认、查重、Excel 导出及安全重命名。测量脚本按配置中的 CUDA PCI 顺序选卡，也可用 `-GpuPciBusId` 明确目标。脚本通过测试报告中 llama.cpp 的实际 PCI 地址核实选卡。整卡和 NVIDIA 进程计数器按 100 ms 采样。Windows WDDM 的 NVIDIA 进程值不可用时，另用 Windows 性能计数器读取该 llama-server PID 的专用显存，采样较慢，读不到时标为 Unavailable。输出 `summary.json` 分别记录实际测试、采样、整卡目标和进程目标的结果。WDDM 的进程专用显存按 PID 汇总其所有适配器，范围标为 `AllAdaptersForOcrProcess`。只有关联到目标显卡的 NVIDIA 进程采样参与该卡的进程目标判定。脚本退出成功要求实际双模型测试通过、目标卡有效采样、整卡峰值严格低于 `-TargetMiB`（未传时使用配置值或 1900 MiB）。报告保留整卡空闲基线和 llama.cpp 日志缓冲区估算。采样峰值可能低于瞬时峰值。 [NVIDIA 监控文档](https://docs.nvidia.com/deploy/nvidia-smi/index.html) · [Windows GPU 内存监控](https://devblogs.microsoft.com/directx/gpus-in-the-task-manager/)
 
 ~~~powershell
 dotnet restore InvoiceDesk.slnx --locked-mode
@@ -109,6 +109,6 @@ small 完成了相同 PNG 与扫描 PDF 流程。WPF 实测能在真实 CUDA 工
 
 模型进程同一批次按需启动，默认复用。高级设置支持关闭复用和控制 CPU 线程数及文本识别批大小。批次逐文件保存，CPU 和 GPU 仅在同一张票的独立识别阶段并行。Xiaomi 使用随机回环端口、一次性认证密钥和连接四元组 PID 校验。Paddle 通过私有标准流接收图像。暂停、退出和超时清理应用启动的进程。
 
-双 OCR 的缓存键包含原始内容哈希、原生解析版本、OCR 流程版本、权重与字典文件、运行组件内容指纹、提示词、模板和推理参数。运行环境按批次校验，包括 Python 源文件和实际的扩展库。缺组件、引擎或局部补读失败和取消不会命中有效缓存。降载后的结果保存实际配置，可用于当前任务确认后的业务处理，下一轮扫描会重新尝试既定配置。更换目标购买方税号只重跑业务校验，留空是正常用法。稳定争议保留原生可信字段及两个模型的候选值。任一模型报告多票都要求核实整个原件，明确多页或多票的文件须先拆分。历史数据库无需迁移。
+双 OCR 的缓存键包含原始内容哈希、原生解析版本、OCR 流程版本、权重与字典文件、运行组件内容指纹、提示词、模板和推理参数。运行环境按批次校验，包括 Python 源文件和实际的扩展库。缺组件、引擎或局部补读失败和取消不会命中有效缓存。降载后的结果保存实际配置，可用于当前任务确认后的业务处理，下一轮扫描会重新尝试既定配置。更换目标购买方税号只重跑业务校验，留空是正常用法。稳定争议保留原生可信字段及两个模型的候选值。与 OCR 直接冲突的原生证据仍可拦截同一标识的其他发票，争议字段保持未确认。旧版 OCR 记录如果携带会影响输出资格的证据，导出或改名前会提示恢复原任务，再重新计算查重和资格。任一模型报告多票都要求核实整个原件，明确多页或多票的文件须先拆分。历史数据库无需迁移。
 
 PR 3 可从 `InvoiceRow` 取得原始路径、当前路径和快照哈希，从 `Recognition.Local` 的 `LocalOcrDetails` 读取两模型独立候选、差异、字段证据、页码与输入几何以及原生证据。 `ConfirmedFields` 表达已确认字段，`InvoiceRules` 继续负责可信结果的统一业务校验。
