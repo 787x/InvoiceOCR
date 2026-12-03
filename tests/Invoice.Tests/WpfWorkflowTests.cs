@@ -204,28 +204,29 @@ public sealed class WpfWorkflowTests
                     {
                         var ocr = InDialog(app, "本地 OCR 设置", dialog =>
                         {
-                            var visibleText = string.Join(" ", Children<TextBlock>(dialog).Where(t => t.IsVisible).Select(t => t.Text));
-                            Assert.Contains("三项都留空", visibleText);
-                            Assert.Contains("Xiaomi-OCR-0.Q4_K_M.gguf", visibleText);
+                            var models = Children<Expander>(dialog).Single(expander => Equals(expander.Header, "模型管理"));
+                            var hardware = Children<Expander>(dialog).Single(expander => Equals(expander.Header, "硬件与性能"));
+                            models.IsExpanded = hardware.IsExpanded = true;
+                            dialog.UpdateLayout();
+                            Assert.Contains(Children<ComboBox>(models), box => Equals(box.SelectedValue, "built-in"));
+                            var visibleText = string.Join(" ", Children<TextBlock>(models).Where(t => t.IsVisible).Select(t => t.Text));
+                            Assert.Contains("Xiaomi-OCR-0.gguf", visibleText);
                             Assert.Contains("mmproj-f16.gguf", visibleText);
                             Assert.Contains("PP-OCRv6_medium_det_onnx", visibleText);
-                            Assert.Contains("PP-OCRv6_medium_rec_onnx", visibleText);
-                            var advanced = Children<Expander>(dialog).Single(expander => Equals(expander.Header, "高级设置"));
-                            advanced.IsExpanded = true;
-                            dialog.UpdateLayout();
-                            var customServer = Children<TextBox>(dialog).Single(box =>
-                                System.Windows.Automation.AutomationProperties.GetName(box) == "自定义 llama-server.exe");
+                            var customServer = Children<TextBox>(models).Single(box =>
+                                System.Windows.Automation.AutomationProperties.GetName(box) == "llama-server.exe（留空用内置）");
                             customServer.Text = Path.Combine(temp.Root, "missing", "llama-server.exe");
-                            Assert.Contains(Children<TextBlock>(dialog), text => text.Text.StartsWith("找不到指定的 llama-server.exe"));
-                            Click(dialog, "恢复自带运行组件");
+                            Click(dialog, "刷新解析路径、模型和规格");
+                            Assert.Contains(Children<TextBlock>(models), text => text.Text.Contains(customServer.Text));
+                            Children<Button>(models).Single(b => Equals(b.Content, "恢复本组默认")).RaiseEvent(new(Button.ClickEvent));
                             Assert.Empty(customServer.Text);
-                            var gpuLayers = Children<TextBox>(dialog).Single(box =>
-                                System.Windows.Automation.AutomationProperties.GetName(box) == "GPU 卸载层数");
-                            Click(dialog, "显卡投影 + 12 层");
-                            Assert.Equal("12", gpuLayers.Text);
-                            Assert.True(Children<CheckBox>(dialog).Single(box => Equals(box.Content, "视觉投影器使用 GPU")).IsChecked);
-                            Click(dialog, "显卡投影 + 全部层（试跑）");
-                            Assert.Equal("99", gpuLayers.Text);
+
+                            var gpuLayers = Children<TextBox>(hardware).Single(box =>
+                                System.Windows.Automation.AutomationProperties.GetName(box).StartsWith("GPU 层数"));
+                            gpuLayers.Text = "128";
+                            Assert.Equal("128", gpuLayers.Text);
+                            Children<Button>(hardware).Single(b => Equals(b.Content, "恢复本组默认")).RaiseEvent(new(Button.ClickEvent));
+                            Assert.Equal("-1", gpuLayers.Text);
                             dialog.Close();
                         });
                         try
@@ -301,7 +302,8 @@ public sealed class WpfWorkflowTests
                     async Task PauseActualOcr()
                     {
                         string configPath = Environment.GetEnvironmentVariable("INVOICE_DESK_OCR_TEST_CONFIG")!;
-                        var settings = JsonSerializer.Deserialize<LocalOcrSettings>(File.ReadAllText(configPath))!;
+                        var settings = OcrInstallation.Resolve(JsonSerializer.Deserialize<LocalOcrSettings>(File.ReadAllText(configPath))!,
+                            Environment.GetEnvironmentVariable("INVOICE_DESK_OCR_INSTALL_DIR")) with { ParallelEngines = true };
                         using (var store = new Store(temp.Database))
                             store.SavePreferences(store.ReadPreferences() with { LocalOcr = settings });
                         var input = Directory.CreateDirectory(Path.Combine(temp.Root, "OCR")).FullName;
@@ -317,7 +319,7 @@ public sealed class WpfWorkflowTests
                             SetText(imageWindow, "TaxId", PdfFixture.Buyer);
                             var before = Running();
                             Click(imageWindow, "开始整理");
-                            await WaitFor(() => Running().Except(before).Any());
+                            await WaitFor(() => Running().Except(before).Count() >= 2);
                             var started = Running().Except(before).ToArray();
                             await dispatcher.InvokeAsync(() =>
                             {
@@ -333,7 +335,8 @@ public sealed class WpfWorkflowTests
 
                         int[] Running()
                         {
-                            var processes = Process.GetProcessesByName(Path.GetFileNameWithoutExtension(settings.Server));
+                            var processes = new[] { settings.Server, settings.Python }.Select(Path.GetFileNameWithoutExtension)
+                                .Distinct(StringComparer.OrdinalIgnoreCase).SelectMany(Process.GetProcessesByName).ToArray();
                             try { return processes.Select(process => process.Id).ToArray(); }
                             finally { foreach (var process in processes) process.Dispose(); }
                         }

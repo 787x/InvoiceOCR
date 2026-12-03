@@ -115,7 +115,6 @@ public sealed class Pdfium : IPdfPageRenderer
     public PageImage Render(ReadOnlyMemory<byte> document, int pageIndex, int maxEdge = 1600)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(maxEdge, 1);
-        ArgumentOutOfRangeException.ThrowIfGreaterThan(maxEdge, 4096);
         lock (Gate)
         {
             using var pdf = new Document(document);
@@ -127,6 +126,8 @@ public sealed class Pdfium : IPdfPageRenderer
             var scale = maxEdge / Math.Max(width, height);
             int w = Math.Max(1, (int)Math.Round(scale * width));
             int h = Math.Max(1, (int)Math.Round(scale * height));
+            if ((long)w * h > Array.MaxLength / 4)
+                throw new InvalidDataException("PDF 页面栅格超出 32 位像素数组容量。");
             using var bitmap = new Resource(Native.FPDFBitmap_Create(w, h, 0), Native.FPDFBitmap_Destroy, "无法创建 PDF 预览图。");
             Native.FPDFBitmap_FillRect(bitmap.Handle, 0, 0, w, h, 0xFFFFFFFF);
             Native.FPDF_RenderPageBitmap(bitmap.Handle, page.Handle, 0, 0, w, h, 0, 1);

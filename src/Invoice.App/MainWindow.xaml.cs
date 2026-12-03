@@ -125,7 +125,8 @@ public partial class MainWindow : Window
 
     private LocalInvoiceOcr OpenOcr()
     {
-        var settings = OcrInstallation.Resolve(preferences.LocalOcr ?? new LocalOcrSettings());
+        var settings = preferences.LocalOcr ?? new LocalOcrSettings();
+        if (settings.Enabled) settings = OcrInstallation.Resolve(settings);
         return new(settings, new OcrImageReader(pdf, settings.Rotate),
             Path.Combine(AppContext.BaseDirectory, "Ocr", "paddle_worker.py"));
     }

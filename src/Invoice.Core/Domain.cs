@@ -78,7 +78,8 @@ public record Recognition(RecognitionState State, string Source, string Version,
         RetainedDuplicateEvidence is null && RetainedNativeConflicts == ConfirmedFields.None && !RetainedDefiniteMultipleRisk &&
         !(ModelMultipleRisk && Local?.Xiaomi?.Cardinality != Cardinality.Multiple && Local?.Paddle?.Cardinality != Cardinality.Multiple) &&
         State is RecognitionState.LocalConsensus or RecognitionState.LocalDisputed &&
-        Local?.Xiaomi?.Failed != true && Local?.Paddle?.Failed != true && Local?.Xiaomi?.Execution?.Reduced != true;
+        Local?.Xiaomi?.Failed != true && Local?.Paddle?.Failed != true && Local?.Xiaomi?.Execution?.Reduced != true &&
+        (Local?.Pages?.All(page => page.Result.CanReuseLocalCache) ?? true);
     public bool HasConfirmed(ConfirmedFields field) => Confirmed?.HasFlag(field) ?? State == RecognitionState.Native;
     internal DuplicateEvidence? ConfirmedDuplicateEvidence() =>
         HasConfirmed(ConfirmedFields.Identity) && InvoiceRules.Identity(Fields) is not null

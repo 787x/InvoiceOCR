@@ -290,6 +290,8 @@ internal static class InvoiceClassification
         var local = row.Automatic?.Local;
         if (!itemQuote)
         {
+            if (category.Fallback && quote.Equals(Normalize.Compact(category.Description), StringComparison.OrdinalIgnoreCase))
+                return Reject("模型引用重复了兜底类别说明，缺少商品或服务依据。");
             string?[] buyers = row.Review is not null && !string.IsNullOrWhiteSpace(row.Fields.BuyerName)
                 ? [row.Fields.BuyerName]
                 : [row.Fields.BuyerName, row.Automatic?.Fields.BuyerName, local?.Xiaomi?.Fields.BuyerName, local?.Paddle?.Fields.BuyerName];

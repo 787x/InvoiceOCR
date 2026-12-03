@@ -3,7 +3,7 @@ using System.Text.RegularExpressions;
 
 namespace Invoice.Core;
 
-public record OcrPage(byte[] Png, int Width, int Height, int SourceWidth, int SourceHeight, int Orientation, int Page = 1, int ExtraRotation = 0, PageBounds? PdfBounds = null, int PdfRotation = 0);
+public record OcrPage(byte[] Png, int Width, int Height, int SourceWidth, int SourceHeight, int Orientation, int Page = 1, int ExtraRotation = 0, PageBounds? PdfBounds = null, int PdfRotation = 0, int PageCount = 1);
 public record OcrGeometry(int Page, int Width, int Height, int SourceWidth, int SourceHeight, int Orientation, int ExtraRotation, PageBounds? PdfBounds, int PdfRotation);
 public record OcrPoint(int X, int Y);
 public record OcrBlock(string Text, double Score, OcrPoint[] Polygon, bool EnhancedHeader = false);
@@ -14,17 +14,22 @@ public record OcrReading(string Engine, string Device, Fields Fields, Cardinalit
 public record OcrExecution(string Device, int? ProcessId = null, string? PciBusId = null, int? GpuLayers = null,
     string? ProjectorDevice = null, int? Context = null, int? Batch = null, int? UBatch = null,
     bool Reduced = false, double? LogBufferMiB = null, int[]? EarlierProcessIds = null,
-    string? RuntimePath = null, string[]? ModelPaths = null);
+    string? RuntimePath = null, string[]? ModelPaths = null, long? StartupMs = null, long? InferenceMs = null,
+    string? FinishReason = null, string? RetryReason = null, int? ResourceReferenceMiB = null, int? DriverFreeMiBAtLoad = null, double? ProcessCpuTimeMs = null, int? MaxTokens = null);
 public record LocalOcrDetails(OcrGeometry? Image, OcrReading? Xiaomi, OcrReading? Paddle, string[] Differences,
-    Recognition? Native);
+    Recognition? Native, OcrPageResult[]? Pages = null, long? PreparationMs = null);
+public record OcrPageResult(int Page, Recognition Result);
 
 public interface IOcrImageReader
 {
     OcrPage Read(byte[] snapshot, bool pdf, int maxEdge, CancellationToken token);
+    OcrPage ReadPage(byte[] snapshot, bool pdf, int maxEdge, int index, CancellationToken token) =>
+        index == 0 ? Read(snapshot, pdf, maxEdge, token) : throw new MultipleOcrPagesException();
 }
 
 public interface ILocalInvoiceOcr
 {
+    bool SupportsPageSequences => false;
     string? Version(CancellationToken token);
     Recognition Recognize(byte[] snapshot, bool pdf, Recognition? native, string version, CancellationToken token);
 }

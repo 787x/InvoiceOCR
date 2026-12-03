@@ -140,6 +140,14 @@ public sealed class WorkspaceView : INotifyPropertyChanged
     {
         var local = recognition.Local;
         var lines = new List<string> { recognition.State == RecognitionState.LocalConsensus ? "本地双模型一致" : "本地 OCR 详情" };
+        if (local?.PreparationMs is long prepare) lines.Add($"图像预处理 {prepare / 1000d:F3} 秒");
+        if (local?.Pages is { Length: > 0 } pages)
+            foreach (var item in pages)
+            {
+                lines.Add($"\n来源页/帧 {item.Page}");
+                lines.Add(DescribeLocal(item.Result));
+                lines.AddRange(item.Result.Reasons);
+            }
         if (local?.Image is { } page)
         {
             var source = page.PdfBounds is { IsValid: true } bounds
@@ -154,9 +162,18 @@ public sealed class WorkspaceView : INotifyPropertyChanged
             lines.Add($"\n{reading.Engine} · {reading.Device}" +
                 (reading.ElapsedMs is long ms ? $" · {ms / 1000d:F1} 秒" : "") +
                 (reading.PeakWorkingSetBytes is long bytes ? $" · 峰值工作集 {bytes / 1048576d:F0} MiB" : ""));
-            if (reading.Execution is { GpuLayers: not null } profile)
-                lines.Add($"实际推理  {profile.PciBusId ?? "PCI 地址未知"} · 上下文 {profile.Context} · 批大小 {profile.Batch}/{profile.UBatch}" +
-                    (profile.Reduced ? " · 使用降载配置" : ""));
+            if (reading.Execution is { } profile)
+            {
+                if (profile.StartupMs is long startup) lines.Add($"冷启动 / 加载 {startup / 1000d:F3} 秒");
+                if (profile.InferenceMs is long inference) lines.Add($"推理 {inference / 1000d:F3} 秒" + (profile.StartupMs is null ? " · 复用模型进程" : ""));
+                if (profile.GpuLayers is int layers)
+                    lines.Add($"实际卸载 {layers} 层 · {profile.PciBusId ?? "PCI 地址不可用"} · 上下文 {profile.Context} · Batch / UBatch {profile.Batch}/{profile.UBatch}");
+                if (profile.DriverFreeMiBAtLoad is int free) lines.Add($"加载时驱动报告可用 {free} MiB");
+                if (profile.ResourceReferenceMiB is int target) lines.Add($"日志缓冲区参考目标 {target} MiB");
+                if (profile.ProcessCpuTimeMs is double cpuTime) lines.Add($"进程累计 CPU 时间 {cpuTime / 1000:F2} 秒");
+                if (profile.RetryReason is { } retry) lines.Add(retry);
+                if (profile.FinishReason is { } finish) lines.Add($"生成结束状态 {finish} · token 预算 {profile.MaxTokens}");
+            }
             if (reading.Execution is { RuntimePath: { } runtime, ModelPaths: { } models })
                 lines.Add($"组件  {runtime}\n模型  {string.Join(" ｜ ", models)}");
             lines.Add($"发票号码 {f.InvoiceNumber ?? "未确认"} · 开票日期 {f.InvoiceDate:yyyy-MM-dd} · 金额 {f.TotalAmount:0.00} · 购买方税号 {f.BuyerTaxId ?? "未确认"}");

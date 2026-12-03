@@ -279,6 +279,10 @@ public sealed class ClassificationReliabilityTests
         Assert.Contains("引用尚未独立核实", visual.CategoryDetail);
         Assert.False(visual.Automatic!.ClassificationEvidence!.ConfirmedEmpty);
 
+        var unverifiedFallback = Classify(PdfFixture.Invoice(11),
+            new("其他", InvoiceCategory.LegacyFallbackDescription));
+        AssertPending(unverifiedFallback, "重复了兜底类别说明");
+
         var partial = Classify(PdfFixture.Invoice(8, items: ["餐费", "备注：缺少可靠项目"]), new("住宿", "酒店过夜住宿"));
         Assert.False(partial.Automatic!.ClassificationEvidence!.CompleteItems);
         AssertPending(partial, "未覆盖");

@@ -1,5 +1,4 @@
 import base64
-import importlib.metadata
 import json
 import os
 from pathlib import Path
@@ -33,9 +32,6 @@ def fail(exc):
 
 def main():
     det, rec, det_name, rec_name, threads, side, threshold, box_threshold, unclip, batch = sys.argv[1:]
-    for package, version in (("paddleocr", "3.7.0"), ("paddlex", "3.7.0"), ("onnxruntime", "1.26.0")):
-        if importlib.metadata.version(package) != version:
-            raise ValueError(f"{package}=={version} is required")
     for directory in (det, rec):
         if not all((Path(directory) / name).is_file() for name in ("inference.onnx", "inference.yml")):
             raise FileNotFoundError("Local ONNX weights and inference.yml are required")
@@ -43,9 +39,20 @@ def main():
     import cv2
     import numpy as np
     import psutil
+    import onnxruntime
+    import yaml
     from paddleocr import PaddleOCR
 
-    cv2.setNumThreads(int(threads))
+    if "CPUExecutionProvider" not in onnxruntime.get_available_providers():
+        raise RuntimeError("ONNX Runtime CPUExecutionProvider is unavailable")
+
+    def model_name(directory, fallback):
+        with (Path(directory) / "inference.yml").open(encoding="utf-8") as source:
+            metadata = yaml.safe_load(source)
+        return (metadata or {}).get("Global", {}).get("model_name") or fallback
+
+    det_name, rec_name = model_name(det, det_name), model_name(rec, rec_name)
+    cv2.setNumThreads(int(threads) if int(threads) else cv2.getNumberOfCPUs())
     ocr = PaddleOCR(
         device="cpu", engine="onnxruntime",
         engine_config={"providers": ["CPUExecutionProvider"], "intra_op_num_threads": int(threads),
@@ -84,7 +91,7 @@ def main():
                 image = cv2.cvtColor(image, cv2.COLOR_GRAY2BGR)
             result, = ocr.predict(image)
             texts, scores, polygons = result["rec_texts"], result["rec_scores"], result["rec_polys"]
-            if len(texts) > 1024 or not len(texts) == len(scores) == len(polygons):
+            if not len(texts) == len(scores) == len(polygons):
                 raise ValueError("Unexpected OCR result size")
             send({"peakWorkingSetBytes": getattr(psutil.Process().memory_info(), "peak_wset", None),
                   "blocks": [{"Text": text, "Score": float(score),
@@ -96,7 +103,19 @@ def main():
 
 if __name__ == "__main__":
     try:
-        main()
+        if sys.argv[1:] == ["--probe"]:
+            import cv2
+            import numpy
+            import psutil
+            import onnxruntime
+            from paddleocr import PaddleOCR
+            from inspect import signature
+            if "CPUExecutionProvider" not in onnxruntime.get_available_providers():
+                raise RuntimeError("ONNX Runtime CPUExecutionProvider is unavailable")
+            send({"Python": sys.version.split()[0], "ONNX Runtime": onnxruntime.__version__,
+                  "Providers": onnxruntime.get_available_providers(), "PaddleOCR": str(signature(PaddleOCR))})
+        else:
+            main()
     except Exception as exc:
         fail(exc)
         sys.exit(1)

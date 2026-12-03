@@ -10,7 +10,7 @@ namespace Invoice.Tests;
 public sealed class OcrImageTests
 {
     [Fact]
-    public void SnapshotDecoderHonorsExifAndRejectsMultiFrameInputs()
+    public void SnapshotDecoderHonorsExifAndLetsThePageReaderSelectSeparateFrames()
     {
         var image = BitmapSource.Create(80, 36, 96, 96, System.Windows.Media.PixelFormats.Bgr32,
             null, new byte[80 * 36 * 4], 80 * 4);
@@ -28,13 +28,27 @@ public sealed class OcrImageTests
         Assert.Equal(80, reader.Read(Encode(tif), false, 2560, default).Width);
         var multi = new TiffBitmapEncoder();
         multi.Frames.Add(BitmapFrame.Create(image));
-        multi.Frames.Add(BitmapFrame.Create(image));
-        Assert.Throws<MultipleOcrPagesException>(() => reader.Read(Encode(multi), false, 2560, default));
+        var second = BitmapSource.Create(31, 45, 96, 96, System.Windows.Media.PixelFormats.Bgr32, null, new byte[31 * 45 * 4], 31 * 4);
+        multi.Frames.Add(BitmapFrame.Create(second));
+        var stack = Encode(multi);
+        var secondFrame = reader.ReadPage(stack, false, 2560, 1, default);
+        Assert.Equal((2, 2, 31, 45), (secondFrame.Page, secondFrame.PageCount, secondFrame.Width, secondFrame.Height));
+        Assert.Throws<MultipleOcrPagesException>(() => reader.Read(stack, false, 2560, default));
 
         var rotated = reader.Read(PdfFixture.Invoice(rotation: 90), true, 2560, default);
         Assert.Equal(90, rotated.PdfRotation);
         Assert.True(rotated.Height > rotated.Width);
         Assert.True(rotated.PdfBounds?.IsValid);
+    }
+
+    [Fact]
+    public void HighResolutionPdfRendersItsSeparateSecondPage()
+    {
+        var pdf = PdfFixture.Invoice(pages: 2);
+        var reader = new OcrImageReader(new Pdfium(), 0);
+        var second = reader.ReadPage(pdf, true, 4200, 1, default);
+        Assert.Equal((2, 2, 4200), (second.Page, second.PageCount, Math.Max(second.Width, second.Height)));
+        Assert.Throws<MultipleOcrPagesException>(() => reader.Read(pdf, true, 1600, default));
     }
 
     [Fact]

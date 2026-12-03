@@ -143,7 +143,8 @@ public sealed class Batch(Store store, IInvoiceRecognizer recognizer, ILocalInvo
                 ? row.Automatic : null;
             if (previousConflict is not null && !force && !pdf && row.CanReplayImageConflict)
                 result = RetainConflictEvidence(previousConflict, forced);
-            else if (ocr is not null && native.Cardinality != Cardinality.Multiple && native.State != RecognitionState.Error &&
+            else if (ocr is not null && (native.Cardinality != Cardinality.Multiple || ocr.SupportsPageSequences) &&
+                native.State != RecognitionState.Error &&
                 (forced || native.State != RecognitionState.Native))
             {
                 string? local = null;

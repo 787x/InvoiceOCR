@@ -1,5 +1,8 @@
 using System.Globalization;
 using System.IO;
+using System.Runtime.InteropServices;
+using System.Text.Json;
+using System.Text.RegularExpressions;
 using System.Windows;
 using System.Windows.Controls;
 using Invoice.Core;
@@ -9,193 +12,585 @@ namespace Invoice.App;
 
 internal sealed class OcrSettingsDialog : FormDialog
 {
+    private static string? lastSample;
     private CancellationTokenSource? testing;
     public LocalOcrSettings Value { get; private set; }
 
-    public OcrSettingsDialog(LocalOcrSettings initial, Pdfium pdf) : base("本地 OCR 设置", 660, 720)
+    public OcrSettingsDialog(LocalOcrSettings initial, Pdfium pdf) : base("本地 OCR 设置", 790, 780)
     {
         Value = initial;
+        var defaults = new LocalOcrSettings();
+        var bindings = new List<(Panel Group, Action<LocalOcrSettings> Set)>();
+        var readiness = new TextBlock { TextWrapping = TextWrapping.Wrap };
+        var validation = new TextBlock { TextWrapping = TextWrapping.Wrap };
+        var status = new TextBlock { TextWrapping = TextWrapping.Wrap };
+        LocalOcrSettings? tested = null;
+        object? diagnostic = null;
+        Action? refreshView = null;
         var enabled = Toggle("启用本地双模型 OCR", initial.Enabled);
-        var readiness = new TextBlock { TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 4, 0, 12) };
+        bindings.Add((Form, s => enabled.IsChecked = s.Enabled));
         Form.Children.Add(readiness);
-        Form.Children.Add(new TextBlock
-        {
-            Text = "使用软件自带模型时，下面三项都留空。只更换主识别模型时，请同时选择配套视觉模型。",
-            TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 12)
-        });
-        TextBox? modelDirectory = null;
-        LocalOcrSettings FolderSettings() => initial with { ModelDirectory = modelDirectory?.Text.Trim() ?? initial.ModelDirectory };
-        var model = PathField("主识别模型", initial.Model, "GGUF 模型|*.gguf",
-            help: "选择 Xiaomi-OCR-0 的权重文件，例如 Xiaomi-OCR-0.Q4_K_M.gguf。",
-            startAt: () => OcrInstallation.Resolve(FolderSettings() with { Model = "" }).Model);
-        var projector = PathField("配套视觉模型", initial.Projector, "GGUF 视觉模型|*.gguf",
-            help: "选择与主识别模型配套的投影器，例如 mmproj-f16.gguf。",
-            startAt: () => string.IsNullOrWhiteSpace(model.Text)
-                ? OcrInstallation.Resolve(FolderSettings() with { Projector = "" }).Projector : model.Text.Trim());
-        modelDirectory = PathField("整套模型目录", initial.ModelDirectory,
-            help: "选择包含 Xiaomi-OCR-0.gguf、mmproj-f16.gguf、PP-OCRv6_medium_det_onnx 和 PP-OCRv6_medium_rec_onnx 的外层文件夹。单独指定的模型优先。",
-            startAt: () => OcrInstallation.ModelsDirectory(new()));
-        var advanced = new StackPanel();
-        Form.Children.Add(new Expander { Header = "高级设置", Content = advanced });
-        var variant = new ComboBox { ItemsSource = new[] { "medium", "small" }, SelectedItem = initial.Variant };
-        var det = PathField("PP-OCRv6 检测模型目录", initial.Detection, parent: advanced,
-            help: "选择文字检测模型的文件夹，里面应有 inference.onnx 和 inference.yml。",
-            startAt: () => OcrInstallation.Resolve(FolderSettings() with { Detection = "", Variant = (string?)variant.SelectedItem ?? "medium" }).Detection);
-        var rec = PathField("PP-OCRv6 识别模型目录", initial.Recognition, parent: advanced,
-            help: "选择文字识别模型的文件夹，里面应有 inference.onnx 和 inference.yml。",
-            startAt: () => OcrInstallation.Resolve(FolderSettings() with { Recognition = "", Variant = (string?)variant.SelectedItem ?? "medium" }).Recognition);
-        advanced.Children.Add(new TextBlock { Text = "PP-OCRv6 规格" });
-        advanced.Children.Add(variant);
-        var server = PathField("自定义 llama-server.exe", initial.Server, "llama-server|*.exe", advanced,
-            help: "留空使用软件自带的主识别组件。可在此选择为 MX150 编译的版本。",
-            startAt: () => OcrInstallation.Resolve(initial with { Server = "" }).Server);
-        var python = PathField("自定义 Python 运行环境", initial.Python, "Python|python.exe", advanced,
-            help: "留空使用软件自带的复核组件。自定义时请选择已安装指定 PP-OCRv6 依赖的 python.exe。",
-            startAt: () => OcrInstallation.Resolve(initial with { Python = "" }).Python);
-        var restoreRuntime = new Button { Content = "恢复自带运行组件", HorizontalAlignment = HorizontalAlignment.Left };
-        restoreRuntime.Click += (_, _) => { server.Clear(); python.Clear(); };
-        advanced.Children.Add(restoreRuntime);
-        var components = new TextBlock { TextWrapping = TextWrapping.Wrap, FontSize = 13, Margin = new Thickness(0, 0, 0, 8) };
-        advanced.Children.Add(components);
-        UpdateReadiness();
-        foreach (var field in new[] { modelDirectory, model, projector, det, rec, server, python })
-            field.TextChanged += (_, _) => UpdateReadiness();
-        variant.SelectionChanged += (_, _) => UpdateReadiness();
-        var prompt = PathField("自定义提示词（留空用内置资源）", initial.PromptFile, "文本|*.txt", advanced);
-        var template = PathField("自定义 Jinja 模板（留空用 GGUF 模板）", initial.TemplateFile, "Jinja|*.jinja;*.j2;*.txt", advanced);
-        var mm = new CheckBox { Content = "视觉投影器使用 GPU", IsChecked = initial.ProjectorOnGpu };
-        var retry = new CheckBox { Content = "显存不足时降低卸载层数及批大小后重试一次", IsChecked = initial.RetryOom };
-        var reuse = new CheckBox { Content = "同一批次复用已加载的模型进程", IsChecked = initial.ReuseWorkers };
-        advanced.Children.Add(mm);
-        advanced.Children.Add(retry);
-        advanced.Children.Add(reuse);
+        Form.Children.Add(validation);
 
-        var gpu = Number("GPU 编号（PCI 顺序，从 0 开始）", initial.Gpu);
-        var layers = Number("GPU 卸载层数", initial.GpuLayers);
-        var memory = Number("CUDA 缓冲区目标（MiB）", initial.GpuMemoryMiB);
-        var context = Number("上下文长度", initial.Context);
-        var batch = Number("Batch", initial.Batch);
-        var ubatch = Number("UBatch", initial.UBatch);
-        var imageTokens = Number("视觉 token 上限", initial.ImageTokens);
-        var edge = Number("输入长边上限（像素）", initial.MaxEdge);
-        var rotate = Number("归一化后顺时针旋转角度（0/90/180/270）", initial.Rotate);
-        var temperature = Number("Temperature", initial.Temperature);
-        var topP = Number("Top P", initial.TopP);
-        var topK = Number("Top K", initial.TopK);
-        var maxTokens = Number("最大生成 token 数", initial.MaxTokens);
-        var timeout = Number("单引擎超时时间（秒）", initial.TimeoutSeconds);
-        var threads = Number("CPU 线程数", initial.CpuThreads);
-        var cpuBatch = Number("CPU 文本识别批大小", initial.CpuRecognitionBatch);
-        var side = Number("文字检测长边上限（像素）", initial.DetectionSide);
-        var threshold = Number("文字检测阈值", initial.DetectionThreshold);
-        var box = Number("检测框阈值", initial.BoxThreshold);
-        var unclip = Number("检测框扩展系数", initial.Unclip);
-        var score = Number("字段证据最低文字置信度", initial.MinimumScore);
-        var profiles = new WrapPanel();
-        AddGpuProfile("显卡投影 + 12 层", "12");
-        AddGpuProfile("显卡投影 + 全部层（试跑）", "99");
-        advanced.Children.Add(profiles);
-
-        void AddGpuProfile(string label, string layerCount)
+        var hardware = Group("硬件与性能");
+        var models = Group("模型管理");
+        var image = Group("识别设置");
+        var expert = Group("专家设置");
+        var diagnostics = Group("测试与诊断", expanded: true);
+        var mode = Choice(models, "模型来源", [
+            new("built-in", "使用内置模型"), new("suite", "使用自定义整套目录"), new("expert", "专家模式 · 各组件单独指定")
+        ], OcrInstallation.Mode(initial), OcrInstallation.Mode);
+        var folder = PathBox(models, "整套模型或专家模式的默认目录", s => s.ModelDirectory);
+        var model = PathBox(models, "主模型 GGUF", s => s.Model, "GGUF|*.gguf");
+        var projector = PathBox(models, "配套视觉投影器 GGUF", s => s.Projector, "GGUF|*.gguf");
+        var det = PathBox(models, "PP-OCRv6 检测模型目录", s => s.Detection);
+        var rec = PathBox(models, "PP-OCRv6 识别模型目录", s => s.Recognition);
+        var variant = new ComboBox { IsEditable = true, Text = initial.Variant, Margin = new Thickness(0, 0, 0, 8) };
+        Label(models, "PP-OCRv6 规格（选择已发现的规格，或输入已安装的规格）");
+        AddReset(models, variant, s => variant.Text = s.Variant);
+        var server = PathBox(models, "llama-server.exe（留空用内置）", s => s.Server, "程序|*.exe");
+        var python = PathBox(models, "Python（留空用内置）", s => s.Python, "程序|*.exe");
+        var prompt = PathBox(models, "自定义提示词（可补充业务要求）", s => s.PromptFile, "文本|*.txt");
+        var template = PathBox(models, "自定义 Jinja 模板（留空用 GGUF 模板）", s => s.TemplateFile, "Jinja|*.jinja;*.j2;*.txt");
+        AddButton(models, "查看输出协议和内置提示词", () => ShowText("输出协议", LocalInvoiceOcr.DefaultPrompt()));
+        AddButton(models, "编辑自定义提示词…", () => EditFile(prompt, isTemplate: false));
+        AddButton(models, "编辑自定义模板…", () => EditFile(template, isTemplate: true));
+        AddButton(models, "查看提示词或模板文件", () =>
         {
-            var preset = new Button { Content = label };
-            preset.ToolTip = "应用后先用实际发票测试正确性、耗时和显存，再保存。";
-            preset.Click += (_, _) => { mm.IsChecked = true; layers.Text = layerCount; batch.Text = "128"; ubatch.Text = "64"; };
-            profiles.Children.Add(preset);
-        }
-
-        var probe = new Button { Content = "选择样本并测试实际图片推理…" };
-        var cancel = new Button { Content = "取消测试", IsEnabled = false };
-        var bar = new WrapPanel();
-        bar.Children.Add(probe);
-        bar.Children.Add(cancel);
-        Form.Children.Add(bar);
-        var report = new TextBlock { TextWrapping = TextWrapping.Wrap };
-        Form.Children.Add(report);
-        cancel.Click += (_, _) => testing?.Cancel();
-        probe.Click += async (_, _) =>
-        {
-            if (!TryRead(out var settings)) return;
-            var picker = new OpenFileDialog { Filter = "发票样本|*.pdf;*.jpg;*.jpeg;*.png;*.tif;*.tiff;*.webp" };
-            if (picker.ShowDialog(this) != true) return;
-            using var cts = new CancellationTokenSource();
-            testing = cts;
-            probe.IsEnabled = false;
-            cancel.IsEnabled = true;
-            report.Text = "正在运行双引擎样本测试…";
             try
             {
-                var result = await Task.Run(() =>
-                {
-                    using var ocr = new LocalInvoiceOcr(OcrInstallation.Resolve(settings with { Enabled = true }), new OcrImageReader(pdf, settings.Rotate),
-                        Path.Combine(AppContext.BaseDirectory, "Ocr", "paddle_worker.py"));
-                    var version = ocr.Version(cts.Token);
-                    return ocr.Recognize(Batch.ReadSnapshot(picker.FileName, cts.Token),
-                        Path.GetExtension(picker.FileName).Equals(".pdf", StringComparison.OrdinalIgnoreCase),
-                        null, version ?? "", cts.Token);
-                });
-                report.Text = WorkspaceView.DescribeLocal(result) + Environment.NewLine + string.Join(Environment.NewLine, result.Reasons);
+                var resolved = OcrInstallation.Resolve(Paths(initial));
+                var files = new[] { resolved.PromptFile, resolved.TemplateFile }.Where(File.Exists);
+                ShowText("提示词和模板预览", string.Join(Environment.NewLine + Environment.NewLine,
+                    files.Select(path => Path.GetFileName(path) + Environment.NewLine + File.ReadAllText(path))));
             }
-            catch (OperationCanceledException) { report.Text = "测试已取消。"; }
-            catch (Exception e) { report.Text = e.Message; }
-            finally { testing = null; probe.IsEnabled = true; cancel.IsEnabled = false; }
-        };
+            catch (Exception e) when (e is IOException or ArgumentException or UnauthorizedAccessException) { Error(e.Message); }
+        });
+        var componentList = new TextBlock { TextWrapping = TextWrapping.Wrap, FontSize = 13 };
+        models.Children.Add(componentList);
+        AddButton(models, "刷新解析路径、模型和规格", RefreshFiles);
+
+        var devices = new ComboBox { IsEditable = false, DisplayMemberPath = nameof(Option.Label), SelectedValuePath = nameof(Option.Value) };
+        var deviceChoices = new List<Option> { new("", "自动 · 使用底层设备枚举") };
+        SetDevice(DeviceValue(initial));
+        Label(hardware, "推理设备（使用「检测运行环境」枚举实际设备）");
+        AddReset(hardware, devices, s => SetDevice(DeviceValue(s)));
+        var layers = Num(hardware, "GPU 层数 · -1 自动、-2 全部、0 纯 CPU", s => s.GpuLayers);
+        var mm = Check(hardware, "使用 GPU 处理视觉投影", s => s.ProjectorOnGpu);
+        var flash = Choice(hardware, "Flash Attention", [new("", "框架默认"), new("auto", "自动"), new("on", "启用"), new("off", "关闭")],
+            initial.FlashAttention, s => s.FlashAttention);
+        var memory = Num(hardware, "CUDA 日志缓冲区参考目标（MiB，0 不设置）", s => s.GpuMemoryMiB);
+        Label(hardware, "参考值仅出现在诊断中。旧配置中的 1900 MiB 原样保留为参考。");
+        var mainThreads = Num(hardware, "主模型 CPU 线程 · 0 自动、-1 沿用旧线程配置", s => s.PrimaryThreads);
+        var threads = Num(hardware, "复核模型 CPU 线程 · 0 自动", s => s.CpuThreads);
+        var cpuBatch = Num(hardware, "复核模型文本识别批大小", s => s.CpuRecognitionBatch);
+        var retry = Check(hardware, "后端报告资源分配失败时允许一次降载重试", s => s.RetryOom);
+        var reuse = Check(hardware, "同批次复用模型进程", s => s.ReuseWorkers);
+        var parallel = Check(hardware, "并行运行两个引擎", s => s.ParallelEngines);
+        AddButton(hardware, "使用自动设备和硬件参数", () =>
+        {
+            if (MessageBox.Show(this, "将恢复自动设备、卸载层数、CPU 线程和 Flash Attention。视觉投影恢复 CPU。", Title,
+                MessageBoxButton.OKCancel) != MessageBoxResult.OK) return;
+            SetDevice(""); layers.Text = "-1"; flash.SelectedValue = ""; mainThreads.Text = "0"; threads.Text = "0"; mm.IsChecked = false;
+        });
+
+        var edge = Num(image, "输入图片长边（像素）", s => s.MaxEdge);
+        var rotate = Num(image, "先应用 EXIF，再顺时针追加旋转（90° 的整数倍）", s => s.Rotate);
+        var side = Num(image, "PaddleOCR 检测长边（像素）", s => s.DetectionSide);
+        var threshold = Num(image, "文字检测阈值（0～1）", s => s.DetectionThreshold);
+        var box = Num(image, "检测框阈值（0～1）", s => s.BoxThreshold);
+        var unclip = Num(image, "检测框扩展比例（正数）", s => s.Unclip);
+        var score = Num(image, "字段证据最低置信度（大于 0、至 1）", s => s.MinimumScore);
+        Label(image, "调整置信度会影响可用证据。金额、税号和双模型一致性继续由业务规则检查。");
+
+        var cacheKey = Text(expert, "KV Cache K 类型（留空用框架默认）", s => s.CacheTypeK);
+        var cacheValue = Text(expert, "KV Cache V 类型（留空用框架默认）", s => s.CacheTypeV);
+        Label(expert, "可用类型及其与 Flash Attention 的组合由当前 llama-server 判定。");
+        var context = Num(expert, "上下文长度（0 用模型和框架默认）", s => s.Context);
+        var batch = Num(expert, "逻辑批大小 Batch（0 用框架默认）", s => s.Batch);
+        var ubatch = Num(expert, "物理批大小 UBatch（0 用框架默认）", s => s.UBatch);
+        var minImageTokens = Num(expert, "视觉 token 下限（0 用模型默认）", s => s.ImageMinTokens);
+        var imageTokens = Num(expert, "视觉 token 上限（0 用模型默认）", s => s.ImageTokens);
+        var temperature = Num(expert, "采样温度 Temperature（0 使用贪心解码）", s => s.Temperature);
+        var topP = Num(expert, "累计采样概率 Top P（0～1）", s => s.TopP);
+        var topK = Num(expert, "候选数量 Top K（非正数关闭）", s => s.TopK);
+        var maxTokens = Num(expert, "最大生成 token（-1 由框架控制）", s => s.MaxTokens);
+        var retryTokens = Num(expert, "明确截断后重试的 token 预算（0 禁用）", s => s.RetryMaxTokens);
+        var startup = Num(expert, "单次模型加载超时（秒，0 不设应用计时器）", s => s.StartupTimeoutSeconds);
+        var timeout = Num(expert, "单次推理超时（秒，0 不设应用计时器）", s => s.TimeoutSeconds);
+
+        var profileBar = new WrapPanel();
+        Form.Children.Add(profileBar);
+        AddButton(profileBar, "全部恢复默认", () => Apply(defaults));
+        AddButton(profileBar, "导入配置…", () =>
+        {
+            var picker = new OpenFileDialog { Filter = "OCR 配置|*.json" };
+            if (picker.ShowDialog(this) != true) return;
+            try { Apply(JsonSerializer.Deserialize<LocalOcrSettings>(File.ReadAllText(picker.FileName)) ?? throw new InvalidDataException("配置为空。")); }
+            catch (Exception e) when (e is IOException or JsonException or UnauthorizedAccessException or InvalidDataException) { Error(e.Message); }
+        });
+        AddButton(profileBar, "导出当前配置…", () =>
+        {
+            if (ReadOrWarn() is { } settings) SaveJson("ocr-settings.json", settings);
+        });
+
+        var bar = new WrapPanel();
+        diagnostics.Children.Add(bar);
+        var probe = AddButton(bar, "检测运行环境");
+        var testMode = new ComboBox { ItemsSource = new[] { "双模型", "主模型", "复核模型" }, SelectedIndex = 0, MinWidth = 86 };
+        bar.Children.Add(testMode);
+        var testFiles = AddButton(bar, "测试文件…");
+        var testFolder = AddButton(bar, "测试文件夹…");
+        var cancel = AddButton(bar, "取消", () => testing?.Cancel());
+        cancel.IsEnabled = false;
+        var export = AddButton(bar, "导出诊断…", () => { if (diagnostic is not null) SaveJson("ocr-diagnostics.json", diagnostic); });
+        export.IsEnabled = false;
+        diagnostics.Children.Add(status);
+        var report = new TextBox { IsReadOnly = true, TextWrapping = TextWrapping.Wrap, MaxHeight = 300, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
+        diagnostics.Children.Add(report);
+        probe.Click += (_, _) => _ = Probe();
+        testFiles.Click += (_, _) => _ = Test(false);
+        testFolder.Click += (_, _) => _ = Test(true);
+
+        foreach (var entry in bindings.SelectMany(b => b.Group.Children.OfType<DockPanel>()).Distinct())
+            foreach (var control in entry.Children)
+                if (control is TextBox t) t.TextChanged += (_, _) => ValidateDraft();
+        foreach (var choice in new[] { mode, devices, flash, variant }) choice.SelectionChanged += (_, _) => ValidateDraft();
+        variant.AddHandler(TextBox.TextChangedEvent, new TextChangedEventHandler((_, _) => ValidateDraft()));
+        foreach (var checkbox in new[] { enabled, mm, retry, reuse, parallel })
+        {
+            checkbox.Checked += (_, _) => ValidateDraft();
+            checkbox.Unchecked += (_, _) => ValidateDraft();
+        }
+        foreach (var field in new[] { folder, model, projector, det, rec, server, python, prompt, template })
+        {
+            field.TextChanged += (_, _) => ValidateDraft();
+            field.LostFocus += (_, _) => RefreshFiles();
+        }
+        mode.SelectionChanged += (_, _) => RefreshFiles();
+        variant.SelectionChanged += (_, _) => RefreshFiles();
+
+        refreshView = () => { RefreshFiles(); ValidateDraft(); };
+        refreshView();
         Closing += (_, e) => { if (testing is not null) { e.Cancel = true; testing.Cancel(); } };
         Buttons("保存本地 OCR 设置", () =>
         {
-            if (testing is not null || !TryRead(out var settings)) return;
+            if (testing is not null || ReadOrWarn() is not { } settings) return;
             Value = settings;
             DialogResult = true;
         });
 
-        void UpdateReadiness()
+        LocalOcrSettings Paths(LocalOcrSettings s) => s with
         {
-            var resolved = OcrInstallation.Resolve(initial with
+            ModelMode = (string?)mode.SelectedValue ?? OcrInstallation.Mode(s), ModelDirectory = folder.Text.Trim(),
+            Model = model.Text.Trim(), Projector = projector.Text.Trim(), Detection = det.Text.Trim(), Recognition = rec.Text.Trim(),
+            Variant = variant.Text.Trim(), Server = server.Text.Trim(), Python = python.Text.Trim(),
+            PromptFile = prompt.Text.Trim(), TemplateFile = template.Text.Trim()
+        };
+
+        LocalOcrSettings Read(bool force = false)
+        {
+            string selected = (string?)devices.SelectedValue ?? "";
+            bool legacy = selected.StartsWith("legacy:", StringComparison.Ordinal);
+            bool active = force || enabled.IsChecked == true;
+            var v = Paths(initial) with
             {
-                ModelDirectory = modelDirectory.Text.Trim(), Server = server.Text.Trim(), Python = python.Text.Trim(),
-                Model = model.Text.Trim(), Projector = projector.Text.Trim(), Detection = det.Text.Trim(),
-                Recognition = rec.Text.Trim(), Variant = (string?)variant.SelectedItem ?? "medium"
-            });
-            readiness.Text = !File.Exists(resolved.Server) && !string.IsNullOrWhiteSpace(server.Text)
-                ? "找不到指定的 llama-server.exe。请更正路径或恢复自带运行组件。"
-                : !File.Exists(resolved.Python) && !string.IsNullOrWhiteSpace(python.Text)
-                    ? "找不到指定的 python.exe。请更正路径或恢复自带运行组件。"
-                    : !File.Exists(resolved.Server) || !File.Exists(resolved.Python)
-                        ? "需要安装带本地 OCR 的完整版。"
-                        : !File.Exists(resolved.Model) || !File.Exists(resolved.Projector) ||
-                            !HasPaddleModel(resolved.Detection) || !HasPaddleModel(resolved.Recognition)
-                            ? "OCR 模型文件不齐。请检查上面的模型文件和目录。"
-                            : "已找到本地 OCR 组件，可以选择样本试识别。";
-            components.Text = $"主识别组件  {resolved.Server}\n复核组件  {resolved.Python}\n模型  {resolved.Model}\n视觉投影  {resolved.Projector}\n检测模型  {resolved.Detection}\n识别模型  {resolved.Recognition}";
+                Enabled = active, Gpu = legacy ? int.Parse(selected.AsSpan(7), CultureInfo.InvariantCulture) : -1,
+                Device = legacy ? "" : selected, GpuLayers = Get(layers, initial.GpuLayers),
+                ProjectorOnGpu = mm.IsChecked == true, FlashAttention = (string?)flash.SelectedValue ?? "",
+                GpuMemoryMiB = Get(memory, initial.GpuMemoryMiB), PrimaryThreads = Get(mainThreads, initial.PrimaryThreads),
+                CpuThreads = Get(threads, initial.CpuThreads), CpuRecognitionBatch = Get(cpuBatch, initial.CpuRecognitionBatch),
+                RetryOom = retry.IsChecked == true, ReuseWorkers = reuse.IsChecked == true, ParallelEngines = parallel.IsChecked == true,
+                MaxEdge = Get(edge, initial.MaxEdge), Rotate = Get(rotate, initial.Rotate), DetectionSide = Get(side, initial.DetectionSide),
+                DetectionThreshold = GetReal(threshold, initial.DetectionThreshold), BoxThreshold = GetReal(box, initial.BoxThreshold),
+                Unclip = GetReal(unclip, initial.Unclip), MinimumScore = GetReal(score, initial.MinimumScore),
+                CacheTypeK = cacheKey.Text.Trim(), CacheTypeV = cacheValue.Text.Trim(),
+                Context = Get(context, initial.Context), Batch = Get(batch, initial.Batch), UBatch = Get(ubatch, initial.UBatch),
+                ImageMinTokens = Get(minImageTokens, initial.ImageMinTokens), ImageTokens = Get(imageTokens, initial.ImageTokens),
+                Temperature = GetReal(temperature, initial.Temperature), TopP = GetReal(topP, initial.TopP), TopK = Get(topK, initial.TopK),
+                MaxTokens = Get(maxTokens, initial.MaxTokens), RetryMaxTokens = Get(retryTokens, initial.RetryMaxTokens),
+                StartupTimeoutSeconds = Get(startup, initial.StartupTimeoutSeconds), TimeoutSeconds = Get(timeout, initial.TimeoutSeconds)
+            };
+            v.Validate();
+            return v;
+
+            int Get(TextBox field, int fallback) => int.TryParse(field.Text, NumberStyles.Integer, CultureInfo.InvariantCulture, out int value)
+                ? value : active ? throw new InvalidDataException($"{field.Tag}需要整数。") : fallback;
+            double GetReal(TextBox field, double fallback) => double.TryParse(field.Text, NumberStyles.Float, CultureInfo.InvariantCulture, out double value) && double.IsFinite(value)
+                ? value : active ? throw new InvalidDataException($"{field.Tag}需要有限数字。") : fallback;
         }
 
-        static bool HasPaddleModel(string directory) =>
-            File.Exists(Path.Combine(directory, "inference.onnx")) && File.Exists(Path.Combine(directory, "inference.yml"));
-
-        bool TryRead(out LocalOcrSettings settings)
+        void ValidateDraft()
         {
-            settings = initial;
             try
             {
-                settings = new(enabled.IsChecked == true, server.Text.Trim(), model.Text.Trim(), projector.Text.Trim(),
-                    python.Text.Trim(), det.Text.Trim(), rec.Text.Trim(), (string)variant.SelectedItem, prompt.Text.Trim(), template.Text.Trim(),
-                    Int(gpu), Int(layers), mm.IsChecked == true, Int(memory), Int(context), Int(batch), Int(ubatch), Int(imageTokens),
-                    Int(edge), Real(temperature), Real(topP), Int(topK), Int(maxTokens), Int(timeout), retry.IsChecked == true,
-                    Int(threads), Int(side), Real(threshold), Real(box), Real(unclip), Real(score), Int(rotate), Int(cpuBatch),
-                    reuse.IsChecked == true, modelDirectory.Text.Trim());
-                settings.Validate();
-                return true;
+                var current = Read();
+                validation.Text = current.Enabled ? "" : "OCR 已关闭。无法解析的数字保留此前的值。";
+                status.Text = tested is null ? "当前配置尚无真实图片测试记录。" :
+                    tested == (current with { Enabled = true }) ? "报告对应当前配置。" : "配置已变更，以下是上次测试的结果。";
             }
-            catch (Exception e) when (e is InvalidDataException or FormatException or OverflowException)
+            catch (InvalidDataException e)
             {
-                Error(e is InvalidDataException ? e.Message : "请检查高级参数的数字格式。");
-                return false;
+                validation.Text = e.Message;
+                status.Text = tested is null ? "" : "配置已变更，以下是上次测试的结果。";
             }
         }
 
-        TextBox Number(string label, IFormattable value) => Field(label, value.ToString(null, CultureInfo.InvariantCulture), parent: advanced);
-        static int Int(TextBox field) => int.Parse(field.Text, CultureInfo.InvariantCulture);
-        static double Real(TextBox field) => double.Parse(field.Text, CultureInfo.InvariantCulture);
+        LocalOcrSettings? ReadOrWarn(bool force = false)
+        {
+            try { return Read(force); }
+            catch (InvalidDataException e) { Error(e.Message); return null; }
+        }
+
+        void RefreshFiles()
+        {
+            try
+            {
+                var draft = Paths(initial);
+                var resolved = OcrInstallation.Resolve(draft);
+                var variants = OcrInstallation.Variants(OcrInstallation.ModelsDirectory(draft)).ToArray();
+                if (variant.ItemsSource is not IEnumerable<string> previous || !previous.SequenceEqual(variants))
+                {
+                    variant.ItemsSource = variants;
+                    variant.Text = draft.Variant;
+                }
+                string Describe(string name, string path, bool exists) => $"{name} · {(exists ? "已找到" : "缺失")} · {path}";
+                var header = File.Exists(resolved.Model) ? GgufModel.Read(resolved.Model) : null;
+                var components = new[] { Describe("主模型", resolved.Model, File.Exists(resolved.Model)),
+                    Describe("视觉投影", resolved.Projector, File.Exists(resolved.Projector)),
+                    Describe("检测", resolved.Detection, OcrInstallation.HasPaddleModel(resolved.Detection)),
+                    Describe("识别", resolved.Recognition, OcrInstallation.HasPaddleModel(resolved.Recognition)),
+                    Describe("llama-server", resolved.Server, File.Exists(resolved.Server)), Describe("Python", resolved.Python, File.Exists(resolved.Python)) };
+                readiness.Text = resolved.ModelResolutionIssue ?? (components.Any(c => c.Contains(" · 缺失 · "))
+                    ? "本地 OCR 组件不齐，详见模型管理。" : "已找到本地 OCR 文件，运行能力以实际测试为准。");
+                componentList.Text = string.Join(Environment.NewLine, components) +
+                    (header is null ? "" : $"\nGGUF v{header.FormatVersion} · {header.Name} · {header.Architecture} · 模型层 {header.Layers} · {header.Quantization}");
+            }
+            catch (Exception e) when (e is IOException or ArgumentException or UnauthorizedAccessException)
+            {
+                readiness.Text = "无法解析模型路径：" + e.Message;
+            }
+        }
+
+        async Task Probe()
+        {
+            if (testing is not null || ReadOrWarn(true) is not { } draft) return;
+            using var cts = new CancellationTokenSource();
+            SetBusy(cts);
+            report.Text = "正在检测运行环境…";
+            try
+            {
+                var resolved = OcrInstallation.Resolve(draft);
+                string llama = await Inspect(() => LocalInvoiceOcr.ProbeServer(resolved, cts.Token));
+                var detected = llama.Split('\n').Select(line => Regex.Match(line, @"^\s+([^\s:]+):\s+(.+)$")).Where(m => m.Success)
+                    .Select(m => new Option(m.Groups[1].Value, $"{m.Groups[1].Value} · {m.Groups[2].Value.Trim()}")).ToArray();
+                var old = (string?)devices.SelectedValue ?? "";
+                deviceChoices = [new("", "自动 · 使用底层设备枚举"), .. detected];
+                if (old.StartsWith("legacy:", StringComparison.Ordinal) && detected.Any(d => d.Value == "CUDA" + old[7..]))
+                    report.Text = "已找到旧设置对应的设备，当前仍保留旧设置值。";
+                SetDevice(old);
+                string paddle = await Inspect(() => LocalInvoiceOcr.ProbePython(resolved, Worker(), cts.Token));
+                report.Text = $"llama-server\n{llama}\n\nPython / PaddleOCR\n{paddle}";
+                diagnostic = new { Configuration = draft, Llama = llama, Paddle = paddle };
+                export.IsEnabled = true;
+            }
+            catch (OperationCanceledException) { report.Text = "检测已取消。"; }
+            catch (Exception e) { report.Text = e.Message; }
+            finally { SetBusy(null); }
+
+            async Task<string> Inspect(Func<Task<string>> action)
+            {
+                try { return await action(); }
+                catch (OperationCanceledException) when (!cts.IsCancellationRequested) { return "检测超时。"; }
+                catch (Exception e) when (e is IOException or System.ComponentModel.Win32Exception) { return e.Message; }
+            }
+        }
+
+        async Task Test(bool entireFolder)
+        {
+            if (testing is not null || ReadOrWarn(true) is not { } draft) return;
+            string[] files;
+            if (entireFolder)
+            {
+                var picker = new OpenFolderDialog { InitialDirectory = Path.GetDirectoryName(lastSample) };
+                if (picker.ShowDialog(this) != true) return;
+                try
+                {
+                    string[] extensions = [".pdf", ".png", ".jpg", ".jpeg", ".tif", ".tiff", ".webp"];
+                    files = Directory.EnumerateFiles(picker.FolderName)
+                        .Where(path => extensions.Contains(Path.GetExtension(path), StringComparer.OrdinalIgnoreCase)).Order().ToArray();
+                }
+                catch (IOException e) { Error(e.Message); return; }
+            }
+            else
+            {
+                var picker = new OpenFileDialog { Multiselect = true, FileName = lastSample ?? "",
+                    Filter = "发票样本|*.pdf;*.jpg;*.jpeg;*.png;*.tif;*.tiff;*.webp" };
+                if (picker.ShowDialog(this) != true) return;
+                files = picker.FileNames;
+            }
+            if (files.Length == 0) { report.Text = "未找到可测试的发票文件。"; return; }
+            lastSample = files[0];
+            int engine = testMode.SelectedIndex;
+            using var cts = new CancellationTokenSource();
+            SetBusy(cts);
+            report.Text = $"正在测试 {files.Length} 份文件…";
+            var systemBefore = SystemResources.Read();
+            try
+            {
+                var results = await Task.Run(() =>
+                {
+                    using var ocr = new LocalInvoiceOcr(OcrInstallation.Resolve(draft), new OcrImageReader(pdf, draft.Rotate), Worker());
+                    var readings = new List<(int Index, Recognition? Result, string? Error)>();
+                    for (int i = 0; i < files.Length; i++)
+                    {
+                        cts.Token.ThrowIfCancellationRequested();
+                        try
+                        {
+                            var bytes = Batch.ReadSnapshot(files[i], cts.Token);
+                            readings.Add((i + 1, ocr.TestImage(bytes, Path.GetExtension(files[i]).Equals(".pdf", StringComparison.OrdinalIgnoreCase),
+                                engine == 1, engine == 2, cts.Token), null));
+                        }
+                        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException)
+                        { readings.Add((i + 1, null, e.Message)); }
+                    }
+                    return readings;
+                });
+                var systemAfter = SystemResources.Read();
+                var system = new
+                {
+                    AverageCpuPercent = SystemResources.CpuPercent(systemBefore, systemAfter),
+                    CpuScope = SystemResources.CpuScope,
+                    PhysicalMemoryTotalBytes = systemAfter?.MemoryTotal,
+                    PhysicalMemoryAvailableBytesAtStart = systemBefore?.MemoryAvailable,
+                    PhysicalMemoryAvailableBytesAtEnd = systemAfter?.MemoryAvailable
+                };
+                string cpuText = system.AverageCpuPercent is double usage ? $"{usage:F1}%" : "不可用";
+                string memoryText = systemAfter is { MemoryTotal: > 0 } memory
+                    ? $"{memory.MemoryAvailable / 1048576d:F0}/{memory.MemoryTotal / 1048576d:F0} MiB" : "不可用";
+                report.Text = $"测试期间 {system.CpuScope} CPU 平均 {cpuText} · 结束时系统可用/物理内存 {memoryText}\n" +
+                    "进程 GPU 专用和共享占用请查看测量脚本报告。\n\n" + string.Join("\n\n", results.Select(r => $"样本 {r.Index}\n" +
+                    (r.Result is { } result ? WorkspaceView.DescribeLocal(result) + "\n" + string.Join("\n", result.Reasons) : r.Error)));
+                tested = draft;
+                diagnostic = new
+                {
+                    Configuration = draft, Engine = engine, System = system,
+                    Results = results.Select(r => new { r.Index, State = r.Result?.State, ReadFailure = r.Error is not null,
+                        r.Result?.Local?.PreparationMs, Main = Safe(r.Result?.Local?.Xiaomi), Verification = Safe(r.Result?.Local?.Paddle) }).ToArray()
+                };
+                export.IsEnabled = true;
+                ValidateDraft();
+            }
+            catch (OperationCanceledException) { report.Text = "测试已取消。"; }
+            catch (Exception e) { report.Text = e.Message; }
+            finally { SetBusy(null); }
+        }
+
+        static object? Safe(OcrReading? reading) => reading is null ? null :
+            new { reading.Engine, reading.Failed, reading.ElapsedMs, reading.PeakWorkingSetBytes, reading.Execution };
+        static string Worker() => Path.Combine(AppContext.BaseDirectory, "Ocr", "paddle_worker.py");
+
+        void SetBusy(CancellationTokenSource? source)
+        {
+            testing = source;
+            probe.IsEnabled = testFiles.IsEnabled = testFolder.IsEnabled = source is null;
+            cancel.IsEnabled = source is not null;
+        }
+
+        void SaveJson(string file, object data)
+        {
+            var picker = new SaveFileDialog { FileName = file, Filter = "JSON|*.json" };
+            if (picker.ShowDialog(this) != true) return;
+            try { File.WriteAllText(picker.FileName, JsonSerializer.Serialize(data, new JsonSerializerOptions { WriteIndented = true })); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { Error(e.Message); }
+        }
+
+        void Apply(LocalOcrSettings config)
+        {
+            initial = config;
+            foreach (var binding in bindings) binding.Set(config);
+            RefreshFiles();
+            ValidateDraft();
+        }
+
+        static string DeviceValue(LocalOcrSettings s) => s.Gpu >= 0 ? $"legacy:{s.Gpu}" : s.Device;
+        void SetDevice(string selected)
+        {
+            if (!deviceChoices.Any(item => item.Value == selected))
+                deviceChoices.Add(new(selected, selected.StartsWith("legacy:", StringComparison.Ordinal)
+                    ? $"旧设置 · CUDA{selected[7..]}" : selected + "（待检测）"));
+            devices.ItemsSource = deviceChoices.ToArray();
+            devices.SelectedValue = selected;
+        }
+
+        StackPanel Group(string title, bool expanded = false)
+        {
+            var panel = new StackPanel { Margin = new Thickness(12, 4, 0, 8) };
+            Form.Children.Add(new Expander { Header = title, Content = panel, IsExpanded = expanded, Margin = new Thickness(0, 6, 0, 0) });
+            if (!expanded) AddButton(panel, "恢复本组默认", () =>
+            {
+                foreach (var binding in bindings.Where(b => b.Group == panel)) binding.Set(defaults);
+                refreshView?.Invoke();
+            });
+            return panel;
+        }
+
+        TextBox PathBox(Panel group, string label, Func<LocalOcrSettings, string> get, string? filter = null)
+        {
+            var panel = new StackPanel();
+            var input = PathField(label, get(initial), filter, panel);
+            AddReset(group, panel, s => input.Text = get(s));
+            return input;
+        }
+
+        TextBox Text(Panel group, string label, Func<LocalOcrSettings, string> get)
+        {
+            Label(group, label);
+            var input = new TextBox { Text = get(initial) };
+            AutomationName(input, label);
+            AddReset(group, input, s => input.Text = get(s));
+            return input;
+        }
+
+        TextBox Num<T>(Panel group, string label, Func<LocalOcrSettings, T> get) where T : IFormattable
+        {
+            Label(group, label);
+            string Format(LocalOcrSettings settings) => get(settings).ToString(null, CultureInfo.InvariantCulture);
+            var input = new TextBox { Text = Format(initial), Tag = label, ToolTip = $"默认值 {Format(defaults)}" };
+            AutomationName(input, label);
+            AddReset(group, input, s => input.Text = Format(s));
+            return input;
+        }
+
+        CheckBox Check(Panel group, string label, Func<LocalOcrSettings, bool> get)
+        {
+            var input = new CheckBox { Content = label, IsChecked = get(initial) };
+            AddReset(group, input, s => input.IsChecked = get(s));
+            return input;
+        }
+
+        ComboBox Choice(Panel group, string label, Option[] options, string value, Func<LocalOcrSettings, string> get)
+        {
+            Label(group, label);
+            var input = new ComboBox { ItemsSource = options, DisplayMemberPath = nameof(Option.Label),
+                SelectedValuePath = nameof(Option.Value), SelectedValue = value };
+            AddReset(group, input, s => input.SelectedValue = get(s));
+            return input;
+        }
+
+        void AddReset(Panel panel, FrameworkElement input, Action<LocalOcrSettings> set)
+        {
+            var line = new DockPanel { Margin = new Thickness(0, 0, 0, 6) };
+            var reset = AddButton(line, "默认", () => set(defaults));
+            DockPanel.SetDock(reset, Dock.Right);
+            line.Children.Add(input);
+            panel.Children.Add(line);
+            bindings.Add((panel, set));
+        }
+    }
+
+    private record Option(string Value, string Label);
+
+    private static Button AddButton(Panel panel, string label, Action? run = null)
+    {
+        var button = new Button { Content = label, Margin = new Thickness(0, 0, 6, 4), HorizontalAlignment = HorizontalAlignment.Left };
+        if (run is not null) button.Click += (_, _) => run();
+        panel.Children.Add(button);
+        return button;
+    }
+
+    private static void Label(Panel panel, string text) =>
+        panel.Children.Add(new TextBlock { Text = text, TextWrapping = TextWrapping.Wrap });
+
+    private void ShowText(string title, string text)
+    {
+        new Window { Owner = this, Title = title, Width = 680, Height = 500, WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            Content = new TextBox { Text = text, IsReadOnly = true, TextWrapping = TextWrapping.Wrap,
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto } }.ShowDialog();
+    }
+
+    private void EditFile(TextBox field, bool isTemplate)
+    {
+        string original = field.Text.Trim();
+        string content;
+        try
+        {
+            content = original.Length == 0 ? "" :
+                File.ReadAllText(Path.GetFullPath(original, AppContext.BaseDirectory));
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            Error(e.Message);
+            return;
+        }
+
+        var editor = new OcrTextEditor(content, isTemplate) { Owner = this };
+        if (editor.ShowDialog() == true) field.Text = editor.FilePath;
+    }
+
+    private sealed class OcrTextEditor : FormDialog
+    {
+        public string FilePath { get; private set; } = "";
+
+        public OcrTextEditor(string content, bool isTemplate)
+            : base(isTemplate ? "编辑 Jinja 模板" : "编辑补充提示词", 740, 620)
+        {
+            var field = Field(isTemplate ? "保存后可通过主模型测试检查模板。" : "补充要求与内置输出协议一同提交。", content);
+            field.AcceptsReturn = true;
+            field.TextWrapping = TextWrapping.Wrap;
+            field.VerticalScrollBarVisibility = ScrollBarVisibility.Auto;
+            field.Height = 420;
+            Buttons("保存到文件…", () =>
+            {
+                if (string.IsNullOrWhiteSpace(field.Text)) { Error("内容为空。可在模型管理中恢复默认。"); return; }
+                var picker = new SaveFileDialog { FileName = isTemplate ? "ocr-template.jinja" : "ocr-prompt.txt",
+                    Filter = isTemplate ? "Jinja|*.jinja;*.j2;*.txt" : "文本|*.txt" };
+                if (picker.ShowDialog(this) != true) return;
+                try
+                {
+                    File.WriteAllText(picker.FileName, field.Text);
+                    FilePath = picker.FileName;
+                    DialogResult = true;
+                }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException) { Error(e.Message); }
+            });
+        }
+    }
+
+    private sealed record SystemResources(long Idle, long Kernel, long User, ulong MemoryTotal, ulong MemoryAvailable)
+    {
+        public static string CpuScope => GetActiveProcessorGroupCount() > 1 ? "当前处理器组" : "系统";
+
+        public static SystemResources? Read()
+        {
+            var memory = new MemoryStatus { Length = (uint)Marshal.SizeOf<MemoryStatus>() };
+            if (!GetSystemTimes(out long idle, out long kernel, out long user) || !GlobalMemoryStatusEx(ref memory)) return null;
+            return new(idle, kernel, user, memory.Total, memory.Available);
+        }
+
+        public static double? CpuPercent(SystemResources? before, SystemResources? after)
+        {
+            if (before is null || after is null) return null;
+            long total = after.Kernel - before.Kernel + after.User - before.User;
+            long idle = after.Idle - before.Idle;
+            return total > 0 && idle >= 0 && idle <= total ? 100d * (total - idle) / total : null;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct MemoryStatus
+        {
+            public uint Length, Load;
+            public ulong Total, Available, TotalPageFile, AvailablePageFile, TotalVirtual, AvailableVirtual, AvailableExtendedVirtual;
+        }
+
+        [DllImport("kernel32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool GetSystemTimes(out long idle, out long kernel, out long user);
+        [DllImport("kernel32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool GlobalMemoryStatusEx(ref MemoryStatus memory);
+        [DllImport("kernel32.dll")]
+        private static extern ushort GetActiveProcessorGroupCount();
     }
 
     private TextBox PathField(string label, string value, string? filter = null, Panel? parent = null,
