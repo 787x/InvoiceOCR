@@ -120,7 +120,18 @@ internal sealed class SettingsDialog : FormDialog
     {
         Value = settings;
         var tax = Field("默认购买方税号", settings.BuyerTaxId);
-        tax.ToolTip = "可留空。填写后新任务才会核对购买方税号。";
+        tax.AcceptsReturn = true;
+        tax.TextWrapping = TextWrapping.Wrap;
+        tax.MaxHeight = 88;
+        tax.VerticalScrollBarVisibility = ScrollBarVisibility.Auto;
+        tax.ToolTip = "新任务自动选用这些税号，可留空。多个税号用逗号或换行分隔。";
+        var commonTax = Field("常用购买方税号（在主页按需勾选）", settings.SavedBuyerTaxIds);
+        commonTax.AcceptsReturn = true;
+        commonTax.TextWrapping = TextWrapping.Wrap;
+        commonTax.MinHeight = 72;
+        commonTax.MaxHeight = 128;
+        commonTax.VerticalScrollBarVisibility = ScrollBarVisibility.Auto;
+        commonTax.ToolTip = "每行输入一个税号，也可以用逗号分隔。";
         var output = Field("默认 Excel 保存目录（留空时使用任务文件夹）", settings.OutputDirectory, readOnly: true);
         var pathCommands = new WrapPanel();
         var choose = new Button { Content = "选择目录…" };
@@ -152,10 +163,11 @@ internal sealed class SettingsDialog : FormDialog
         Form.Children.Add(ocr);
         Buttons("保存设置", () =>
         {
-            var normalized = Normalize.OptionalTargetTaxId(tax.Text);
-            if (normalized is null) { Error(Normalize.TargetTaxIdHint); return; }
+            var normalized = Normalize.OptionalTargetTaxIds(tax.Text);
+            var saved = Normalize.OptionalTargetTaxIds(commonTax.Text);
+            if (normalized is null || saved is null) { Error(Normalize.TargetTaxIdHint); return; }
             Value = new(normalized, recursive.IsChecked == true, auto.IsChecked == true,
-                software.IsChecked == true, output.Text, layout.SelectedIndex == 1, local);
+                software.IsChecked == true, output.Text, layout.SelectedIndex == 1, local, saved);
             DialogResult = true;
         });
     }

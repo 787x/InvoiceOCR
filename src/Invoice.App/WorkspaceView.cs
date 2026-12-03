@@ -67,7 +67,9 @@ public sealed class WorkspaceView : INotifyPropertyChanged
         BriefSummary = rows.Count == 0 ? (job.Finished ? "此任务没有找到支持的发票文件。" : "任务尚未完成，可以继续整理。") :
             job.Finished ? $"共 {rows.Count} 份    合格 {qualified.Length} 份（¥{total}）    未纳入汇总 {rows.Count - qualified.Length} 份" :
             $"本轮已核对合格 {qualified.Length} 份（¥{total}），待核对历史记录 {Count(ValidationState.AwaitingScan)} 份。任务完成后可导出。";
-        Summary = $"任务税号 {(job.Settings.BuyerTaxId.Length > 0 ? job.Settings.BuyerTaxId : "未设置")}    税号异常 {Count(ValidationState.TaxMismatch)}   " +
+        var targets = Normalize.SplitTargetTaxIds(job.Settings.BuyerTaxId);
+        string taxSummary = targets.Length switch { 0 => "未设置", 1 => targets[0], _ => $"{targets.Length} 个" };
+        Summary = $"任务税号 {taxSummary}    税号异常 {Count(ValidationState.TaxMismatch)}   " +
             $"待 OCR {Label("待 OCR") + Label("OCR 模型未配置或不可用")}   待复核 {Label("待人工复核") + Label("OCR 推理失败，待复核") + Label("本地 OCR 有争议，待复核") + Count(ValidationState.Conflict)}   " +
             $"重复 {Count(ValidationState.DuplicateFile) + Count(ValidationState.DuplicateInvoice)}   " +
             $"失败／失效 {Label("读取或解析失败") + Count(ValidationState.Stale)}   " +

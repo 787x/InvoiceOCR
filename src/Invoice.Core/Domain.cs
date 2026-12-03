@@ -36,7 +36,8 @@ public interface IInvoiceRecognizer
 
 public record JobSettings(string BuyerTaxId, bool Recursive, bool AutoRename, string OutputDirectory);
 public record Preferences(string BuyerTaxId = "", bool Recursive = false, bool AutoRename = false,
-    bool SoftwareRendering = false, string OutputDirectory = "", bool ClassicLayout = false, LocalOcrSettings? LocalOcr = null);
+    bool SoftwareRendering = false, string OutputDirectory = "", bool ClassicLayout = false, LocalOcrSettings? LocalOcr = null,
+    string SavedBuyerTaxIds = "");
 public record Job(long Id, string Folder, JobSettings Settings, DateTimeOffset Created, bool Finished,
     string[]? RecoveryDeferredPaths = null);
 public record InvoiceRow(long Id, long JobId, string OriginalPath, string CurrentPath, string? Hash,
@@ -105,9 +106,26 @@ public static class Normalize
         var normalized = Compact(value).ToUpperInvariant();
         return Regex.IsMatch(normalized, @"\A[A-Z0-9]{1,40}\z") ? normalized : null;
     }
-    public const string TargetTaxIdHint = "目标购买方税号可留空。填写时请输入 15 位数字税号或包含数字的 18 位字母数字税号。";
-    public static string? OptionalTargetTaxId(string? value) =>
-        string.IsNullOrWhiteSpace(value) ? "" : TargetTaxId(value);
+    public const string TargetTaxIdHint = "目标购买方税号可留空。请输入 15 位数字税号或包含数字的 18 位字母数字税号，多个税号用逗号或换行分隔。";
+
+    public static string[] SplitTargetTaxIds(string? value) =>
+        (value ?? "").Split([',', '，', '、', ';', '；', '\r', '\n'], StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
+
+    public static string[]? TargetTaxIds(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return [];
+        string[] entries = SplitTargetTaxIds(value);
+        var normalized = new SortedSet<string>(StringComparer.Ordinal);
+        foreach (string entry in entries)
+        {
+            if (TargetTaxId(entry) is not { } tax) return null;
+            normalized.Add(tax);
+        }
+        return normalized.Count > 0 ? normalized.ToArray() : null;
+    }
+
+    public static string? OptionalTargetTaxIds(string? value) =>
+        TargetTaxIds(value) is { } targets ? string.Join(", ", targets) : null;
     public static string? TargetTaxId(string? value)
     {
         var tax = TaxId(value);
@@ -169,6 +187,7 @@ public static class InvoiceRules
 
     public static IReadOnlyList<InvoiceRow> Validate(IReadOnlyList<InvoiceRow> rows, string target)
     {
+        var targets = Normalize.TargetTaxIds(target)?.ToHashSet(StringComparer.Ordinal);
         var seen = new Dictionary<string, long>(StringComparer.Ordinal);
         var result = rows.Select(row =>
         {
@@ -179,7 +198,7 @@ public static class InvoiceRules
                 if (seen.TryGetValue(hash, out var id)) first = id;
                 else seen.Add(hash, row.Id);
             }
-            return Check(row with { DuplicateContentOf = first }, target);
+            return Check(row with { DuplicateContentOf = first }, target, targets);
         }).ToArray();
         var identified = result.Select((row, index) => (row, index, identity: Identity(row.Fields)))
             .Where(x => x.identity is not null && x.row.HasConfirmed(ConfirmedFields.Identity)).ToArray();
@@ -224,7 +243,7 @@ public static class InvoiceRules
         return result;
     }
 
-    private static InvoiceRow Check(InvoiceRow row, string target)
+    private static InvoiceRow Check(InvoiceRow row, string target, HashSet<string>? targets)
     {
         if (row.FileOperationPending)
             return row with { Validation = ValidationState.AwaitingScan, Message = "文件操作待恢复，解除保护后请重新扫描。" };
@@ -243,11 +262,11 @@ public static class InvoiceRules
             return row with { Validation = ValidationState.Pending, Message = "发票号码、开票日期、金额或购买方税号无法确认，传统票还需要发票代码。" };
         if (AmountProblem(fields) is { } reason)
             return row with { Validation = ValidationState.Pending, Message = reason };
-        if (Normalize.OptionalTargetTaxId(target) is not { } normalized || normalized != target)
+        if (targets is null)
             return row with { Validation = ValidationState.Pending, Message = Normalize.TargetTaxIdHint };
-        if (target.Length == 0)
+        if (targets.Count == 0)
             return row with { Validation = ValidationState.Qualified, Message = "可执行的金额校验通过。任务未设置目标购买方税号。" };
-        return fields.BuyerTaxId == target
+        return targets.Contains(fields.BuyerTaxId)
             ? row with { Validation = ValidationState.Qualified, Message = "购买方税号及可执行的金额校验通过。" }
             : row with { Validation = ValidationState.TaxMismatch, Message = $"实际税号 {fields.BuyerTaxId}，目标税号 {target}。" };
     }

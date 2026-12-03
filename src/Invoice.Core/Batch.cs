@@ -178,7 +178,7 @@ public sealed class Batch(Store store, IInvoiceRecognizer recognizer, ILocalInvo
 
     public Job Revalidate(Job job, string target)
     {
-        target = Normalize.OptionalTargetTaxId(target) ?? throw new ArgumentException(Normalize.TargetTaxIdHint);
+        target = Normalize.OptionalTargetTaxIds(target) ?? throw new ArgumentException(Normalize.TargetTaxIdHint);
         job = store.GetJob(job.Id);
         if (target == job.Settings.BuyerTaxId) return job;
         var updated = job with { Settings = job.Settings with { BuyerTaxId = target } };
@@ -228,7 +228,7 @@ public sealed class Batch(Store store, IInvoiceRecognizer recognizer, ILocalInvo
         job = store.GetJob(job.Id);
         if (!job.Finished)
             throw new InvalidOperationException("请先处理完任务，再导出或执行重命名。");
-        if (Normalize.OptionalTargetTaxId(job.Settings.BuyerTaxId) != job.Settings.BuyerTaxId)
+        if (Normalize.OptionalTargetTaxIds(job.Settings.BuyerTaxId) != job.Settings.BuyerTaxId)
             throw new InvalidOperationException(Normalize.TargetTaxIdHint);
         var all = store.Rows(job.Id);
         var changed = new List<(InvoiceRow Row, string Error)>();

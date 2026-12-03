@@ -27,11 +27,16 @@
                              ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}" Margin="0,0,0,6"/>
                     <Button Grid.Column="2" Content="选择文件夹…" Click="OnFolder" Margin="8,0,0,6"/>
                     <Label Grid.Row="1" Content="_购方税号（选填）" Target="{Binding ElementName=TaxId}" VerticalAlignment="Center"/>
-                    <TextBox x:Name="TaxId" Grid.Row="1" Grid.Column="1" MaxLength="60" Width="310"
+                    <TextBox x:Name="TaxId" Grid.Row="1" Grid.Column="1" Width="380" AcceptsReturn="True" TextWrapping="Wrap" MaxHeight="76" VerticalScrollBarVisibility="Auto"
                              HorizontalAlignment="Left" AutomationProperties.Name="目标购买方税号"
-                             ToolTip="留空时跳过税号核对。填写时输入要核对的购买方纳税人识别号。"/>
+                             ToolTip="多个税号用逗号或换行分隔，留空时跳过核对。"/>
                     <CheckBox Grid.Row="1" Grid.Column="2" x:Name="Recursive" Content="包括子文件夹" VerticalAlignment="Center" Margin="12,0,3,0"/>
                 </Grid>
+                <Expander x:Name="SavedTaxChoices" Header="勾选常用购方税号" Visibility="Collapsed" IsEnabled="{Binding Idle}">
+                    <ScrollViewer MaxHeight="110" VerticalScrollBarVisibility="Auto">
+                        <WrapPanel x:Name="SavedTaxOptions" Margin="5,3,0,3"/>
+                    </ScrollViewer>
+                </Expander>
                 <WrapPanel Margin="0,9,0,0">
                     <Button Style="{StaticResource Primary}" Content="开始整理" Click="OnStart" IsEnabled="{Binding Idle}" MinWidth="128"/>
                     <Button Content="继续上次任务" Click="OnResume" IsEnabled="{Binding Idle}"

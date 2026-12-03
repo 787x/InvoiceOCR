@@ -51,6 +51,18 @@ public sealed class WpfWorkflowTests
                     Assert.Equal(historyFolder, ((TextBox)window.FindName("Folder")).Text);
                     Assert.Equal(PdfFixture.Buyer, ((TextBox)window.FindName("TaxId")).Text);
                     Assert.False(((CheckBox)window.FindName("Recursive")).IsChecked);
+                    var saveTaxes = InDialog(app, "软件设置", dialog =>
+                    {
+                        var input = Children<TextBox>(dialog).Single(box =>
+                            System.Windows.Automation.AutomationProperties.GetName(box).StartsWith("常用购买方税号"));
+                        input.Text = $"{PdfFixture.Seller}\n{PdfFixture.Buyer}";
+                        Click(dialog, "保存设置");
+                    });
+                    Click(window, "设置");
+                    await saveTaxes;
+                    await WaitFor(() => vm.Idle);
+                    using (var store = new Store(temp.Database))
+                        Assert.Equal($"{PdfFixture.Buyer}, {PdfFixture.Seller}", store.ReadPreferences().SavedBuyerTaxIds);
                     SetText(window, "Folder", temp.Files);
                     SetText(window, "TaxId", "");
                     Click(window, "开始整理");
@@ -100,10 +112,25 @@ public sealed class WpfWorkflowTests
                     var taskTools = (Expander)window.FindName("TaskTools");
                     taskTools.IsExpanded = true;
                     await WaitFor(() => Children<Button>(window).Any(b => b.IsVisible && Equals(b.Content, "应用税号并重新校验")));
+                    var savedTaxes = (Expander)window.FindName("SavedTaxChoices");
+                    savedTaxes.IsExpanded = true;
+                    await WaitFor(() => Children<CheckBox>(savedTaxes).Count() == 2);
+                    var buyerChoice = Children<CheckBox>(savedTaxes).Single(c => Equals(c.Content, PdfFixture.Buyer));
+                    var sellerChoice = Children<CheckBox>(savedTaxes).Single(c => Equals(c.Content, PdfFixture.Seller));
                     SetText(window, "TaxId", PdfFixture.Buyer);
+                    Assert.True(buyerChoice.IsChecked);
+                    sellerChoice.IsChecked = true;
+                    Click(window, "应用税号并重新校验");
+                    await WaitFor(() => vm.Idle);
+                    Assert.Equal($"{PdfFixture.Buyer}, {PdfFixture.Seller}", vm.Job!.Settings.BuyerTaxId);
+                    sellerChoice = Children<CheckBox>(savedTaxes).Single(c => Equals(c.Content, PdfFixture.Seller));
+                    Assert.True(sellerChoice.IsChecked);
+                    sellerChoice.IsChecked = false;
+                    Assert.Equal(PdfFixture.Buyer, ((TextBox)window.FindName("TaxId")).Text);
                     Click(window, "应用税号并重新校验");
                     await WaitFor(() => vm.Idle);
                     Assert.Equal(PdfFixture.Buyer, vm.Job!.Settings.BuyerTaxId);
+                    savedTaxes.IsExpanded = false;
                     taskTools.IsExpanded = false;
                     await ChangeLayout(1);
                     Assert.Equal(Visibility.Visible, ((FrameworkElement)window.FindName("ClassicHost")).Visibility);

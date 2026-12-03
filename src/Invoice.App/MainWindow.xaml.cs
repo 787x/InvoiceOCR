@@ -21,9 +21,11 @@ public partial class MainWindow : Window
     private CancellationTokenSource? previewCancellation;
     private Preferences preferences = new();
     private ClassicWorkspace? classic;
-    private bool classicActive, changingHistory, closeRequested;
+    private bool classicActive, changingHistory, closeRequested, syncingTaxChoices;
     private TextBox FolderBox => classicActive ? classic!.Folder : Folder;
     private TextBox TaxBox => classicActive ? classic!.TaxId : TaxId;
+    private Expander TaxChoices => classicActive ? classic!.SavedTaxChoices : SavedTaxChoices;
+    private WrapPanel TaxOptions => classicActive ? classic!.SavedTaxOptions : SavedTaxOptions;
     private CheckBox IncludeChildren => classicActive ? classic!.Recursive : Recursive;
     private ComboBox JobPicker => classicActive ? classic!.History : History;
     private TextBox SearchBox => classicActive ? classic!.Search : Search;
@@ -35,6 +37,7 @@ public partial class MainWindow : Window
         this.database = database;
         InitializeComponent();
         DataContext = view;
+        TaxId.TextChanged += OnTaxInputChanged;
         Filter.ItemsSource = StatusChoices;
         Filter.SelectedIndex = 0;
     }
@@ -88,7 +91,7 @@ public partial class MainWindow : Window
     private async void OnStart(object sender, RoutedEventArgs e)
     {
         string folder = FolderBox.Text;
-        string? tax = Normalize.OptionalTargetTaxId(TaxBox.Text);
+        string? tax = Normalize.OptionalTargetTaxIds(TaxBox.Text);
         if (!Path.IsPathFullyQualified(folder)) { Notice("请选择有效文件夹。"); return; }
         if (tax is null) { Notice(Normalize.TargetTaxIdHint); return; }
         var settings = new JobSettings(tax, IncludeChildren.IsChecked == true, preferences.AutoRename, preferences.OutputDirectory);
@@ -178,7 +181,7 @@ public partial class MainWindow : Window
     private async void OnTax(object sender, RoutedEventArgs e)
     {
         if (view.Job is not { } job) return;
-        string? tax = Normalize.OptionalTargetTaxId(TaxBox.Text);
+        string? tax = Normalize.OptionalTargetTaxIds(TaxBox.Text);
         if (tax is null) { Notice(Normalize.TargetTaxIdHint); return; }
         await Operation("正在重新校验…", async () =>
         {
@@ -390,6 +393,7 @@ public partial class MainWindow : Window
                 TaxBox.Text = chosen.BuyerTaxId;
                 IncludeChildren.IsChecked = chosen.Recursive;
             }
+            RefreshTaxChoices();
             App.Rendering(chosen.SoftwareRendering);
             view.Status("新任务默认设置已保存。当前历史任务继续使用自己的设置。");
         });
@@ -417,6 +421,7 @@ public partial class MainWindow : Window
                 FolderBox.Text = saved.job?.Folder ?? "";
                 TaxBox.Text = saved.job?.Settings.BuyerTaxId ?? preferences.BuyerTaxId;
                 IncludeChildren.IsChecked = saved.job?.Settings.Recursive ?? preferences.Recursive;
+                RefreshTaxChoices();
             }
         }
         finally { changingHistory = false; }
@@ -441,6 +446,7 @@ public partial class MainWindow : Window
             classic.Pause.Click += OnPause;
             classic.Resume.Click += OnResume;
             classic.Revalidate.Click += OnTax;
+            classic.TaxId.TextChanged += OnTaxInputChanged;
             classic.Review.Click += OnReview;
             classic.RetryOcr.Click += OnRetryOcr;
             classic.Export.Click += OnExport;
@@ -468,6 +474,7 @@ public partial class MainWindow : Window
         LargeWorkspace.Visibility = useClassic ? Visibility.Collapsed : Visibility.Visible;
         FolderBox.Text = folder;
         TaxBox.Text = tax;
+        RefreshTaxChoices();
         IncludeChildren.IsChecked = recursive;
         SearchBox.Text = query;
         StatusPicker.SelectedIndex = Math.Max(filter, 0);
@@ -476,6 +483,44 @@ public partial class MainWindow : Window
         ResultGrid.SelectedItem = selected;
         if (useClassic && selected is not null) _ = Preview(selected, 0);
         else view.ShowPage(null, "选择文件以查看预览", 0, 0);
+    }
+
+    private void RefreshTaxChoices()
+    {
+        TaxOptions.Children.Clear();
+        var saved = Normalize.TargetTaxIds(preferences.SavedBuyerTaxIds) ?? [];
+        var defaults = Normalize.TargetTaxIds(preferences.BuyerTaxId) ?? [];
+        foreach (string tax in saved.Concat(defaults).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal))
+        {
+            var choice = new CheckBox { Content = tax, Margin = new Thickness(0, 3, 12, 3) };
+            choice.Checked += OnSavedTaxChanged;
+            choice.Unchecked += OnSavedTaxChanged;
+            TaxOptions.Children.Add(choice);
+        }
+        TaxChoices.Visibility = TaxOptions.Children.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+        OnTaxInputChanged(TaxBox, null);
+    }
+
+    private void OnTaxInputChanged(object sender, TextChangedEventArgs? e)
+    {
+        if (!ReferenceEquals(sender, TaxBox)) return;
+        var entered = Normalize.SplitTargetTaxIds(TaxBox.Text).Select(Normalize.TargetTaxId).ToHashSet(StringComparer.Ordinal);
+        syncingTaxChoices = true;
+        try
+        {
+            foreach (CheckBox option in TaxOptions.Children)
+                option.IsChecked = entered.Contains((string)option.Content);
+        }
+        finally { syncingTaxChoices = false; }
+    }
+
+    private void OnSavedTaxChanged(object sender, RoutedEventArgs e)
+    {
+        if (syncingTaxChoices || sender is not CheckBox { Content: string tax } choice) return;
+        var selected = Normalize.SplitTargetTaxIds(TaxBox.Text);
+        TaxBox.Text = string.Join(", ", choice.IsChecked == true
+            ? selected.Append(tax)
+            : selected.Where(entry => Normalize.TargetTaxId(entry) != tax));
     }
 
     private async Task Operation(string message, Func<Task> action, bool canPause = false, Func<long?>? reloadId = null)
