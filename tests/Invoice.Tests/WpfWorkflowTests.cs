@@ -112,6 +112,27 @@ public sealed class WpfWorkflowTests
                     Assert.Equal(2, vm.Rows.Count(r => r.Move == MoveState.Renamed));
                     Assert.Equal(PdfFixture.Buyer, ((TextBox)window.FindName("TaxId")).Text);
                     Assert.False(((CheckBox)window.FindName("Recursive")).IsChecked);
+                    var modelSettings = InDialog(app, "软件设置", async settings =>
+                    {
+                        var ocr = InDialog(app, "本地 OCR 设置", dialog =>
+                        {
+                            var visibleText = string.Join(" ", Children<TextBlock>(dialog).Where(t => t.IsVisible).Select(t => t.Text));
+                            Assert.Contains("三项都留空", visibleText);
+                            Assert.Contains("Xiaomi-OCR-0.Q4_K_M.gguf", visibleText);
+                            Assert.Contains("mmproj-f16.gguf", visibleText);
+                            Assert.Contains("PP-OCRv6_medium_det_onnx", visibleText);
+                            Assert.Contains("PP-OCRv6_medium_rec_onnx", visibleText);
+                            dialog.Close();
+                        });
+                        try
+                        {
+                            Click(settings, "本地 OCR 设置…");
+                            await ocr;
+                        }
+                        finally { settings.Close(); }
+                    });
+                    Click(window, "设置");
+                    await modelSettings;
                     if (Environment.GetEnvironmentVariable("INVOICE_DESK_OCR_GUI_TEST") == "1")
                         await PauseActualOcr();
                     completed.SetResult();

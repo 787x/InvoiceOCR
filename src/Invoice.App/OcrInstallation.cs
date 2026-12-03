@@ -8,8 +8,7 @@ internal static class OcrInstallation
     internal static LocalOcrSettings Resolve(LocalOcrSettings settings, string? applicationDirectory = null)
     {
         var root = Path.Combine(applicationDirectory ?? AppContext.BaseDirectory, "Ocr");
-        var models = string.IsNullOrWhiteSpace(settings.ModelDirectory)
-            ? Path.Combine(root, "models") : settings.ModelDirectory;
+        var models = ModelsDirectory(settings, applicationDirectory);
         return settings with
         {
             Server = BundledRuntime(settings.Server, root, "llama", "llama-server.exe"),
@@ -20,6 +19,11 @@ internal static class OcrInstallation
             Recognition = Default(settings.Recognition, models, $"PP-OCRv6_{settings.Variant}_rec_onnx")
         };
     }
+
+    internal static string ModelsDirectory(LocalOcrSettings settings, string? applicationDirectory = null) =>
+        string.IsNullOrWhiteSpace(settings.ModelDirectory)
+            ? Path.Combine(applicationDirectory ?? AppContext.BaseDirectory, "Ocr", "models")
+            : settings.ModelDirectory;
 
     private static string BundledRuntime(string configured, params string[] path)
     {

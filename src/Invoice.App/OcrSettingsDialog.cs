@@ -18,14 +18,32 @@ internal sealed class OcrSettingsDialog : FormDialog
         var enabled = Toggle("启用本地双模型 OCR", initial.Enabled);
         var readiness = new TextBlock { TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 4, 0, 12) };
         Form.Children.Add(readiness);
-        var model = PathField("主识别模型（留空使用随软件提供的模型）", initial.Model, "模型文件|*.gguf");
-        var projector = PathField("配套视觉模型（留空使用随软件提供的模型）", initial.Projector, "模型文件|*.gguf");
-        var modelDirectory = PathField("整套模型目录（留空使用随软件提供的模型）", initial.ModelDirectory);
+        Form.Children.Add(new TextBlock
+        {
+            Text = "使用软件自带模型时，下面三项都留空。只更换主识别模型时，请同时选择配套视觉模型。",
+            TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 12)
+        });
+        TextBox? modelDirectory = null;
+        LocalOcrSettings FolderSettings() => initial with { ModelDirectory = modelDirectory?.Text.Trim() ?? initial.ModelDirectory };
+        var model = PathField("主识别模型", initial.Model, "GGUF 模型|*.gguf",
+            help: "选择 Xiaomi-OCR-0 的权重文件，例如 Xiaomi-OCR-0.Q4_K_M.gguf。",
+            startAt: () => OcrInstallation.Resolve(FolderSettings() with { Model = "" }).Model);
+        var projector = PathField("配套视觉模型", initial.Projector, "GGUF 视觉模型|*.gguf",
+            help: "选择与主识别模型配套的投影器，例如 mmproj-f16.gguf。",
+            startAt: () => string.IsNullOrWhiteSpace(model.Text)
+                ? OcrInstallation.Resolve(FolderSettings() with { Projector = "" }).Projector : model.Text.Trim());
+        modelDirectory = PathField("整套模型目录", initial.ModelDirectory,
+            help: "选择包含 Xiaomi-OCR-0.gguf、mmproj-f16.gguf、PP-OCRv6_medium_det_onnx 和 PP-OCRv6_medium_rec_onnx 的外层文件夹。单独指定的模型优先。",
+            startAt: () => OcrInstallation.ModelsDirectory(new()));
         var advanced = new StackPanel();
         Form.Children.Add(new Expander { Header = "高级设置", Content = advanced });
-        var det = PathField("PP-OCRv6 检测模型目录", initial.Detection, parent: advanced);
-        var rec = PathField("PP-OCRv6 识别模型目录", initial.Recognition, parent: advanced);
         var variant = new ComboBox { ItemsSource = new[] { "medium", "small" }, SelectedItem = initial.Variant };
+        var det = PathField("PP-OCRv6 检测模型目录", initial.Detection, parent: advanced,
+            help: "选择文字检测模型的文件夹，里面应有 inference.onnx 和 inference.yml。",
+            startAt: () => OcrInstallation.Resolve(FolderSettings() with { Detection = "", Variant = (string?)variant.SelectedItem ?? "medium" }).Detection);
+        var rec = PathField("PP-OCRv6 识别模型目录", initial.Recognition, parent: advanced,
+            help: "选择文字识别模型的文件夹，里面应有 inference.onnx 和 inference.yml。",
+            startAt: () => OcrInstallation.Resolve(FolderSettings() with { Recognition = "", Variant = (string?)variant.SelectedItem ?? "medium" }).Recognition);
         advanced.Children.Add(new TextBlock { Text = "PP-OCRv6 规格" });
         advanced.Children.Add(variant);
         UpdateReadiness();
@@ -118,10 +136,13 @@ internal sealed class OcrSettingsDialog : FormDialog
             readiness.Text = !File.Exists(resolved.Server) || !File.Exists(resolved.Python)
                 ? "需要安装带本地 OCR 的完整版。"
                 : !File.Exists(resolved.Model) || !File.Exists(resolved.Projector) ||
-                    !Directory.Exists(resolved.Detection) || !Directory.Exists(resolved.Recognition)
-                    ? "OCR 模型文件不齐。请使用完整版或在高级设置中选择模型。"
+                    !HasPaddleModel(resolved.Detection) || !HasPaddleModel(resolved.Recognition)
+                    ? "OCR 模型文件不齐。请检查上面的模型文件和目录。"
                     : "已找到本地 OCR 组件，可以选择样本试识别。";
         }
+
+        static bool HasPaddleModel(string directory) =>
+            File.Exists(Path.Combine(directory, "inference.onnx")) && File.Exists(Path.Combine(directory, "inference.yml"));
 
         bool TryRead(out LocalOcrSettings settings)
         {
@@ -149,7 +170,8 @@ internal sealed class OcrSettingsDialog : FormDialog
         static double Real(TextBox field) => double.Parse(field.Text, CultureInfo.InvariantCulture);
     }
 
-    private TextBox PathField(string label, string value, string? filter = null, Panel? parent = null)
+    private TextBox PathField(string label, string value, string? filter = null, Panel? parent = null,
+        string? help = null, Func<string>? startAt = null)
     {
         parent ??= Form;
         var line = new DockPanel();
@@ -160,19 +182,29 @@ internal sealed class OcrSettingsDialog : FormDialog
         line.Children.Add(fields);
         parent.Children.Add(line);
         var input = Field(label, value, parent: fields);
+        if (help is not null)
+            fields.Children.Add(new TextBlock
+            {
+                Text = help, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, -4, 0, 10)
+            });
         browse.Click += (_, _) =>
         {
+            var location = input.Text.Trim();
+            if (location.Length == 0) location = startAt?.Invoke() ?? "";
+            var directory = Directory.Exists(location) ? location : Path.GetDirectoryName(location);
             if (filter is null)
             {
-                var picker = new OpenFolderDialog();
+                var picker = new OpenFolderDialog { Title = "选择" + label, InitialDirectory = ExistingDirectory(directory) };
                 if (picker.ShowDialog(this) == true) input.Text = picker.FolderName;
             }
             else
             {
-                var picker = new OpenFileDialog { Filter = filter };
+                var picker = new OpenFileDialog { Title = "选择" + label, Filter = filter, InitialDirectory = ExistingDirectory(directory) };
                 if (picker.ShowDialog(this) == true) input.Text = picker.FileName;
             }
         };
         return input;
+
+        static string ExistingDirectory(string? directory) => Directory.Exists(directory) ? directory! : "";
     }
 }
