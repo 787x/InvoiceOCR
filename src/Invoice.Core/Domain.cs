@@ -20,7 +20,7 @@ public record Fields(
 
 public record Evidence(string Field, int Page, double Left, double Bottom, double Right, double Top, string Raw);
 public record Recognition(RecognitionState State, string Source, string Version, Cardinality Cardinality,
-    Fields Fields, Evidence[] Evidence, string[] Reasons, ConfirmedFields? Confirmed = null, LocalOcrDetails? Local = null, bool ForcedOcr = false, bool ModelMultipleRisk = false, string? OcrRulesVersion = null)
+    Fields Fields, Evidence[] Evidence, string[] Reasons, ConfirmedFields? Confirmed = null, LocalOcrDetails? Local = null, bool ForcedOcr = false, bool ModelMultipleRisk = false, string? OcrRulesVersion = null, bool StoredConflictOnly = false)
 {
     [JsonIgnore] public bool IsTrusted => State == RecognitionState.Native ||
         State == RecognitionState.LocalConsensus && Cardinality == Cardinality.Single &&
@@ -30,7 +30,7 @@ public record Recognition(RecognitionState State, string Source, string Version,
     [JsonIgnore] public bool IsDefiniteMultiple => Local?.Native?.Cardinality == Cardinality.Multiple ||
         Cardinality == Cardinality.Multiple && !HasModelMultipleRisk;
     [JsonIgnore] internal bool CanReuseLocalCache =>
-        OcrRulesVersion == LocalInvoiceOcr.RulesVersion &&
+        OcrRulesVersion == LocalInvoiceOcr.RulesVersion && !StoredConflictOnly &&
         State is RecognitionState.LocalConsensus or RecognitionState.LocalDisputed &&
         Local?.Xiaomi?.Failed != true && Local?.Paddle?.Failed != true && Local?.Xiaomi?.Execution?.Reduced != true;
     public bool HasConfirmed(ConfirmedFields field) => Confirmed?.HasFlag(field) ?? State == RecognitionState.Native;
@@ -71,9 +71,13 @@ public record InvoiceRow(long Id, long JobId, string OriginalPath, string Curren
     };
     [JsonIgnore] internal bool HasCurrentSource => !FileOperationPending && Hash is not null &&
         Validation is not (ValidationState.AwaitingScan or ValidationState.Stale);
+    [JsonIgnore] internal bool CanReplayImageConflict => Review is null && !HasUnresolvedMultipleRisk &&
+        Automatic is { State: RecognitionState.LocalDisputed, Local.Native: null } automatic &&
+        (automatic.StoredConflictOnly || automatic.OcrRulesVersion != LocalInvoiceOcr.RulesVersion) &&
+        OcrFields.AgreedDuplicateAmount(automatic.Local) is not null;
     [JsonIgnore] internal bool UsesLocalEvidenceForOutput => HasCurrentSource && Review is null && !HasUnresolvedMultipleRisk &&
         Automatic is { } automatic &&
-        (automatic.State == RecognitionState.LocalConsensus ||
+        (automatic.State == RecognitionState.LocalConsensus || CanReplayImageConflict ||
             (automatic.Local is not null ||
                 automatic.State is RecognitionState.LocalDisputed or RecognitionState.OcrFailed or RecognitionState.OcrUnavailable) &&
             (automatic.Confirmed.GetValueOrDefault() != ConfirmedFields.None ||
@@ -233,14 +237,17 @@ public static class InvoiceRules
         foreach (var group in identified.GroupBy(x => x.Identity, StringComparer.Ordinal))
         {
             var members = group.Select(x => x.Index).Distinct().OrderBy(index => result[index].Id).ToArray();
-            var names = group.Where(x => x.Native is null)
+            var names = group.Where(x => x.IsFinal)
                 .Select(x => result[x.Index])
                 .Where(row => row.Review is not null || row.Automatic?.IsTrusted == true)
                 .Select(row => Normalize.Compact(row.Fields.BuyerName)).Where(name => name.Length > 0);
             string? conflict = conflictingIdentities.Contains(group.Key) ? "相同文件内容对应不同发票标识，请核对人工录入及原件。" :
                 members.Length > 1 && group.Any(x => x.UnresolvedIdentity)
                     ? "同一原生发票标识涉及未解决的双 OCR 标识冲突，请核对原件。" :
-                Differs(ConfirmedFields.Date, f => f.InvoiceDate) || Differs(ConfirmedFields.Amount, f => f.TotalAmount) ||
+                members.Length > 1 && group.Any(x => x.UnresolvedAmount)
+                    ? "同一发票标识涉及可靠原生金额与双 OCR 金额冲突，请核对原件。" :
+                Differs(ConfirmedFields.Date, f => f.InvoiceDate) ||
+                group.Select(ObservedAmount).Where(value => value is not null).Distinct().Skip(1).Any() ||
                 Differs(ConfirmedFields.BuyerTaxId, f => f.BuyerTaxId)
                     ? "同一发票标识的可靠开票日期、金额或购买方税号证据不一致。" :
                 names.Distinct(StringComparer.Ordinal).Skip(1).Any() ? "同一发票标识的购买方名称不一致。" : null;
@@ -251,7 +258,7 @@ public static class InvoiceRules
                 continue;
             }
             // Native observations only protect the group. Only final confirmed rows may represent a duplicate.
-            var comparable = group.Where(x => x.Native is null && result[x.Index].Validation is
+            var comparable = group.Where(x => x.IsFinal && result[x.Index].Validation is
                 ValidationState.Qualified or ValidationState.TaxMismatch).Select(x => x.Index).OrderBy(index => result[index].Id).ToArray();
             foreach (int index in comparable.Skip(1))
             {
@@ -265,9 +272,13 @@ public static class InvoiceRules
             }
 
             bool Differs<T>(ConfirmedFields field, Func<Fields, T> select) => group
-                .Where(x => x.Native?.HasConfirmed(field) ?? result[x.Index].HasConfirmed(field))
+                .Where(x => x.ReplayedAmount is null && (x.Native?.HasConfirmed(field) ?? result[x.Index].HasConfirmed(field)))
                 .Select(x => select(x.Native?.Fields ?? result[x.Index].Fields))
                 .Where(value => value is not null).Distinct().Skip(1).Any();
+
+            decimal? ObservedAmount(DuplicateObservation item) => item.ReplayedAmount ??
+                ((item.Native?.HasConfirmed(ConfirmedFields.Amount) ?? result[item.Index].HasConfirmed(ConfirmedFields.Amount))
+                    ? (item.Native?.Fields ?? result[item.Index].Fields).TotalAmount : null);
         }
         return result;
     }
@@ -277,7 +288,12 @@ public static class InvoiceRules
         if (row.HasConfirmed(ConfirmedFields.Identity) && Identity(row.Fields) is { } identity)
             yield return new(index, identity);
         if (!row.HasCurrentSource || row.HasUnresolvedMultipleRisk || row.Review is not null ||
-            row.Automatic is not { IsTrusted: false, Local: { Native: { Cardinality: Cardinality.Single } native } local } ||
+            row.Automatic is not { IsTrusted: false, Local: { } local } automatic)
+            yield break;
+        var agreedAmount = OcrFields.AgreedDuplicateAmount(local);
+        if (automatic.StoredConflictOnly && agreedAmount is { } stored)
+            yield return new(index, stored.Identity, ReplayedAmount: stored.Amount);
+        if (local.Native is not { Cardinality: Cardinality.Single } native ||
             !native.HasConfirmed(ConfirmedFields.Identity) || Identity(native.Fields) is not { } nativeIdentity)
             yield break;
         // A competing OCR identity only raises a group-level warning when both engines support it.
@@ -286,10 +302,16 @@ public static class InvoiceRules
             local.Paddle is { Cardinality: Cardinality.Single, Failed: false } paddle &&
             xiaomi.Fields.Type is { } type && type == paddle.Fields.Type &&
             Identity(xiaomi.Fields) is { } competing && competing != nativeIdentity && competing == Identity(paddle.Fields);
-        yield return new(index, nativeIdentity, native, unresolvedIdentity);
+        bool unresolvedAmount = agreedAmount is { } observed && observed.Identity == nativeIdentity &&
+            native.HasConfirmed(ConfirmedFields.Amount) && native.Fields.TotalAmount is decimal nativeAmount && observed.Amount != nativeAmount;
+        yield return new(index, nativeIdentity, native, unresolvedIdentity, unresolvedAmount);
     }
 
-    private record DuplicateObservation(int Index, string Identity, Recognition? Native = null, bool UnresolvedIdentity = false);
+    private record DuplicateObservation(int Index, string Identity, Recognition? Native = null,
+        bool UnresolvedIdentity = false, bool UnresolvedAmount = false, decimal? ReplayedAmount = null)
+    {
+        public bool IsFinal => Native is null && ReplayedAmount is null;
+    }
 
     private static InvoiceRow Check(InvoiceRow row, string target, HashSet<string>? targets)
     {

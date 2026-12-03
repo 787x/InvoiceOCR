@@ -286,6 +286,39 @@ public static partial class OcrFields
             Value<string>("UpperTotal", s => ChineseAmount.TryRead(Normalize.Compact(s), out _) ? Normalize.Compact(s) : null));
     }
 
+    // Independent agreement used only to protect duplicate groups, never to confirm a disputed field.
+    internal static (string Identity, decimal Amount)? AgreedDuplicateAmount(LocalOcrDetails? local)
+    {
+        if (local is not
+            { Xiaomi: { Failed: false, Cardinality: Cardinality.Single } xiaomi,
+              Paddle: { Failed: false, Cardinality: Cardinality.Single } paddle })
+            return null;
+        var a = xiaomi.Fields;
+        var b = paddle.Fields;
+        string title = Normalize.Compact(a.Type);
+        if (title != Normalize.Compact(b.Type) || !Regex.IsMatch(title, $@"\A(?:{InvoiceTitle})\z") ||
+            a.InvoiceNumber is null || a.InvoiceNumber != Normalize.Number(a.InvoiceNumber) || a.InvoiceNumber != b.InvoiceNumber ||
+            (a.InvoiceNumber.Length == 20) != title.StartsWith("电子发票(", StringComparison.Ordinal) ||
+            InvoiceRules.Identity(a) is not { } identity || identity != InvoiceRules.Identity(b) ||
+            a.TotalAmount is not decimal amount || amount != b.TotalAmount ||
+            amount is < -9_999_999_999_999.99m or > 9_999_999_999_999.99m || decimal.Round(amount, 2) != amount ||
+            HasIdentityOrAmountIssue(xiaomi) || HasIdentityOrAmountIssue(paddle) ||
+            InvoiceRules.AmountProblem(a) is not null || InvoiceRules.AmountProblem(b) is not null)
+            return null;
+        return (identity, amount);
+
+        static bool HasIdentityOrAmountIssue(OcrReading reading) => reading.Issues.Any(issue =>
+            issue.Contains(nameof(Fields.InvoiceNumber), StringComparison.Ordinal) ||
+            issue.Contains(nameof(Fields.Code), StringComparison.Ordinal) ||
+            issue.Contains(nameof(Fields.Type), StringComparison.Ordinal) ||
+            issue.Contains(nameof(Fields.TotalAmount), StringComparison.Ordinal) ||
+            issue.Contains(nameof(Fields.NetAmount), StringComparison.Ordinal) ||
+            issue.Contains(nameof(Fields.TaxAmount), StringComparison.Ordinal) ||
+            issue.Contains(nameof(Fields.UpperTotal), StringComparison.Ordinal) ||
+            issue.Contains("发票号码", StringComparison.Ordinal) || issue.Contains("发票代码", StringComparison.Ordinal) ||
+            issue.Contains("发票类型", StringComparison.Ordinal) || issue.Contains("价税合计", StringComparison.Ordinal));
+    }
+
     public static Recognition Compare(string version, OcrPage page, Recognition? native, OcrReading xiaomi, OcrReading paddle)
     {
         var a = xiaomi.Fields;

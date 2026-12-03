@@ -137,7 +137,10 @@ public sealed class Batch(Store store, IInvoiceRecognizer recognizer, ILocalInvo
             }
             bool forced = force || same && row.Automatic?.ForcedOcr == true;
             var result = native;
-            if (ocr is not null && native.Cardinality != Cardinality.Multiple && native.State != RecognitionState.Error &&
+            var storedImage = same && !pdf && row.CanReplayImageConflict ? row.Automatic : null;
+            if (storedImage is not null && (!force || ocr is null))
+                result = ReplayImageConflict(storedImage, forced);
+            else if (ocr is not null && native.Cardinality != Cardinality.Multiple && native.State != RecognitionState.Error &&
                 (forced || native.State != RecognitionState.Native))
             {
                 string? local = OcrVersion(version, token);
@@ -158,7 +161,10 @@ public sealed class Batch(Store store, IInvoiceRecognizer recognizer, ILocalInvo
                 token.ThrowIfCancellationRequested();
                 if (HashFile(row.CurrentPath, token) != hash)
                     return row with { Validation = ValidationState.Stale, Message = "OCR 期间文件内容已变化，请重新读取。" };
-                result = result with { ForcedOcr = forced, OcrRulesVersion = LocalInvoiceOcr.RulesVersion };
+                result = storedImage is not null && !result.HasModelMultipleRisk && !result.IsDefiniteMultiple &&
+                    result.State is RecognitionState.OcrFailed or RecognitionState.OcrUnavailable or RecognitionState.NeedsOcr or RecognitionState.Error
+                    ? ReplayImageConflict(storedImage, forced, result.Reasons)
+                    : result with { ForcedOcr = forced, OcrRulesVersion = LocalInvoiceOcr.RulesVersion };
                 if (cached is null && local is not null && result.Version == local &&
                     result.CanReuseLocalCache)
                     store.SaveCache(hash, result);
@@ -172,6 +178,15 @@ public sealed class Batch(Store store, IInvoiceRecognizer recognizer, ILocalInvo
                 Automatic = new(RecognitionState.Error, "文件读取", "", Cardinality.Unknown, new(), [], [ex.Message]) };
         }
     }
+
+    private static Recognition ReplayImageConflict(Recognition stored, bool forced, string[]? failures = null) =>
+        stored with
+        {
+            Fields = new(), Confirmed = ConfirmedFields.None, ForcedOcr = forced,
+            OcrRulesVersion = LocalInvoiceOcr.RulesVersion, StoredConflictOnly = true,
+            Reasons = [.. stored.Reasons.Concat(failures ?? [])
+                .Append("已复核历史双模型证据，仅用于保护重复发票查重。").Distinct(StringComparer.Ordinal)]
+        };
 
     private string? OcrVersion(string sourceVersion, CancellationToken token) =>
         ocr?.Version(token) is { } current ? current + "/" + sourceVersion : null;
@@ -245,7 +260,7 @@ public sealed class Batch(Store store, IInvoiceRecognizer recognizer, ILocalInvo
                 row.Review is null && automatic.Local.Native is { } native && native.Version != sourceVersion);
             // Fresh execution failures contain at most trusted native fields. They can protect a
             // duplicate without a working runtime or a repeat OCR attempt just to export exceptions.
-            bool usesModelEvidence = row.UsesLocalEvidenceForOutput &&
+            bool usesModelEvidence = row.UsesLocalEvidenceForOutput && automatic?.StoredConflictOnly != true &&
                 (automatic?.State == RecognitionState.LocalConsensus ||
                     automatic is { State: RecognitionState.LocalDisputed, Local: null or { Xiaomi.Failed: false, Paddle.Failed: false } });
             bool outdatedOcr = row.UsesOldOcrRules || usesModelEvidence &&
