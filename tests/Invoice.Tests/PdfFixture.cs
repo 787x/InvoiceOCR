@@ -16,11 +16,11 @@ internal static class PdfFixture
         bool reversed = true, bool badTransfer = false, string date = "2026年12月1日",
         int numberSpaces = 0, int totalSpaces = 0, int dateSpaces = 0, string? unrelatedBuyerText = null,
         string numberSuffix = "", string? cropBox = null, bool neighboringAmount = false, bool separateNumberSuffix = false,
-        string upperAmount = "")
+        string upperAmount = "", string? printedNumber = null)
     {
         var text = new List<string>();
         Add(190, 365, "电子发票（普通发票）", 15);
-        Add(386, 348, "发票号码：" + new string(' ', numberSpaces) + Number(number) + (separateNumberSuffix ? "" : numberSuffix));
+        Add(386, 348, "发票号码：" + new string(' ', numberSpaces) + (printedNumber ?? Number(number)) + (separateNumberSuffix ? "" : numberSuffix));
         if (separateNumberSuffix) Add(636, 348, numberSuffix);
         if (!missingDate) Add(386, 327, "开票日期：" + new string(' ', dateSpaces) + date);
         Add(15, 306, "购");

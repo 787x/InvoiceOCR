@@ -8,6 +8,8 @@
     <AssemblyName>InvoiceDesk</AssemblyName>
   </PropertyGroup>
   <ItemGroup>
+    <None Update="Ocr/paddle_worker.py" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <InternalsVisibleTo Include="Invoice.Tests" />
     <ProjectReference Include="../Invoice.Core/Invoice.Core.csproj" />
     <PackageReference Include="PhotoSauce.NativeCodecs.Libwebp" Version="1.6.0-preview1" />
     <None Include="../../third-party/**/*" Link="licenses/%(RecursiveDir)%(Filename)%(Extension)"

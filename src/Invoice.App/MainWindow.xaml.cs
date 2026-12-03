@@ -105,7 +105,27 @@ public partial class MainWindow : Window
         view.Status("正在暂停并保存…");
     }
 
-    private async Task RunBatch(Job? job, string folder, JobSettings settings)
+    private async void OnRetryOcr(object sender, RoutedEventArgs e)
+    {
+        if (view.Selected is not { } row || view.Job is not { } job) return;
+        if (preferences.LocalOcr?.Enabled == false) { Notice("请先在设置中启用本地 OCR。"); return; }
+        if (row.FileOperationPending || row.Automatic?.Cardinality == Cardinality.Multiple ||
+            row.Automatic?.State == RecognitionState.Error)
+        {
+            Notice("当前文件不符合本地 OCR 条件。");
+            return;
+        }
+        await RunBatch(job, job.Folder, job.Settings, row.Id);
+    }
+
+    private LocalInvoiceOcr OpenOcr()
+    {
+        var settings = preferences.LocalOcr ?? new LocalOcrSettings();
+        return new(settings, new OcrImageReader(pdf, settings.Rotate),
+            Path.Combine(AppContext.BaseDirectory, "Ocr", "paddle_worker.py"));
+    }
+
+    private async Task RunBatch(Job? job, string folder, JobSettings settings, long? forceOcrRow = null)
     {
         using var cancellation = new CancellationTokenSource();
         batchCancellation = cancellation;
@@ -122,7 +142,8 @@ public partial class MainWindow : Window
                 renaming.Recover();
                 var active = job ?? store.AddJob(folder, settings);
                 id = active.Id;
-                var batch = new Batch(store, new NativeRecognizer(pdf));
+                using var ocr = OpenOcr();
+                var batch = new Batch(store, new NativeRecognizer(pdf), ocr);
                 var result = batch.Run(active, new ProgressAdapter(update =>
                 {
                     var ticks = clock.ElapsedMilliseconds;
@@ -131,8 +152,8 @@ public partial class MainWindow : Window
                         last = ticks;
                         progress.Report(update);
                     }
-                }), cancellation.Token);
-                if (result.Job.Finished && active.Settings.AutoRename && !cancellation.IsCancellationRequested)
+                }), cancellation.Token, forceOcrRow);
+                if (forceOcrRow is null && result.Job.Finished && active.Settings.AutoRename && !cancellation.IsCancellationRequested)
                 {
                     progress.Report(new(0, 0, "正在执行设定的自动重命名…"));
                     batch.CheckCurrent(result.Job);
@@ -197,8 +218,8 @@ public partial class MainWindow : Window
             {
                 1 => row.IsQualified,
                 2 => row.Validation == ValidationState.TaxMismatch,
-                3 => row.Status == "待 OCR",
-                4 => row.Status == "待人工复核",
+                3 => row.Review is null && row.Automatic?.State is RecognitionState.NeedsOcr or RecognitionState.OcrUnavailable,
+                4 => row.Review is null && row.Automatic?.State is RecognitionState.Review or RecognitionState.OcrFailed or RecognitionState.LocalDisputed,
                 5 => row.Validation is ValidationState.Conflict or ValidationState.DuplicateFile or ValidationState.DuplicateInvoice,
                 6 => row.Status == "读取或解析失败",
                 7 => row.Validation == ValidationState.Stale,
@@ -297,7 +318,8 @@ public partial class MainWindow : Window
         {
             await WithStore(store =>
             {
-                var batch = new Batch(store, new NativeRecognizer(pdf));
+                using var ocr = OpenOcr();
+                var batch = new Batch(store, new NativeRecognizer(pdf), ocr);
                 batch.CheckCurrent(job);
                 new ExcelExport(store).Save(job, dialog.FileName, () => batch.CheckCurrent(job));
                 return true;
@@ -314,7 +336,8 @@ public partial class MainWindow : Window
         {
             var plan = await WithStore(store =>
             {
-                new Batch(store, new NativeRecognizer(pdf)).CheckCurrent(job);
+                using var ocr = OpenOcr();
+                new Batch(store, new NativeRecognizer(pdf), ocr).CheckCurrent(job);
                 return new Renaming(store).Plan(job);
             });
             if (plan.Count == 0) { Notice("当前任务没有符合文件操作条件的发票。"); return; }
@@ -323,7 +346,8 @@ public partial class MainWindow : Window
             view.Status("正在执行重命名…");
             await WithStore(store =>
             {
-                new Batch(store, new NativeRecognizer(pdf)).CheckCurrent(job);
+                using var ocr = OpenOcr();
+                new Batch(store, new NativeRecognizer(pdf), ocr).CheckCurrent(job);
                 new Renaming(store).Execute(job, plan);
                 return true;
             });
@@ -352,7 +376,7 @@ public partial class MainWindow : Window
 
     private async void OnSettings(object sender, RoutedEventArgs e)
     {
-        var dialog = new SettingsDialog(preferences) { Owner = this };
+        var dialog = new SettingsDialog(preferences, pdf) { Owner = this };
         if (dialog.ShowDialog() != true) return;
         var chosen = dialog.Value;
         await Operation("正在保存设置…", async () =>
@@ -417,6 +441,7 @@ public partial class MainWindow : Window
             classic.Resume.Click += OnResume;
             classic.Revalidate.Click += OnTax;
             classic.Review.Click += OnReview;
+            classic.RetryOcr.Click += OnRetryOcr;
             classic.Export.Click += OnExport;
             classic.Rename.Click += OnRename;
             classic.Undo.Click += OnUndo;

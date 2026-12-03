@@ -1,0 +1,221 @@
+using System.Diagnostics;
+using System.Globalization;
+using System.Reflection;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+
+namespace Invoice.Core;
+
+public record LocalOcrSettings(
+    bool Enabled = true, string Server = "", string Model = "", string Projector = "",
+    string Python = "", string Detection = "", string Recognition = "",
+    string Variant = "medium", string PromptFile = "", string TemplateFile = "",
+    int Gpu = 0, int GpuLayers = 20, bool ProjectorOnGpu = false, int GpuMemoryMiB = 1900,
+    int Context = 4096, int Batch = 256, int UBatch = 128, int ImageTokens = 1024, int MaxEdge = 2560,
+    double Temperature = 0, double TopP = 1, int TopK = 40, int MaxTokens = 384,
+    int TimeoutSeconds = 180, bool RetryOom = true, int CpuThreads = 2, int DetectionSide = 2048,
+    double DetectionThreshold = .3, double BoxThreshold = .6, double Unclip = 1.5, double MinimumScore = .85,
+    int Rotate = 0, int CpuRecognitionBatch = 4, bool ReuseWorkers = true)
+{
+    public void Validate()
+    {
+        if (Variant is not ("medium" or "small") || Gpu is < 0 or > 15 || GpuLayers is < 1 or > 99 ||
+            Context is < 2048 or > 16384 || Batch is < 32 or > 2048 || UBatch is < 32 || UBatch > Batch ||
+            ImageTokens is < 1024 or > 8192 || MaxTokens is < 128 or > 2048 || ImageTokens + MaxTokens + 512 > Context ||
+            MaxEdge is < 1600 or > 4096 || TimeoutSeconds is < 10 or > 900 || CpuThreads is < 1 or > 32 ||
+            DetectionSide is < 960 or > 4096 || Rotate is not (0 or 90 or 180 or 270) || CpuRecognitionBatch is < 1 or > 8 ||
+            !(Temperature is >= 0 and <= 2 && TopP is > 0 and <= 1 && TopK is >= 1 and <= 1000 &&
+            MinimumScore is > 0 and <= 1 && DetectionThreshold is > 0 and <= 1 && BoxThreshold is > 0 and <= 1 &&
+            Unclip is >= 1 and <= 4 && GpuMemoryMiB is >= 256 and < 2048))
+            throw new InvalidDataException("OCR 高级参数超出支持范围，或上下文无法容纳图像、提示词和生成。");
+        foreach (var path in new[] { Server, Model, Projector, Python, Detection, Recognition, PromptFile, TemplateFile })
+            if (path is null || path.Length > 0 && (!Path.IsPathFullyQualified(path) || path.StartsWith(@"\\", StringComparison.Ordinal)))
+                throw new InvalidDataException("OCR 组件请使用完整本地路径。");
+    }
+
+    internal static string Real(double value) => value.ToString("R", CultureInfo.InvariantCulture);
+}
+
+public sealed class LocalInvoiceOcr(LocalOcrSettings settings, IOcrImageReader reader, string worker) : ILocalInvoiceOcr, IDisposable
+{
+    private LlamaOcr? llama;
+    private PaddleOcr? paddle;
+    private string? version;
+    private bool versionRead;
+    private string? prompt;
+    private string? gpuIssue, cpuIssue;
+    private int gpuFailures, cpuFailures;
+    private readonly List<FileStream> componentSnapshots = [];
+
+    public string? Version(CancellationToken token)
+    {
+        if (versionRead) return version;
+        if (!settings.Enabled) { versionRead = true; return null; }
+        try { settings.Validate(); }
+        catch (InvalidDataException e)
+        {
+            gpuIssue = cpuIssue = e.Message;
+            versionRead = true;
+            return null;
+        }
+
+        byte[]? gpuHash = Fingerprint(() =>
+        {
+            var runtime = Path.GetDirectoryName(settings.Server);
+            if (string.IsNullOrEmpty(runtime)) throw new FileNotFoundException("尚未配置 llama-server.exe。");
+            var files = new List<string> { settings.Server, settings.Model, settings.Projector };
+            files.AddRange(Directory.EnumerateFiles(runtime, "*.dll").Order(StringComparer.OrdinalIgnoreCase));
+            if (settings.TemplateFile.Length > 0) files.Add(settings.TemplateFile);
+            using var embedded = Assembly.GetExecutingAssembly().GetManifestResourceStream("Invoice.Core.Ocr.invoice-kie.txt")!;
+            prompt = settings.PromptFile.Length == 0 ? new StreamReader(embedded).ReadToEnd() : ReadPrompt(settings.PromptFile);
+            return files;
+        }, out gpuIssue);
+        byte[]? cpuHash = Fingerprint(() =>
+        {
+            var files = new List<string> { settings.Python, worker };
+            foreach (var folder in new[] { settings.Detection, settings.Recognition })
+            {
+                if (!Directory.Exists(folder)) throw new FileNotFoundException("找不到 PP-OCRv6 模型目录。", folder);
+                files.Add(Path.Combine(folder, "inference.onnx"));
+                files.Add(Path.Combine(folder, "inference.yml"));
+                files.AddRange(Directory.EnumerateFiles(folder).Where(path => Path.GetExtension(path) is ".txt" or ".yaml" or ".dict" or ".onnx_data")
+                    .Order(StringComparer.OrdinalIgnoreCase));
+            }
+            if (File.Exists(settings.Python))
+            {
+                var pythonRoot = Path.GetDirectoryName(Path.GetDirectoryName(settings.Python))!;
+                var packages = Path.Combine(pythonRoot, "Lib", "site-packages");
+                if (!Directory.Exists(packages))
+                    throw new FileNotFoundException("请配置安装受支持 PP-OCR 组件的独立 Python 虚拟环境。");
+                files.AddRange(Directory.EnumerateFiles(packages, "RECORD", SearchOption.AllDirectories).Order(StringComparer.OrdinalIgnoreCase));
+                foreach (var package in new[] { "paddleocr-3.7.0.dist-info", "paddlex-3.7.0.dist-info", "onnxruntime-1.26.0.dist-info" })
+                    files.Add(Path.Combine(packages, package, "METADATA"));
+            }
+            return files;
+        }, out cpuIssue);
+        if (gpuHash is not null && cpuHash is not null)
+        {
+            using var fingerprint = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            fingerprint.AppendData(JsonSerializer.SerializeToUtf8Bytes(settings));
+            fingerprint.AppendData(gpuHash);
+            fingerprint.AppendData(cpuHash);
+            fingerprint.AppendData(Encoding.UTF8.GetBytes(prompt!));
+            version = "local-ocr-1/" + Convert.ToHexString(fingerprint.GetHashAndReset());
+        }
+        versionRead = true;
+        return version;
+
+        byte[]? Fingerprint(Func<List<string>> components, out string? issue)
+        {
+            issue = null;
+            var opened = new List<FileStream>();
+            try
+            {
+                using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+                var buffer = new byte[128 * 1024];
+                foreach (var path in components())
+                {
+                    token.ThrowIfCancellationRequested();
+                    if (!File.Exists(path)) throw new FileNotFoundException("缺少 OCR 组件：" + path, path);
+                    // Share reads with the workers while keeping the hashed files stable for this batch.
+                    var stream = File.OpenRead(path);
+                    opened.Add(stream);
+                    using var fileHash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+                    int read;
+                    while ((read = stream.Read(buffer)) != 0)
+                    {
+                        token.ThrowIfCancellationRequested();
+                        fileHash.AppendData(buffer, 0, read);
+                    }
+                    hash.AppendData(fileHash.GetHashAndReset());
+                }
+                componentSnapshots.AddRange(opened);
+                opened.Clear();
+                return hash.GetHashAndReset();
+            }
+            catch (Exception e) when (e is IOException or InvalidDataException or UnauthorizedAccessException or ArgumentException)
+            {
+                issue = e.Message;
+                return null;
+            }
+            finally
+            {
+                foreach (var stream in opened) stream.Dispose();
+            }
+        }
+    }
+
+    public Recognition Recognize(byte[] snapshot, bool pdf, Recognition? native, string version, CancellationToken token)
+    {
+        OcrPage page;
+        try { page = reader.Read(snapshot, pdf, Math.Clamp(settings.MaxEdge, 1600, 4096), token); }
+        catch (MultipleOcrPagesException e) { return Blocked(RecognitionState.LocalDisputed, Cardinality.Multiple, e.Message); }
+        catch (Exception e) when (e is IOException or InvalidDataException or ArgumentException or NotSupportedException or
+            FormatException or InvalidOperationException or System.Runtime.InteropServices.COMException)
+        {
+            return Blocked(RecognitionState.Error, Cardinality.Unknown, "无法准备单页 OCR 输入：" + e.Message);
+        }
+        if (!settings.Enabled)
+            return Blocked(RecognitionState.NeedsOcr, native?.Cardinality ?? Cardinality.Unknown, "本地 OCR 已关闭。");
+
+        Version(token);
+        if (gpuIssue is not null && cpuIssue is not null)
+            return Blocked(RecognitionState.OcrUnavailable, native?.Cardinality ?? Cardinality.Unknown,
+                $"Xiaomi-OCR-0：{gpuIssue} PP-OCRv6：{cpuIssue}");
+        // Both receive only the same prepared image. Native evidence enters after both finish.
+        var gpu = gpuIssue is not null || gpuFailures >= 2
+            ? Task.FromResult(OcrProcess.Failed("Xiaomi-OCR-0", "CUDA 未运行", gpuIssue ?? "本批次连续两次运行失败，请检查后重试。"))
+            : Timed(() => (llama ??= new(settings, prompt!)).Read(page, token));
+        var cpu = cpuIssue is not null || cpuFailures >= 2
+            ? Task.FromResult(OcrProcess.Failed("PP-OCRv6", "CPU 未运行", cpuIssue ?? "本批次连续两次运行失败，请检查后重试。"))
+            : Timed(() => (paddle ??= new(settings, worker)).Read(page, token));
+        try { Task.WhenAll(gpu, cpu).GetAwaiter().GetResult(); }
+        finally { if (!settings.ReuseWorkers) ReleaseWorkers(); }
+        token.ThrowIfCancellationRequested();
+        gpuFailures = gpu.Result.Failed ? gpuFailures + 1 : 0;
+        cpuFailures = cpu.Result.Failed ? cpuFailures + 1 : 0;
+        var result = OcrFields.Compare(version, page, native, gpu.Result, cpu.Result);
+        return gpuIssue is not null || cpuIssue is not null ? result with { State = RecognitionState.OcrUnavailable } : result;
+
+        Recognition Blocked(RecognitionState state, Cardinality cardinality, string issue) =>
+            new(state, "本地 OCR", version, cardinality, native?.Fields ?? new(), [], [issue],
+                cardinality == Cardinality.Multiple ? ConfirmedFields.None : native?.Confirmed ?? ConfirmedFields.None,
+                new(null, null, null, [issue], native));
+    }
+
+    private static string ReadPrompt(string path)
+    {
+        if (new FileInfo(path).Length > 16 * 1024) throw new InvalidDataException("KIE 提示词超过 16 KiB。");
+        var text = File.ReadAllText(path);
+        return string.IsNullOrWhiteSpace(text) ? throw new InvalidDataException("KIE 提示词为空。") : text;
+    }
+
+    private static async Task<OcrReading> Timed(Func<Task<OcrReading>> recognize)
+    {
+        var clock = Stopwatch.StartNew();
+        var reading = await recognize().ConfigureAwait(false);
+        return reading with { ElapsedMs = clock.ElapsedMilliseconds };
+    }
+
+    public void Dispose()
+    {
+        try { ReleaseWorkers(); }
+        finally
+        {
+            foreach (var stream in componentSnapshots) stream.Dispose();
+            componentSnapshots.Clear();
+        }
+    }
+
+    private void ReleaseWorkers()
+    {
+        try { llama?.Dispose(); }
+        finally
+        {
+            llama = null;
+            try { paddle?.Dispose(); }
+            finally { paddle = null; }
+        }
+    }
+}

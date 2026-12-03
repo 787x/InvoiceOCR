@@ -56,7 +56,7 @@ public sealed class ExcelExport(Store store)
                         {
                             ValidationState.TaxMismatch => "税号异常",
                             ValidationState.DuplicateFile or ValidationState.DuplicateInvoice or ValidationState.Conflict => "重复发票",
-                            _ when row.Automatic?.State == RecognitionState.NeedsOcr && row.Review is null => "待 OCR",
+                            _ when row.Automatic?.State is RecognitionState.NeedsOcr or RecognitionState.OcrUnavailable && row.Review is null => "待 OCR",
                             _ => "识别异常"
                         };
                         var sheet = exceptions[category];

@@ -5,6 +5,7 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
   <ItemGroup>
+    <EmbeddedResource Include="Ocr/invoice-kie.txt" />
     <InternalsVisibleTo Include="Invoice.Tests" />
     <PackageReference Include="bblanchon.PDFium.Win32" Version="157.0.8100" />
     <PackageReference Include="ClosedXML" Version="0.105.0" />

@@ -5,13 +5,13 @@ namespace Invoice.Core;
 public record BatchProgress(int Processed, int Total, string Message);
 public record BatchResult(Job Job, IReadOnlyList<string> Warnings);
 
-public sealed class Batch(Store store, IInvoiceRecognizer recognizer)
+public sealed class Batch(Store store, IInvoiceRecognizer recognizer, ILocalInvoiceOcr? ocr = null)
 {
     private static readonly HashSet<string> Extensions = new(StringComparer.OrdinalIgnoreCase)
         { ".pdf", ".jpg", ".jpeg", ".png", ".tif", ".tiff", ".webp" };
     public const long MaxFileBytes = 128 * 1024 * 1024;
 
-    public BatchResult Run(Job job, IProgress<BatchProgress>? progress, CancellationToken token)
+    public BatchResult Run(Job job, IProgress<BatchProgress>? progress, CancellationToken token, long? forceOcrRow = null)
     {
         job = store.GetJob(job.Id) with { Finished = false };
         store.BeginScan(job);
@@ -48,7 +48,9 @@ public sealed class Batch(Store store, IInvoiceRecognizer recognizer)
                     progress?.Report(new(++processed, paths.Count, row.Name));
                     continue;
                 }
-                store.SaveRow(Process(row, token) with { Validation = ValidationState.Pending, ReadAt = DateTimeOffset.Now });
+                var processedRow = Process(row, row.Id == forceOcrRow, () =>
+                    progress?.Report(new(processed, paths.Count, $"本地 OCR 识别中 · {row.Name}")), token);
+                store.SaveRow(processedRow with { ReadAt = DateTimeOffset.Now });
                 progress?.Report(new(++processed, paths.Count, row.Name));
             }
             store.Atomic(() =>
@@ -117,7 +119,7 @@ public sealed class Batch(Store store, IInvoiceRecognizer recognizer)
         }
     }
 
-    private InvoiceRow Process(InvoiceRow row, CancellationToken token)
+    private InvoiceRow Process(InvoiceRow row, bool force, Action onOcr, CancellationToken token)
     {
         try
         {
@@ -126,24 +128,53 @@ public sealed class Batch(Store store, IInvoiceRecognizer recognizer)
             bool pdf = string.Equals(Path.GetExtension(row.CurrentPath), ".pdf", StringComparison.OrdinalIgnoreCase);
             var version = pdf ? recognizer.Version : "image-1";
             bool same = hash == row.Hash;
-            if (same && row.Automatic?.Version == version)
-                return row;
-            var result = store.Cache(hash, version);
-            if (result is null)
+            var native = same && row.Automatic?.Version == version ? row.Automatic : store.Cache(hash, version);
+            if (native is null)
             {
-                result = pdf ? recognizer.Recognize(bytes, token) :
+                native = pdf ? recognizer.Recognize(bytes, token) :
                     new(RecognitionState.NeedsOcr, "图片", version, Cardinality.Unknown, new(), [], ["图片需 OCR 或人工录入。"]);
-                store.SaveCache(hash, result);
+                store.SaveCache(hash, native);
+            }
+            bool forced = force || same && row.Automatic?.ForcedOcr == true;
+            var result = native;
+            if (ocr is not null && native.Cardinality != Cardinality.Multiple && native.State != RecognitionState.Error &&
+                (forced || native.State != RecognitionState.Native))
+            {
+                string? local = OcrVersion(version, token);
+                string unavailable = "local-ocr-unavailable/" + version;
+                // Forced native re-reads remain separate from ordinary native and fallback cache entries.
+                if (forced && local is not null) local += "/forced";
+                Recognition? cached = null;
+                if (!force && local is not null)
+                    cached = same && row.Automatic?.Version == local &&
+                        row.Automatic.State is RecognitionState.LocalConsensus or RecognitionState.LocalDisputed
+                        ? row.Automatic : store.Cache(hash, local);
+                if (cached is null)
+                {
+                    onOcr();
+                    result = ocr.Recognize(bytes, pdf, pdf ? native : null, local ?? unavailable, token);
+                }
+                else result = cached;
+                token.ThrowIfCancellationRequested();
+                if (HashFile(row.CurrentPath, token) != hash)
+                    return row with { Validation = ValidationState.Stale, Message = "OCR 期间文件内容已变化，请重新读取。" };
+                result = result with { ForcedOcr = forced };
+                if (cached is null && local is not null && result.Version == local &&
+                    result.State is RecognitionState.LocalConsensus or RecognitionState.LocalDisputed)
+                    store.SaveCache(hash, result);
             }
             var review = same ? row.Review : row.Automatic is null ? null : store.ReviewFor(row.Id, hash);
-            return row with { Hash = hash, Automatic = result, Review = review };
+            return row with { Hash = hash, Automatic = result, Review = review, Validation = ValidationState.Pending };
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            return row with { Hash = null, Review = null,
+            return row with { Hash = null, Review = null, Validation = ValidationState.Pending,
                 Automatic = new(RecognitionState.Error, "文件读取", "", Cardinality.Unknown, new(), [], [ex.Message]) };
         }
     }
+
+    private string? OcrVersion(string sourceVersion, CancellationToken token) =>
+        ocr?.Version(token) is { } current ? current + "/" + sourceVersion : null;
 
     public Job Revalidate(Job job, string target)
     {
@@ -202,8 +233,14 @@ public sealed class Batch(Store store, IInvoiceRecognizer recognizer)
         foreach (var row in all.Where(r => !r.RecoveryProtected && r.Hash is not null && r.Validation != ValidationState.Stale &&
             r.Move != MoveState.Pending))
         {
-            if (Path.GetExtension(row.CurrentPath).Equals(".pdf", StringComparison.OrdinalIgnoreCase) &&
-                row.Automatic?.Version != recognizer.Version)
+            bool pdf = Path.GetExtension(row.CurrentPath).Equals(".pdf", StringComparison.OrdinalIgnoreCase);
+            string sourceVersion = pdf ? recognizer.Version : "image-1";
+            var automatic = row.Automatic;
+            bool outdatedNative = automatic?.Local is null && pdf && automatic?.Version != sourceVersion;
+            bool outdatedOcr = row.Review is null && automatic?.State == RecognitionState.LocalConsensus &&
+                (OcrVersion(sourceVersion, CancellationToken.None) is not { } version ||
+                    automatic.Version != (automatic.ForcedOcr ? version + "/forced" : version));
+            if (outdatedNative || outdatedOcr)
             {
                 changed.Add((row, "解析规则已更新，请恢复任务重新读取。"));
                 continue;
@@ -263,9 +300,18 @@ public sealed class Batch(Store store, IInvoiceRecognizer recognizer)
         return bytes;
     }
 
-    internal static string HashFile(string path)
+    internal static string HashFile(string path, CancellationToken token = default)
     {
         using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
-        return Convert.ToHexString(SHA256.HashData(stream));
+        if (!token.CanBeCanceled) return Convert.ToHexString(SHA256.HashData(stream));
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        var buffer = new byte[128 * 1024];
+        int read;
+        while ((read = stream.Read(buffer)) != 0)
+        {
+            token.ThrowIfCancellationRequested();
+            hash.AppendData(buffer, 0, read);
+        }
+        return Convert.ToHexString(hash.GetHashAndReset());
     }
 }

@@ -1,0 +1,84 @@
+import base64
+import importlib.metadata
+import json
+import os
+from pathlib import Path
+import sys
+
+# Reserve stdout for the parent protocol, including when native dependencies log.
+reply = os.fdopen(os.dup(sys.stdout.fileno()), "w", encoding="utf-8", newline="\n")
+os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
+os.environ["CUDA_VISIBLE_DEVICES"] = "-1"
+os.environ["PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK"] = "True"
+os.environ["HF_HUB_OFFLINE"] = "1"
+
+
+def offline(event, _):
+    if event in ("socket.connect", "socket.getaddrinfo"):
+        raise OSError("The local OCR worker has no outbound network access")
+
+
+sys.addaudithook(offline)
+
+
+def send(message):
+    reply.write(json.dumps(message, ensure_ascii=False, allow_nan=False) + "\n")
+    reply.flush()
+
+
+def fail(exc):
+    print(str(exc)[:1500], file=sys.stderr, flush=True)
+    send({"error": (type(exc).__name__ + ": " + str(exc))[:1500]})
+
+
+def main():
+    det, rec, det_name, rec_name, threads, side, threshold, box_threshold, unclip, batch = sys.argv[1:]
+    for package, version in (("paddleocr", "3.7.0"), ("paddlex", "3.7.0"), ("onnxruntime", "1.26.0")):
+        if importlib.metadata.version(package) != version:
+            raise ValueError(f"{package}=={version} is required")
+    for directory in (det, rec):
+        if not all((Path(directory) / name).is_file() for name in ("inference.onnx", "inference.yml")):
+            raise FileNotFoundError("Local ONNX weights and inference.yml are required")
+
+    import cv2
+    import numpy as np
+    import psutil
+    from paddleocr import PaddleOCR
+
+    cv2.setNumThreads(int(threads))
+    ocr = PaddleOCR(
+        device="cpu", engine="onnxruntime",
+        engine_config={"providers": ["CPUExecutionProvider"], "intra_op_num_threads": int(threads),
+                       "inter_op_num_threads": 1},
+        text_detection_model_name=det_name, text_detection_model_dir=det,
+        text_recognition_model_name=rec_name, text_recognition_model_dir=rec,
+        use_doc_orientation_classify=False, use_doc_unwarping=False, use_textline_orientation=False,
+        text_det_limit_side_len=int(side), text_det_limit_type="max", text_det_thresh=float(threshold),
+        text_det_box_thresh=float(box_threshold), text_det_unclip_ratio=float(unclip), text_rec_score_thresh=0,
+        text_recognition_batch_size=int(batch),
+    )
+    send({"ready": "CPUExecutionProvider"})
+    for line in sys.stdin.buffer:
+        try:
+            image = cv2.imdecode(np.frombuffer(base64.b64decode(line.strip(), validate=True),
+                                                dtype=np.uint8), cv2.IMREAD_COLOR)
+            if image is None:
+                raise ValueError("PNG decode failed")
+            result, = ocr.predict(image)
+            texts, scores, polygons = result["rec_texts"], result["rec_scores"], result["rec_polys"]
+            if len(texts) > 1024 or not len(texts) == len(scores) == len(polygons):
+                raise ValueError("Unexpected OCR result size")
+            send({"peakWorkingSetBytes": getattr(psutil.Process().memory_info(), "peak_wset", None),
+                  "blocks": [{"Text": text, "Score": float(score),
+                              "Polygon": [{"X": int(x), "Y": int(y)} for x, y in polygon]}
+                             for text, score, polygon in zip(texts, scores, polygons)]})
+        except Exception as exc:
+            fail(exc)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as exc:
+        fail(exc)
+        sys.exit(1)

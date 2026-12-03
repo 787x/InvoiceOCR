@@ -1,0 +1,292 @@
+using System.Text.Json;
+using System.Text.RegularExpressions;
+
+namespace Invoice.Core;
+
+public record OcrPage(byte[] Png, int Width, int Height, int SourceWidth, int SourceHeight, int Orientation, int Page = 1, int ExtraRotation = 0, PageBounds? PdfBounds = null, int PdfRotation = 0);
+public record OcrGeometry(int Page, int Width, int Height, int SourceWidth, int SourceHeight, int Orientation, int ExtraRotation, PageBounds? PdfBounds, int PdfRotation);
+public record OcrPoint(int X, int Y);
+public record OcrBlock(string Text, double Score, OcrPoint[] Polygon);
+public record OcrFieldEvidence(string Field, string Raw, int[] Blocks);
+public record OcrReading(string Engine, string Device, Fields Fields, Cardinality Cardinality, string Raw,
+    string[] Issues, OcrBlock[] Blocks, OcrFieldEvidence[] Evidence, bool Failed = false, long? ElapsedMs = null,
+    long? PeakWorkingSetBytes = null);
+public record LocalOcrDetails(OcrGeometry? Image, OcrReading? Xiaomi, OcrReading? Paddle, string[] Differences,
+    Recognition? Native);
+
+public interface IOcrImageReader
+{
+    OcrPage Read(byte[] snapshot, bool pdf, int maxEdge, CancellationToken token);
+}
+
+public interface ILocalInvoiceOcr
+{
+    string? Version(CancellationToken token);
+    Recognition Recognize(byte[] snapshot, bool pdf, Recognition? native, string version, CancellationToken token);
+}
+
+public sealed class MultipleOcrPagesException() : IOException("检测到多页，需单独处理整份文件。");
+
+public static partial class OcrFields
+{
+    private const string ElectronicTitle = @"电子发票\((?:普通发票|增值税专用发票|专用发票)\)";
+    private const string TraditionalTitle = @"增值税(?:电子)?(?:普通|专用)发票";
+    private const string InvoiceTitle = ElectronicTitle + "|" + TraditionalTitle;
+    private const string AmountValue = @"[-−¥￥]?[¥￥-]?[0-9][0-9,.]*";
+    private const string TaxLabel = @"(?:统一社会信用代码(?:/纳税人识别号)?|纳税人识别号|税号):?";
+    private const ConfirmedFields All = ConfirmedFields.Identity | ConfirmedFields.Date | ConfirmedFields.Amount | ConfirmedFields.BuyerTaxId;
+    private static readonly string[] Keys = ["InvoiceNumber", "InvoiceDate", "TotalAmount", "BuyerTaxId", "Type", "InvoiceCount",
+        "Code", "BuyerName", "SellerTaxId", "NetAmount", "TaxAmount", "UpperTotal"];
+    private static readonly string[] RequiredKeys = Keys[..6];
+    internal static readonly object Schema = new
+    {
+        type = "object",
+        properties = Keys.ToDictionary(key => key, _ => new { type = new[] { "string", "null" } }),
+        required = RequiredKeys,
+        additionalProperties = false
+    };
+
+    public static OcrReading Xiaomi(string raw, string device, bool completed)
+    {
+        OcrReading Failed(string reason) => new("Xiaomi-OCR-0", device, new(), Cardinality.Unknown, raw, [reason], [], [], true);
+        if (!completed) return Failed("生成未正常结束（可能达到 token 上限）。");
+        try
+        {
+            string json = raw.Trim();
+            // Some compatible templates emit an empty thinking delimiter even with thinking disabled.
+            if (Regex.Match(json, @"\A<think>\s*</think>\s*") is { Success: true } wrapper)
+                json = json[wrapper.Length..];
+            if (json.StartsWith("```json\n", StringComparison.OrdinalIgnoreCase) && json.EndsWith("```", StringComparison.Ordinal))
+                json = json[8..^3].Trim();
+            using var parsed = JsonDocument.Parse(json, new() { MaxDepth = 4 });
+            var values = new Dictionary<string, string?>(StringComparer.Ordinal);
+            foreach (var p in parsed.RootElement.EnumerateObject())
+                if (!Keys.Contains(p.Name) || p.Value.ValueKind is not (JsonValueKind.String or JsonValueKind.Null) ||
+                    !values.TryAdd(p.Name, p.Value.GetString()))
+                    return Failed("结构化结果含未定义字段、重复字段或无效类型。");
+            var issues = new List<string>();
+            if (!RequiredKeys.All(values.ContainsKey))
+                issues.Add("结构化结果缺少必要键。");
+            string? Read(string name) => values.GetValueOrDefault(name);
+            var fields = Parse(Read, issues);
+            var count = Read("InvoiceCount") switch
+            {
+                "1" => Cardinality.Single,
+                "2+" => Cardinality.Multiple,
+                _ => Cardinality.Unknown
+            };
+            return new("Xiaomi-OCR-0", device, fields, count, raw, [.. issues], [],
+                values.Where(p => p.Value is not null).Select(p => new OcrFieldEvidence(p.Key, p.Value!, [])).ToArray());
+        }
+        catch (Exception e) when (e is JsonException or InvalidOperationException) { return Failed("模型输出不是有效的 KIE JSON 对象。"); }
+    }
+
+    public static OcrReading Paddle(OcrBlock[] blocks, string raw, double minScore)
+    {
+        var boxes = blocks.Select((b, i) => new Box(i, Normalize.Compact(b.Text), b.Score,
+            b.Polygon.Min(p => p.X), b.Polygon.Max(p => p.X), b.Polygon.Min(p => p.Y), b.Polygon.Max(p => p.Y))).ToArray();
+        var issues = new List<string>();
+        var evidence = new List<OcrFieldEvidence>();
+        var values = new Dictionary<string, string?>();
+        var titles = Hits(InvoiceTitle);
+        var number = Hits("发票号码:?");
+        var dates = Hits("开票日期:?");
+        var total = Hits("价税合计(?:\\(大写\\))?:?");
+        var small = Hits("\\(小写\\):?");
+        var tax = Hits(TaxLabel);
+        var buyer = Hits(@"\A(?:购买(?:方(?:信息)?)?|购方):?\z|\A购买方信息:");
+        var seller = Hits(@"\A(?:销售(?:方(?:信息)?)?|销方):?\z|\A销售方信息:");
+        var cardinality = titles.Length > 1 || number.Length > 1
+            ? Cardinality.Multiple
+            : titles.Length == 1 && number.Length == 1 && total.Length == 1 && small.Length == 1 &&
+              dates.Length == 1 && titles[0].Box.Y < total[0].Box.Y && number[0].Box.Y < total[0].Box.Y &&
+              dates[0].Box.Y < total[0].Box.Y ? Cardinality.Single : Cardinality.Unknown;
+        if (titles is [var title]) Add("Type", title.Match.Value, title.Box);
+        Read("InvoiceNumber", number, "[0-9]{8}|[0-9]{20}");
+        Read("InvoiceDate", dates, @"[0-9]{4}(?:[-./][0-9]{1,2}[-./][0-9]{1,2}|年[0-9]{1,2}月[0-9]{1,2}日)");
+        Read("Code", Hits("发票代码:?"), "[0-9]{10}|[0-9]{12}");
+        if (total is [var sum] && small is [var lower] && SameRow(sum.Box, lower.Box) &&
+            (sum.Box.Id == lower.Box.Id ? sum.Match.Index < lower.Match.Index : sum.Box.X < lower.Box.X))
+        {
+            Read("TotalAmount", [lower], AmountValue, sum.Box);
+            Read("UpperTotal", Hits(@"价税合计\(大写\):?"), @"[负零壹贰叁肆伍陆柒捌玖拾佰仟万亿兆圆元角分整正]+",
+                before: lower);
+        }
+        if (buyer is [var buy] && seller is [var sell] && tax.Length == 2 && buy.Box.Id != sell.Box.Id &&
+            buy.Box.Score >= minScore && sell.Box.Score >= minScore)
+        {
+            var ordered = tax.OrderBy(t => t.Box.X).ToArray();
+            var a = ordered[0].Box;
+            var b = ordered[1].Box;
+            int unit = Math.Max(a.Height, b.Height);
+            if (b.X - a.X > 4 * unit && SameRow(a, b) && SameRow(buy.Box, sell.Box) &&
+                Near(buy.Box, a, unit) && Near(sell.Box, b, unit))
+            {
+                Read("BuyerTaxId", [ordered[0]], "[A-Za-z0-9]{1,40}", buy.Box, boundary: b.X);
+                Read("SellerTaxId", [ordered[1]], "[A-Za-z0-9]{1,40}", sell.Box);
+            }
+            else if (tax.OrderBy(t => t.Box.Y).ToArray() is [var upper, var bottom] &&
+                buy.Box.Bottom <= upper.Box.Bottom && upper.Box.Bottom < sell.Box.Y && sell.Box.Bottom <= bottom.Box.Bottom &&
+                bottom.Box.Y < (total.Length == 1 ? total[0].Box.Y : 0) &&
+                upper.Box.Y - buy.Box.Bottom <= 8 * unit && bottom.Box.Y - sell.Box.Bottom <= 8 * unit)
+            {
+                Read("BuyerTaxId", [upper], "[A-Za-z0-9]{1,40}", buy.Box);
+                Read("SellerTaxId", [bottom], "[A-Za-z0-9]{1,40}", sell.Box);
+            }
+        }
+
+        if (total is [var summaryBelow])
+        {
+            var rows = Hits(@"(?:^|(?<=:))合计:?").Where(h => h.Box.Bottom < summaryBelow.Box.Y &&
+                summaryBelow.Box.Y - h.Box.Bottom < 5 * h.Box.Height).ToArray();
+            if (rows is [var row])
+            {
+                var own = row.Box.Text[(row.Match.Index + row.Match.Length)..];
+                var tokens = Regex.Matches(own, @"[-−]?[¥￥]-?[0-9][0-9,.]*").Select(m => (Box: row.Box, Value: m.Value))
+                    .Concat(boxes.Where(b => b.X >= row.Box.Right && SameRow(b, row.Box) &&
+                        Regex.IsMatch(b.Text, @"\A[-−]?[¥￥]-?[0-9][0-9,.]*\z")).OrderBy(b => b.X).Select(b => (Box: b, Value: b.Text))).ToArray();
+                if (tokens is [var net, var levy])
+                {
+                    Add("NetAmount", net.Value, row.Box, net.Box);
+                    Add("TaxAmount", levy.Value, row.Box, levy.Box);
+                }
+            }
+        }
+
+        var fields = Parse(name => values.GetValueOrDefault(name), issues);
+        return new("PP-OCRv6", "CPU / ONNX Runtime", fields, cardinality, raw, [.. issues], blocks, [.. evidence]);
+
+        (Box Box, Match Match)[] Hits(string pattern) => boxes.SelectMany(b =>
+            Regex.Matches(b.Text, pattern).Select(m => (b, m))).ToArray();
+
+        void Read(string field, (Box Box, Match Match)[] labels, string pattern, Box? extra = null,
+            int boundary = int.MaxValue, (Box Box, Match Match)? before = null)
+        {
+            if (labels.Length != 1) return;
+            var (label, hit) = labels[0];
+            if (label.Right > boundary) return;
+            int start = hit.Index + hit.Length;
+            var suffix = label.Text[start..(before is { } end && end.Box.Id == label.Id && end.Match.Index >= start
+                ? end.Match.Index : label.Text.Length)];
+            string fullPattern = $@"\A(?:{pattern})\z";
+            Box[] anchors = extra is null ? [label] : [label, extra];
+            if (Regex.IsMatch(suffix, fullPattern))
+            {
+                Add(field, suffix, anchors);
+                return;
+            }
+            if (suffix.Length != 0) return;
+            var candidates = boxes.Where(b => b.X >= label.Right && b.Right <= boundary &&
+                (before is null || b.Right <= before.Value.Box.X) && SameRow(b, label) &&
+                b.X - label.Right <= 7 * label.Height).OrderBy(b => b.X).ToArray();
+            if (candidates is [var first, ..] && Regex.IsMatch(first.Text, fullPattern))
+            {
+                if (candidates.Skip(1).Any(b => Regex.IsMatch(b.Text, fullPattern) ||
+                    b.X - first.Right < first.Height && Regex.IsMatch(b.Text, "^[A-Za-z0-9.,-]+$")))
+                    issues.Add($"{field} 的同一行存在多个候选或断开的值。");
+                else Add(field, first.Text, [.. anchors, first]);
+            }
+        }
+        void Add(string field, string value, params Box[] sources)
+        {
+            evidence.Add(new(field, value, sources.Select(b => b.Id).Distinct().ToArray()));
+            if (sources.All(b => b.Score >= minScore)) values[field] = value;
+            else issues.Add($"{field} 的文字置信度低于阈值。");
+        }
+    }
+
+    private record Box(int Id, string Text, double Score, int X, int Right, int Y, int Bottom)
+    {
+        public int Height => Math.Max(1, Bottom - Y);
+    }
+
+    private static bool SameRow(Box a, Box b) => Math.Min(a.Bottom, b.Bottom) - Math.Max(a.Y, b.Y) >= Math.Min(a.Height, b.Height) / 2d;
+    private static bool Near(Box marker, Box label, int unit) => marker.Right >= label.X - 8 * unit &&
+        marker.X < label.X + 2 * unit && marker.Y <= label.Bottom && marker.Bottom >= label.Y - 8 * unit;
+
+    private static Fields Parse(Func<string, string?> read, List<string> issues)
+    {
+        T? Value<T>(string field, Func<string?, T?> normalize)
+        {
+            var raw = read(field);
+            if (string.IsNullOrWhiteSpace(raw)) return default;
+            var result = normalize(raw);
+            if (result is null) issues.Add($"{field} 的值无效。");
+            return result;
+        }
+        return new(Value<string>("InvoiceNumber", Normalize.Number), Value<DateOnly?>("InvoiceDate", Normalize.Date),
+            Value<decimal?>("TotalAmount", Normalize.Amount), Value<string>("BuyerTaxId", Normalize.TaxId),
+            Value<string>("Type", t => Regex.Match(Normalize.Compact(t), $@"\A(?:{InvoiceTitle})\z") is { Success: true } match ? match.Value : null),
+            Value<string>("Code", s => Normalize.Compact(s) is var code && code.Length is 10 or 12 && code.All(char.IsAsciiDigit) ? code : null),
+            read("BuyerName")?.Trim(), Value<string>("SellerTaxId", Normalize.TaxId),
+            Value<decimal?>("NetAmount", Normalize.Amount), Value<decimal?>("TaxAmount", Normalize.Amount),
+            Value<string>("UpperTotal", s => ChineseAmount.TryRead(Normalize.Compact(s), out _) ? Normalize.Compact(s) : null));
+    }
+
+    public static Recognition Compare(string version, OcrPage page, Recognition? native, OcrReading xiaomi, OcrReading paddle)
+    {
+        var a = xiaomi.Fields;
+        var b = paddle.Fields;
+        var n = native?.Fields;
+        var reasons = new List<string>();
+        var matches = ConfirmedFields.None;
+        bool multiple = paddle.Cardinality == Cardinality.Multiple;
+        if (xiaomi.Cardinality != Cardinality.Single || paddle.Cardinality != Cardinality.Single)
+            reasons.Add("双引擎未能确认整个输入仅对应一张发票。");
+        if (a.Type is null || a.Type != b.Type ||
+            (a.InvoiceNumber?.Length == 20) != (a.Type?.StartsWith("电子发票(", StringComparison.Ordinal) == true))
+            reasons.Add("无法确认一致且适用的发票类型。");
+        string? code = a.Code == b.Code ? a.Code : null;
+        bool identity = InvoiceRules.Identity(a) is not null && InvoiceRules.Identity(a) == InvoiceRules.Identity(b);
+        if (!identity && a.InvoiceNumber == b.InvoiceNumber && a.InvoiceNumber is not null)
+            reasons.Add("无法确认一致且有效的发票标识（传统票需要发票代码）。");
+        var common = new Fields(
+            Match("发票号码", identity ? ConfirmedFields.Identity : ConfirmedFields.None, a.InvoiceNumber, b.InvoiceNumber, n?.InvoiceNumber),
+            Match<DateOnly?>("开票日期", ConfirmedFields.Date, a.InvoiceDate, b.InvoiceDate, n?.InvoiceDate),
+            Match<decimal?>("价税合计", ConfirmedFields.Amount, a.TotalAmount, b.TotalAmount, n?.TotalAmount),
+            Match("购买方税号", ConfirmedFields.BuyerTaxId, a.BuyerTaxId, b.BuyerTaxId, n?.BuyerTaxId),
+            a.Type == b.Type ? a.Type : null, code,
+            Normalize.Compact(a.BuyerName) == Normalize.Compact(b.BuyerName) ? a.BuyerName : null,
+            Auxiliary("销售方税号", a.SellerTaxId, b.SellerTaxId),
+            Auxiliary<decimal?>("不含税金额", a.NetAmount, b.NetAmount, n?.NetAmount),
+            Auxiliary<decimal?>("税额", a.TaxAmount, b.TaxAmount, n?.TaxAmount),
+            a.UpperTotal ?? b.UpperTotal);
+        if (common.BuyerTaxId is not null && !common.BuyerTaxId.Any(char.IsAsciiDigit))
+            reasons.Add("购买方税号没有数字，无法确认实际税号。");
+        if (common.BuyerTaxId is not null && common.BuyerTaxId == common.SellerTaxId)
+            reasons.Add("购销方税号相同，无法独立确认购买方字段归属。");
+        if (ChineseAmount.TryRead(a.UpperTotal, out var upperA) && ChineseAmount.TryRead(b.UpperTotal, out var upperB) && upperA != upperB)
+            reasons.Add("两个模型的价税合计大写金额不一致。");
+        if (native?.Reasons.Any(r => r.Contains("不等于价税合计") || r.Contains("大小写金额不一致") || r.Contains("大写金额与小写金额不一致")) == true)
+            reasons.Add("原生解析存在未解决的金额矛盾。");
+        foreach (var f in new[] { a, b, common, common with { UpperTotal = n?.UpperTotal } })
+            if (InvoiceRules.AmountProblem(f) is { } issue && !reasons.Contains(issue)) reasons.Add(issue);
+        var differences = reasons.ToArray();
+        reasons.AddRange(xiaomi.Issues.Select(i => $"{xiaomi.Engine}：{i}"));
+        reasons.AddRange(paddle.Issues.Select(i => $"{paddle.Engine}：{i}"));
+        bool failed = xiaomi.Failed || paddle.Failed;
+        bool agreed = !failed && reasons.Count == 0 && matches == All;
+        return new(failed ? RecognitionState.OcrFailed : agreed ? RecognitionState.LocalConsensus : RecognitionState.LocalDisputed,
+            "双本地 OCR", version, multiple ? Cardinality.Multiple :
+            xiaomi.Cardinality == Cardinality.Single && paddle.Cardinality == Cardinality.Single ? Cardinality.Single : Cardinality.Unknown,
+            common, [], [.. reasons], failed || multiple || !identity || !agreed ? ConfirmedFields.None : matches,
+            new(new(page.Page, page.Width, page.Height, page.SourceWidth, page.SourceHeight, page.Orientation, page.ExtraRotation, page.PdfBounds, page.PdfRotation), xiaomi, paddle,
+                differences, native));
+
+        T? Match<T>(string label, ConfirmedFields field, T? left, T? right, T? original)
+        {
+            if (left is null || right is null) reasons.Add($"{label}缺失或无效。");
+            else if (!EqualityComparer<T>.Default.Equals(left, right)) reasons.Add($"{label}不一致。");
+            else if (native?.HasConfirmed(field) == true && original is not null && !EqualityComparer<T>.Default.Equals(left, original))
+                reasons.Add($"{label}与可靠原生证据冲突。");
+            else { matches |= field; return left; }
+            return default;
+        }
+        T? Auxiliary<T>(string label, T? left, T? right, T? original = default)
+        {
+            var candidates = new[] { left, right, original }.Where(v => v is not null).Distinct().ToArray();
+            if (candidates.Length > 1) reasons.Add($"{label}证据冲突。");
+            return candidates.Length == 1 ? candidates[0] : default;
+        }
+    }
+}

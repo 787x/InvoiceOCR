@@ -5,7 +5,7 @@ using System.Text.RegularExpressions;
 
 namespace Invoice.Core;
 
-public enum RecognitionState { Native, NeedsOcr, Review, Error }
+public enum RecognitionState { Native, NeedsOcr, Review, Error, LocalConsensus, LocalDisputed, OcrUnavailable, OcrFailed }
 public enum ValidationState { Pending, Qualified, TaxMismatch, DuplicateFile, DuplicateInvoice, Conflict, Stale, AwaitingScan }
 public enum MoveState { None, Pending, Renamed, Failed, Undone }
 public enum ExportState { None, Exported, Outdated }
@@ -20,8 +20,11 @@ public record Fields(
 
 public record Evidence(string Field, int Page, double Left, double Bottom, double Right, double Top, string Raw);
 public record Recognition(RecognitionState State, string Source, string Version, Cardinality Cardinality,
-    Fields Fields, Evidence[] Evidence, string[] Reasons, ConfirmedFields? Confirmed = null)
+    Fields Fields, Evidence[] Evidence, string[] Reasons, ConfirmedFields? Confirmed = null, LocalOcrDetails? Local = null, bool ForcedOcr = false)
 {
+    [JsonIgnore] public bool IsTrusted => State == RecognitionState.Native ||
+        State == RecognitionState.LocalConsensus && Cardinality == Cardinality.Single &&
+        HasConfirmed(ConfirmedFields.Identity | ConfirmedFields.Date | ConfirmedFields.Amount | ConfirmedFields.BuyerTaxId);
     public bool HasConfirmed(ConfirmedFields field) => Confirmed?.HasFlag(field) ?? State == RecognitionState.Native;
 }
 public record ManualReview(Fields Fields, DateTimeOffset Time, string Note, string? ContentHash = null);
@@ -33,7 +36,7 @@ public interface IInvoiceRecognizer
 
 public record JobSettings(string BuyerTaxId, bool Recursive, bool AutoRename, string OutputDirectory);
 public record Preferences(string BuyerTaxId = "", bool Recursive = false, bool AutoRename = false,
-    bool SoftwareRendering = false, string OutputDirectory = "", bool ClassicLayout = false);
+    bool SoftwareRendering = false, string OutputDirectory = "", bool ClassicLayout = false, LocalOcrSettings? LocalOcr = null);
 public record Job(long Id, string Folder, JobSettings Settings, DateTimeOffset Created, bool Finished,
     string[]? RecoveryDeferredPaths = null);
 public record InvoiceRow(long Id, long JobId, string OriginalPath, string CurrentPath, string? Hash,
@@ -60,7 +63,8 @@ public record InvoiceRow(long Id, long JobId, string OriginalPath, string Curren
     [JsonIgnore] public string Name => Path.GetFileName(OriginalPath);
     [JsonIgnore] public string Status => RecoveryProtected ? "文件操作待恢复" : Validation switch
     {
-        ValidationState.Qualified => Review is null ? "原生解析通过" : "人工复核通过",
+        ValidationState.Qualified => Review is not null ? "人工复核通过" :
+            Automatic?.State == RecognitionState.LocalConsensus ? "本地双模型一致" : "原生解析通过",
         ValidationState.TaxMismatch => "购买方税号不匹配",
         ValidationState.DuplicateFile => "文件内容重复",
         ValidationState.DuplicateInvoice => "重复发票",
@@ -70,6 +74,9 @@ public record InvoiceRow(long Id, long JobId, string OriginalPath, string Curren
         _ => Automatic?.State switch
         {
             RecognitionState.NeedsOcr when Review is null => "待 OCR",
+            RecognitionState.OcrUnavailable when Review is null => "OCR 模型未配置或不可用",
+            RecognitionState.OcrFailed when Review is null => "OCR 推理失败，待复核",
+            RecognitionState.LocalDisputed when Review is null => "本地 OCR 有争议，待复核",
             RecognitionState.Error when Review is null => "读取或解析失败",
             null => "待处理",
             _ => "待人工复核"
@@ -184,7 +191,7 @@ public static class InvoiceRules
         foreach (var group in identified.GroupBy(x => x.identity!, StringComparer.Ordinal))
         {
             var copies = group.OrderBy(x => x.row.Id).ToArray();
-            var names = copies.Where(x => x.row.Review is not null || x.row.Automatic?.State == RecognitionState.Native)
+            var names = copies.Where(x => x.row.Review is not null || x.row.Automatic?.IsTrusted == true)
                 .Select(x => Normalize.Compact(x.row.Fields.BuyerName)).Where(x => x.Length > 0);
             string? conflict = conflictingIdentities.Contains(group.Key) ? "相同文件内容对应不同发票标识，请核对人工录入及原件。" :
                 Differs(ConfirmedFields.Date, f => f.InvoiceDate) || Differs(ConfirmedFields.Amount, f => f.TotalAmount) ||
@@ -225,7 +232,7 @@ public static class InvoiceRules
         var fields = row.Fields;
         if (automatic?.Cardinality == Cardinality.Multiple)
             return row with { Validation = ValidationState.Pending, Message = "文件可能包含多张发票，整份文件需要另行处理。" };
-        if (row.Review is null && automatic?.State != RecognitionState.Native || row.Hash is null)
+        if (row.Review is null && automatic?.IsTrusted != true || row.Hash is null)
             return row with { Validation = ValidationState.Pending, Message = automatic is null ? "尚未处理。" : string.Join(" ", automatic.Reasons) };
         if (Identity(fields) is null || Normalize.Number(fields.InvoiceNumber) != fields.InvoiceNumber ||
             fields.InvoiceDate is not { Year: >= 1900 } || fields.TotalAmount is not decimal total ||

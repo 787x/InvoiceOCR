@@ -68,7 +68,7 @@ public sealed class WorkspaceView : INotifyPropertyChanged
             job.Finished ? $"共 {rows.Count} 份    合格 {qualified.Length} 份（¥{total}）    未纳入汇总 {rows.Count - qualified.Length} 份" :
             $"本轮已核对合格 {qualified.Length} 份（¥{total}），待核对历史记录 {Count(ValidationState.AwaitingScan)} 份。任务完成后可导出。";
         Summary = $"任务税号 {job.Settings.BuyerTaxId}    税号异常 {Count(ValidationState.TaxMismatch)}   " +
-            $"待 OCR {Label("待 OCR")}   待复核 {Label("待人工复核") + Count(ValidationState.Conflict)}   " +
+            $"待 OCR {Label("待 OCR") + Label("OCR 模型未配置或不可用")}   待复核 {Label("待人工复核") + Label("OCR 推理失败，待复核") + Label("本地 OCR 有争议，待复核") + Count(ValidationState.Conflict)}   " +
             $"重复 {Count(ValidationState.DuplicateFile) + Count(ValidationState.DuplicateInvoice)}   " +
             $"失败／失效 {Label("读取或解析失败") + Count(ValidationState.Stale)}   " +
             $"已重命名 {rows.Count(r => r.Move == MoveState.Renamed && r.NameAdvice.Length == 0)}   " +
@@ -122,6 +122,47 @@ public sealed class WorkspaceView : INotifyPropertyChanged
         Refresh();
     }
 
+    internal static string DescribeLocal(Recognition recognition)
+    {
+        var local = recognition.Local;
+        var lines = new List<string> { recognition.State == RecognitionState.LocalConsensus ? "本地双模型一致" : "本地 OCR 详情" };
+        if (local?.Image is { } page)
+        {
+            var source = page.PdfBounds is { IsValid: true } bounds
+                ? $"PDF 可见页框 {bounds.Width:F1} × {bounds.Height:F1} pt · PDF 旋转 {page.PdfRotation}°"
+                : $"原始 {page.SourceWidth} × {page.SourceHeight} px · EXIF 方向 {page.Orientation}";
+            lines.Add($"第 {page.Page} 页 · 输入 {page.Width} × {page.Height} px · {source} · 追加旋转 {page.ExtraRotation}°");
+        }
+        foreach (var reading in new[] { local?.Xiaomi, local?.Paddle })
+        {
+            if (reading is null) continue;
+            var f = reading.Fields;
+            lines.Add($"\n{reading.Engine} · {reading.Device}" +
+                (reading.ElapsedMs is long ms ? $" · {ms / 1000d:F1} 秒" : "") +
+                (reading.PeakWorkingSetBytes is long bytes ? $" · 峰值工作集 {bytes / 1048576d:F0} MiB" : ""));
+            lines.Add($"发票号码 {f.InvoiceNumber ?? "未确认"} · 开票日期 {f.InvoiceDate:yyyy-MM-dd} · 金额 {f.TotalAmount:0.00} · 购买方税号 {f.BuyerTaxId ?? "未确认"}");
+            lines.AddRange(reading.Issues);
+            foreach (var evidence in reading.Evidence)
+            {
+                lines.Add($"{evidence.Field}  {evidence.Raw}");
+                foreach (int index in evidence.Blocks)
+                {
+                    var block = reading.Blocks[index];
+                    lines.Add($"  {block.Text} · {block.Score:P0} · {string.Join(" ", block.Polygon.Select(p => $"({p.X}, {p.Y})"))}");
+                }
+            }
+            if (reading.Raw.Length > 0)
+                lines.Add("原始结果  " + (reading.Blocks.Length == 0 ? reading.Raw :
+                    string.Join(" ｜ ", reading.Blocks.Select(b => b.Text))));
+        }
+        if (local?.Native is { } native)
+        {
+            lines.Add("\n原生解析证据");
+            lines.AddRange(native.Evidence.Select(e => $"{e.Field} · {e.Raw} · 第 {e.Page} 页 ({e.Left:F0}, {e.Bottom:F0})"));
+        }
+        return string.Join(Environment.NewLine, lines);
+    }
+
     private static string Describe(InvoiceRow row)
     {
         var f = row.Fields;
@@ -144,6 +185,7 @@ public sealed class WorkspaceView : INotifyPropertyChanged
         {
             entries.Add($"\n自动提取  {automatic.Source}  {automatic.Version}");
             entries.AddRange(automatic.Reasons);
+            if (automatic.Local is not null) entries.Add(DescribeLocal(automatic));
             entries.AddRange(automatic.Evidence.Select(e =>
                 $"{e.Field}  {e.Raw}  （第 {e.Page} 页，{e.Left:F1}, {e.Bottom:F1} 至 {e.Right:F1}, {e.Top:F1}）"));
         }

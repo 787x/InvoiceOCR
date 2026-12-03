@@ -1,3 +1,5 @@
+using System.Diagnostics;
+using System.Text.Json;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
@@ -110,7 +112,50 @@ public sealed class WpfWorkflowTests
                     Assert.Equal(2, vm.Rows.Count(r => r.Move == MoveState.Renamed));
                     Assert.Equal(PdfFixture.Buyer, ((TextBox)window.FindName("TaxId")).Text);
                     Assert.False(((CheckBox)window.FindName("Recursive")).IsChecked);
+                    if (Environment.GetEnvironmentVariable("INVOICE_DESK_OCR_GUI_TEST") == "1")
+                        await PauseActualOcr();
                     completed.SetResult();
+
+                    async Task PauseActualOcr()
+                    {
+                        string configPath = Environment.GetEnvironmentVariable("INVOICE_DESK_OCR_TEST_CONFIG")!;
+                        var settings = JsonSerializer.Deserialize<LocalOcrSettings>(File.ReadAllText(configPath))!;
+                        using (var store = new Store(temp.Database))
+                            store.SavePreferences(store.ReadPreferences() with { LocalOcr = settings });
+                        var input = Directory.CreateDirectory(Path.Combine(temp.Root, "OCR")).FullName;
+                        var reader = new OcrImageReader(new Pdfium(), 0);
+                        File.WriteAllBytes(Path.Combine(input, "image.png"), reader.Read(PdfFixture.Invoice(), true, 2560, default).Png);
+                        var imageWindow = new MainWindow(temp.Database) { Width = 1100, Height = 730 };
+                        var imageView = (WorkspaceView)imageWindow.DataContext;
+                        imageWindow.Show();
+                        try
+                        {
+                            await WaitFor(() => imageView.Idle);
+                            SetText(imageWindow, "Folder", input);
+                            SetText(imageWindow, "TaxId", PdfFixture.Buyer);
+                            var before = Running();
+                            Click(imageWindow, "开始整理");
+                            await WaitFor(() => Running().Except(before).Any());
+                            var started = Running().Except(before).ToArray();
+                            await dispatcher.InvokeAsync(() =>
+                            {
+                                Assert.True(imageView.CanPause);
+                                Click(imageWindow, "暂停整理");
+                            }, DispatcherPriority.Background);
+                            await WaitFor(() => imageView.Idle);
+                            Assert.False(imageView.Job!.Finished);
+                            Assert.DoesNotContain(imageView.Rows, row => row.IsQualified);
+                            Assert.Empty(Running().Intersect(started));
+                        }
+                        finally { imageWindow.Close(); }
+
+                        int[] Running()
+                        {
+                            var processes = Process.GetProcessesByName(Path.GetFileNameWithoutExtension(settings.Server));
+                            try { return processes.Select(process => process.Id).ToArray(); }
+                            finally { foreach (var process in processes) process.Dispose(); }
+                        }
+                    }
 
                     async Task ChangeLayout(int index)
                     {

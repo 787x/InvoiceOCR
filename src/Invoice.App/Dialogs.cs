@@ -116,7 +116,7 @@ internal sealed class ReviewDialog : FormDialog
 internal sealed class SettingsDialog : FormDialog
 {
     public Preferences Value { get; private set; }
-    public SettingsDialog(Preferences settings) : base("软件设置", 540, 520)
+    public SettingsDialog(Preferences settings, Pdfium pdf) : base("软件设置", 540, 520)
     {
         Value = settings;
         var tax = Field("默认购买方税号", settings.BuyerTaxId);
@@ -141,12 +141,20 @@ internal sealed class SettingsDialog : FormDialog
         AutomationName(layout, "界面样式");
         Form.Children.Add(layoutLabel);
         Form.Children.Add(layout);
+        var local = settings.LocalOcr ?? new LocalOcrSettings();
+        var ocr = new Button { Content = "本地 OCR 设置…", HorizontalAlignment = HorizontalAlignment.Left };
+        ocr.Click += (_, _) =>
+        {
+            var dialog = new OcrSettingsDialog(local, pdf) { Owner = this };
+            if (dialog.ShowDialog() == true) local = dialog.Value;
+        };
+        Form.Children.Add(ocr);
         Buttons("保存设置", () =>
         {
             var normalized = Normalize.TargetTaxId(tax.Text);
             if (normalized is null && !string.IsNullOrWhiteSpace(tax.Text)) { Error(Normalize.TargetTaxIdHint); return; }
             Value = new(normalized ?? "", recursive.IsChecked == true, auto.IsChecked == true,
-                software.IsChecked == true, output.Text, layout.SelectedIndex == 1);
+                software.IsChecked == true, output.Text, layout.SelectedIndex == 1, local);
             DialogResult = true;
         });
     }

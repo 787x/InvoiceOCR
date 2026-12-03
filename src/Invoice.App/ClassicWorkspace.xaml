@@ -71,6 +71,7 @@
                 <TextBox x:Name="Search" Width="140" Margin="0,0,7,4" AutomationProperties.Name="搜索文件名、号码或税号"/>
                 <ComboBox x:Name="Filter" Width="143" Margin="0,0,12,4" AutomationProperties.Name="处理状态筛选"/>
                 <StackPanel Orientation="Horizontal" IsEnabled="{Binding Idle}">
+                    <Button x:Name="RetryOcr" Content="重跑本地 OCR" IsEnabled="{Binding HasSelection}"/>
                     <Button x:Name="Review" Content="人工复核" IsEnabled="{Binding HasSelection}"/>
                     <Button x:Name="Export" Content="导出 Excel" IsEnabled="{Binding Finished}"/>
                     <Button x:Name="Rename" Content="预览重命名" IsEnabled="{Binding Finished}"/>
