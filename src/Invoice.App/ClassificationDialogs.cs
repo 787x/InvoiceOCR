@@ -27,11 +27,16 @@ internal sealed class ClassificationSettingsDialog : FormDialog
         Form.Children.Add(tools);
         var name = Field("名称", "");
         var description = Field("说明（可留空）", "");
-        var keywords = Field("规则关键词（用顿号、逗号或换行分隔）", "");
+        var keywords = Field("规则关键词（与完整项目名或税收分类简称匹配）", "");
+        keywords.ToolTip = "用顿号、逗号或换行分隔。";
+        var excluded = Field("排除项目（可留空）", "");
+        excluded.ToolTip = "填写完整项目名称，用顿号、逗号或换行分隔。命中时排除此类别。";
+        var fallback = Toggle("设为兜底分类", false);
         name.MaxLength = 32;
         description.MaxLength = 96;
         keywords.MaxLength = 180;
-        foreach (var input in new[] { name, description, keywords })
+        excluded.MaxLength = 180;
+        foreach (var input in new[] { name, description, keywords, excluded })
         {
             input.AcceptsReturn = true;
             input.TextWrapping = TextWrapping.Wrap;
@@ -85,7 +90,7 @@ internal sealed class ClassificationSettingsDialog : FormDialog
 
         void Remember()
         {
-            if (active >= 0) categories[active] = new(name.Text, description.Text, keywords.Text);
+            if (active >= 0) categories[active] = new(name.Text, description.Text, keywords.Text, fallback.IsChecked == true, excluded.Text);
         }
         void Refresh(int index)
         {
@@ -97,7 +102,9 @@ internal sealed class ClassificationSettingsDialog : FormDialog
             name.Text = selected.Name;
             description.Text = selected.Description;
             keywords.Text = selected.Keywords;
-            name.IsEnabled = description.IsEnabled = keywords.IsEnabled = index >= 0;
+            excluded.Text = selected.ExcludedItems;
+            fallback.IsChecked = selected.Fallback;
+            name.IsEnabled = description.IsEnabled = keywords.IsEnabled = excluded.IsEnabled = fallback.IsEnabled = index >= 0;
             refreshing = false;
         }
         void Move(int offset)
@@ -125,7 +132,7 @@ internal sealed class InvoiceClassificationDialog : FormDialog
     public string? Choice { get; private set; }
     public bool OverwriteManual { get; private set; }
 
-    public InvoiceClassificationDialog(Job job, InvoiceRow? row) : base("发票分类", 560, 460)
+    public InvoiceClassificationDialog(Job job, InvoiceRow? row, bool defaultsEnabled) : base("发票分类", 560, 460)
     {
         if (row is not null)
         {
@@ -145,7 +152,8 @@ internal sealed class InvoiceClassificationDialog : FormDialog
         Form.Children.Add(automatic);
         AddAction(automatic, "重新分类选中发票", ClassificationAction.Selected, canChoose);
         AddAction(automatic, "重新分类当前任务", ClassificationAction.All, true);
-        AddAction(automatic, "应用默认分类设置并重新分类", ClassificationAction.ApplyDefaults, true);
+        AddAction(automatic, defaultsEnabled ? "应用默认分类设置并重新分类" : "应用默认分类设置（关闭自动分类）",
+            ClassificationAction.ApplyDefaults, true);
         Form.Children.Add(new Button { Content = "关闭", IsCancel = true, HorizontalAlignment = HorizontalAlignment.Right });
 
         void AddAction(Panel parent, string label, ClassificationAction action, bool available)

@@ -308,9 +308,12 @@ public sealed class Batch(Store store, IInvoiceRecognizer recognizer, ILocalInvo
                 row.Automatic?.HasModelMultipleRisk == true ? row.Automatic.Version : null);
             store.SaveReview(id, correction);
             store.InvalidateExport(job.Id);
-            store.SaveRow(store.GetRow(id) with { Review = correction });
+            var reviewed = store.GetRow(id) with { Review = correction };
+            store.SaveRow(categoryChoice is null
+                ? ClassificationWorkflow.RevalidateStored(reviewed, store.GetJob(job.Id).Categories)
+                : reviewed);
             if (categoryChoice is not null)
-                new ClassificationWorkflow(store, recognizer).SetManual(job, id, categoryChoice, row.Hash);
+                classification.SetManual(job, id, categoryChoice, row.Hash);
             Validate(job);
         });
     }

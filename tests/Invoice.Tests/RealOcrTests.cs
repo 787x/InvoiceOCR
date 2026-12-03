@@ -156,13 +156,16 @@ public sealed class RealOcrTests(ITestOutputHelper output)
         using var store = new Store(folder.Database);
         var config = ClassificationSettings.Defaults with { Mode = ClassificationMode.XiaomiOnly };
         var custom = config with { Categories = [new("会议\"*?\n物资", "专用于会议的茶歇，提供饮料和小食", ""), new("客房费用", "酒店客房及住宿")] };
-        var samples = new (string Name, string[] Items, string? Expected, ClassificationSettings Config)[]
+        var samples = new (string Name, string[]? Items, string? Expected, ClassificationSettings Config)[]
         {
             ("餐饮原生 PDF", ["*餐饮服务*工作餐"], "餐饮", config),
             ("住宿扫描 PDF", ["*住宿服务*客房费"], "住宿", config),
             ("交通 PNG", ["*运输服务*出租车客运"], "交通", config),
             ("自定义", ["*餐饮服务*会议茶歇"], "会议\"*?\n物资", custom),
-            ("证据不足", [], null, config)
+            ("项目栏已确认空白", [], null, config),
+            ("宽泛词出现在商品名", ["手机充电器"], null, config with { Mode = ClassificationMode.RulesFirst }),
+            ("餐饮与住宿混合", ["*餐饮服务*工作餐", "*住宿服务*住宿费"], null, config with { Mode = ClassificationMode.RulesFirst }),
+            ("无法定位项目栏", null, null, config)
         };
         var results = new List<(string? Expected, string Actual)>();
         foreach (var sample in samples)

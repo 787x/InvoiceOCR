@@ -105,7 +105,17 @@ public record InvoiceRow(long Id, long JobId, string OriginalPath, string Curren
     MoveState Move, ExportState Export, string FileMessage, long? DuplicateContentOf = null, DateTimeOffset? ReadAt = null,
     ClassificationResult? Classification = null)
 {
-    [JsonIgnore] public ClassificationResult? CurrentClassification => HasCurrentSource && Classification?.Hash == Hash ? Classification : null;
+    [JsonIgnore] public ClassificationResult? CurrentClassification
+    {
+        get
+        {
+            if (!HasCurrentSource || Classification is not { } result || result.Hash != Hash) return null;
+            return result.Source is ClassificationSource.Rule or ClassificationSource.Xiaomi && result.Algorithm != InvoiceClassification.Version
+                ? result with { Category = null, Evidence = null, Source = ClassificationSource.Unclassified,
+                    Support = ClassificationSupport.None, Failure = InvoiceClassification.OldResult }
+                : result;
+        }
+    }
     [JsonIgnore] public string Category => CurrentClassification is { NeedsSelection: false, Category: { } name }
         ? name : ClassificationSettings.Pending;
     [JsonIgnore] public string CategoryDetail
@@ -116,7 +126,8 @@ public record InvoiceRow(long Id, long JobId, string OriginalPath, string Curren
             string source = value?.Source switch
             {
                 ClassificationSource.Rule => "规则",
-                ClassificationSource.Xiaomi => "Xiaomi-OCR",
+                ClassificationSource.Xiaomi when value.Support == ClassificationSupport.IndependentText => "Xiaomi-OCR · 引用已有独立原文支持",
+                ClassificationSource.Xiaomi => "Xiaomi 图像判断 · 引用尚未独立核实",
                 ClassificationSource.Manual => "人工",
                 _ => "未分类"
             };

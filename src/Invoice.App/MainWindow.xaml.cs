@@ -347,7 +347,8 @@ public partial class MainWindow : Window
     {
         if (!view.Idle || view.Job is not { } job) return;
         var row = view.Selected;
-        var dialog = new InvoiceClassificationDialog(job, row) { Owner = this };
+        var defaults = preferences.Classification ?? ClassificationSettings.Defaults;
+        var dialog = new InvoiceClassificationDialog(job, row, defaults.Enabled) { Owner = this };
         if (dialog.ShowDialog() != true) return;
         if (dialog.Action == ClassificationAction.Manual)
         {
@@ -366,8 +367,7 @@ public partial class MainWindow : Window
         }
 
         long? onlyRow = dialog.Action == ClassificationAction.Selected ? row?.Id : null;
-        var settings = dialog.Action == ClassificationAction.ApplyDefaults
-            ? preferences.Classification ?? ClassificationSettings.Defaults : null;
+        var settings = dialog.Action == ClassificationAction.ApplyDefaults ? defaults : null;
         using var cancellation = new CancellationTokenSource();
         batchCancellation = cancellation;
         IProgress<BatchProgress> displayProgress = new Progress<BatchProgress>(view.Report);
@@ -380,11 +380,12 @@ public partial class MainWindow : Window
             last = now;
             displayProgress.Report(update);
         });
-        await Operation("正在准备重新分类…", async () =>
+        bool settingsOnly = settings?.Enabled == false;
+        await Operation(settingsOnly ? "正在应用分类设置…" : "正在准备重新分类…", async () =>
         {
             var outcome = await WithStore(store =>
             {
-                using var ocr = OpenOcr();
+                using var ocr = settingsOnly ? null : OpenOcr();
                 try
                 {
                     return new ClassificationWorkflow(store, new NativeRecognizer(pdf), ocr)
@@ -394,9 +395,10 @@ public partial class MainWindow : Window
             });
             await Reload(job.Id);
             view.Status(outcome is null ? "分类已停止，已完成的修改已保存。"
+                : settingsOnly ? "已保存任务分类设置。自动分类已关闭。"
                 : $"分类处理结束，更新了 {outcome.Updated} 条记录。" +
                     (outcome.UnverifiedFiles > 0 ? $" {outcome.UnverifiedFiles} 个文件无法核对，请重新扫描。" : ""));
-        }, canPause: true);
+        }, canPause: !settingsOnly);
         batchCancellation = null;
     }
 

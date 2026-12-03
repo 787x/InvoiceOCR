@@ -17,7 +17,7 @@ internal static class PdfFixture
         int numberSpaces = 0, int totalSpaces = 0, int dateSpaces = 0, string? unrelatedBuyerText = null,
         string numberSuffix = "", string? cropBox = null, bool neighboringAmount = false, bool separateNumberSuffix = false,
         string upperAmount = "", string? printedNumber = null, string[]? items = null,
-        string buyerName = "测试购买方", string sellerName = "测试销售方", string? remark = null)
+        string buyerName = "测试购买方", string sellerName = "测试销售方", string? remark = null, bool imageInItemRegion = false)
     {
         var text = new List<string>();
         Add(190, 365, "电子发票（普通发票）", 15);
@@ -53,6 +53,7 @@ internal static class PdfFixture
         if (neighboringAmount) Add(580, 85, "123.45");
         Add(60, 48, "订单号：" + Number(number + 1) + " 2020年1月2日");
         if (remark is not null) Add(60, 32, "备注：" + remark);
+        if (imageInItemRegion) text.Add("q 100 0 0 30 55 170 cm BI /W 1 /H 1 /CS /DeviceGray /BPC 8 ID X EI Q");
         if (ambiguous) Add(386, 311, "开票日期：2024年1月2日");
         if (hidden) Add(386, 25, "不可见内容", mode: 3);
         if (reversed) text.Reverse();

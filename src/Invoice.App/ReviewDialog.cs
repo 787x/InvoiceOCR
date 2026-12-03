@@ -173,6 +173,8 @@ internal sealed class ReviewDialog : FormDialog
         AutomationName(category, "消费分类");
         Form.Children.Add(new TextBlock { Text = "消费分类 · " + row.CategoryDetail, TextWrapping = TextWrapping.Wrap });
         Form.Children.Add(category);
+        var confirmCategory = Toggle("将所选分类保存为人工分类", false);
+        category.SelectionChanged += (_, _) => confirmCategory.IsChecked = true;
         var note = Field("复核说明", "");
         var save = new Button { Content = "保存并重新校验", IsDefault = true, Style = (Style)FindResource("Primary") };
         save.Click += (_, _) =>
@@ -208,7 +210,8 @@ internal sealed class ReviewDialog : FormDialog
                     UpperTotal = BlankToNull(Normalize.Compact(Input("UpperTotal")))
                 };
                 Note = note.Text.Trim();
-                if (category.SelectedItem is string selected && selected != row.Category) CategoryChoice = selected;
+                if (category.SelectedItem is string selected && (confirmCategory.IsChecked == true || selected != row.Category))
+                    CategoryChoice = selected;
                 ConfirmedWholeDocument = true;
                 DialogResult = true;
             }

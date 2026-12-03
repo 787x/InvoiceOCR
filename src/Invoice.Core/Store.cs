@@ -20,7 +20,7 @@ public sealed class Store : IDisposable
         Execute("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;");
         using var version = Command("PRAGMA user_version;");
         var schema = (long)version.ExecuteScalar()!;
-        if (schema > 2) throw new InvalidOperationException("本地数据库来自较新的软件版本。");
+        if (schema > 3) throw new InvalidOperationException("本地数据库来自较新的软件版本。");
         if (schema == 0)
         {
             Atomic(() => Execute("""
@@ -45,6 +45,17 @@ public sealed class Store : IDisposable
                     hash TEXT NOT NULL, version TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(hash, version));
                 PRAGMA user_version=2;
                 """));
+        if (schema < 3)
+            Atomic(() => Execute("""
+                UPDATE rows SET data=json_set(data,'$.Export',2)
+                WHERE json_extract(data,'$.Export')=1 AND job_id IN (
+                    SELECT job_id FROM rows
+                    WHERE json_extract(data,'$.Classification.Source') IN (1,2)
+                    AND json_extract(data,'$.Classification.Algorithm') IS NOT $a
+                    AND json_extract(data,'$.Classification.Category') IS NOT NULL
+                );
+                PRAGMA user_version=3;
+                """, InvoiceClassification.Version));
     }
 
     public void Dispose() => db.Dispose();

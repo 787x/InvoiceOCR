@@ -11,7 +11,9 @@ public sealed class ClassificationWorkflow(Store store, IInvoiceRecognizer recog
         var existing = row.CurrentClassification;
         if (existing?.Source == ClassificationSource.Manual)
             return row with { Classification = WithCurrentConfiguration(existing, settings) };
-        if (!settings.Enabled) return row;
+        if (!settings.Enabled)
+            return existing?.Source is ClassificationSource.Rule or ClassificationSource.Xiaomi
+                ? RevalidateStored(row, settings, ReadEvidence(row.Automatic, previous)) : row;
         bool ranModel = false;
         var classification = Predict(row, snapshot, pdf, settings, () => { ranModel = true; onModel(); }, token, previous: previous);
         if (ranModel)
@@ -57,7 +59,12 @@ public sealed class ClassificationWorkflow(Store store, IInvoiceRecognizer recog
         IProgress<BatchProgress>? progress, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
-        if (newSettings is not null) ApplySettings(job.Id, newSettings.Validate());
+        if (newSettings is not null)
+        {
+            var applied = newSettings.Validate();
+            ApplySettings(job.Id, applied);
+            if (!applied.Enabled) return new(0, 0);
+        }
         var settings = store.GetJob(job.Id).Categories;
         var rows = store.Rows(job.Id).Where(r => onlyRow is null || r.Id == onlyRow).ToArray();
         int processed = 0, updated = 0, unverified = 0;
@@ -100,6 +107,8 @@ public sealed class ClassificationWorkflow(Store store, IInvoiceRecognizer recog
                     Store.Pack(current.Classification) != Store.Pack(row.Classification) ||
                     Store.IsProtectedPath(store.PendingFilePaths(), current.CurrentPath))
                     return;
+                if (result is { Source: ClassificationSource.Xiaomi, Observation: { } observation })
+                    result = InvoiceClassification.VerifyPrediction(current, settings, observation, result);
                 if (Store.Pack(current.Classification) == Store.Pack(result)) return;
                 Save(current, result);
                 updated++;
@@ -112,17 +121,55 @@ public sealed class ClassificationWorkflow(Store store, IInvoiceRecognizer recog
     private void ApplySettings(long jobId, ClassificationSettings settings) => store.Atomic(() =>
     {
         var job = store.GetJob(jobId);
-        if (job.Settings.Classification?.Fingerprint == settings.Fingerprint) return;
+        if (job.Settings.Classification is { } previous &&
+            previous.Fingerprint == settings.Fingerprint && previous.Enabled == settings.Enabled) return;
+        bool changed = job.Categories.Fingerprint != settings.Fingerprint;
         store.SaveJob(job with { Settings = job.Settings with { Classification = settings } });
-        store.InvalidateExport(jobId);
-        foreach (var row in store.Rows(jobId))
+        if (changed)
         {
-            var classification = row.Classification is { Source: ClassificationSource.Manual } manual
-                ? WithCurrentConfiguration(manual, settings) : null;
-            if (classification != row.Classification) store.SaveRow(row with { Classification = classification });
+            store.InvalidateExport(jobId);
+            foreach (var row in store.Rows(jobId))
+            {
+                if (row.Classification is not { } existing) continue;
+                var classification = existing.Source == ClassificationSource.Manual
+                    ? WithCurrentConfiguration(existing, settings)
+                    : Unassign(existing, "任务分类条件已变更，可主动重新分类。");
+                if (classification != existing) store.SaveRow(row with { Classification = classification });
+            }
         }
         store.SaveExport(new(jobId, "", DateTimeOffset.Now, "应用分类设置", string.Join("、", settings.Choices)));
     });
+
+    internal static InvoiceRow RevalidateStored(InvoiceRow row, ClassificationSettings settings, CategoryEvidence? evidence = null)
+    {
+        if (row.CurrentClassification is not { Source: ClassificationSource.Rule or ClassificationSource.Xiaomi } saved)
+            return row;
+        if (saved.Configuration != settings.Fingerprint)
+            return row with { Classification = Unassign(saved, "任务分类条件已变更，可主动重新分类。") };
+        if (row.HasUnresolvedMultipleRisk)
+            return row with { Classification = Unassign(saved, "需先核对原件是否为单张发票。") };
+
+        // The observation came from the same bytes. Prefer newly produced reliable evidence during a scan.
+        var observation = evidence is { ConfirmedEmpty: true } or { Items.Length: > 0 }
+            ? evidence : saved.Observation ?? evidence ?? ReadEvidence(row.Automatic);
+        if (evidence is not null && !ReferenceEquals(observation, evidence))
+            observation = observation with
+            {
+                Seller = evidence.Seller ?? observation.Seller,
+                ExcludedText = (observation.ExcludedText ?? []).Concat(evidence.ExcludedText ?? []).Distinct().ToArray()
+            };
+        var result = saved.Source == ClassificationSource.Xiaomi
+            ? InvoiceClassification.VerifyPrediction(row, settings, observation, saved)
+            : InvoiceClassification.Match(settings, observation)?.Name == saved.Category
+                ? saved : Unassign(saved, "现有项目证据无法确认此前的规则分类。");
+        return row with { Classification = result };
+    }
+
+    private static ClassificationResult Unassign(ClassificationResult value, string reason) => value with
+    {
+        Source = ClassificationSource.Unclassified, Category = null, Evidence = null,
+        Failure = reason, Support = ClassificationSupport.None
+    };
 
     private static ClassificationResult WithCurrentConfiguration(ClassificationResult manual, ClassificationSettings settings)
     {
@@ -151,21 +198,23 @@ public sealed class ClassificationWorkflow(Store store, IInvoiceRecognizer recog
         if (row.HasUnresolvedMultipleRisk || automatic?.State == RecognitionState.Error)
             return new(null, null, ClassificationSource.Unclassified, hash, config, InvoiceClassification.Version,
                 Failure: "需先核对原件是否为单张发票。");
-        var native = automatic?.State == RecognitionState.Native ? automatic : automatic?.Local?.Native;
-        var evidence = native?.ClassificationEvidence;
+        var native = NativeEvidence(automatic);
         try
         {
             // Replay only PDF text extraction for legacy OCR snapshots lacking the classification evidence.
-            if (evidence is null && pdf && native?.State == RecognitionState.Native)
-                evidence = recognizer.Recognize(snapshot, token).ClassificationEvidence;
+            var original = automatic?.State == RecognitionState.Native ? automatic : automatic?.Local?.Native;
+            if (native?.LayoutVersion != CategoryLayout.Version && pdf && original?.State == RecognitionState.Native)
+                native = recognizer.Recognize(snapshot, token).ClassificationEvidence ?? native;
         }
         catch (Exception ex) when (IsClassificationFailure(ex)) { }
-        var ocrEvidence = CategoryLayout.FromOcr(automatic?.Local?.Paddle is { Failed: false } ? automatic.Local : previous?.Local);
-        evidence = evidence is { CompleteItems: true } ? evidence :
-            ocrEvidence.Items.Length > 0 ? ocrEvidence with { Seller = evidence?.Seller } : evidence ?? ocrEvidence;
+        if (native is not null && native.LayoutVersion != CategoryLayout.Version)
+            native = native with { CompleteItems = false, ConfirmedEmpty = false };
+        var evidence = ReadEvidence(automatic, previous, native);
         string evidenceVersion = InvoiceClassification.Digest(evidence);
         var baseResult = new ClassificationResult(null, null, ClassificationSource.Unclassified, hash, config,
-            InvoiceClassification.Version, evidenceVersion);
+            InvoiceClassification.Version, evidenceVersion, Observation: evidence);
+        if (evidence.ConfirmedEmpty)
+            return baseResult with { Failure = "已确认项目栏为空，缺少消费分类依据。" };
 
         if (settings.Mode == ClassificationMode.RulesFirst)
         {
@@ -173,7 +222,8 @@ public sealed class ClassificationWorkflow(Store store, IInvoiceRecognizer recog
             if (store.CachedClassification(hash, ruleKey) is { } cached) return cached;
             if (InvoiceClassification.Match(settings, evidence) is { } match)
             {
-                var result = baseResult with { Category = match.Name, Evidence = string.Join("；", evidence.Items), Source = ClassificationSource.Rule };
+                var result = baseResult with { Category = match.Name, Evidence = string.Join("；", evidence.Items),
+                    Source = ClassificationSource.Rule, Support = ClassificationSupport.IndependentText };
                 store.CacheClassification(ruleKey, result);
                 return result;
             }
@@ -184,55 +234,51 @@ public sealed class ClassificationWorkflow(Store store, IInvoiceRecognizer recog
             string? version = model?.ClassificationVersion(token);
             if (version is null)
                 return baseResult with { Failure = "Xiaomi-OCR 分类不可用，请检查本地 OCR 设置。" };
-            string modelKey = InvoiceClassification.Digest(new { config, evidenceVersion, InvoiceClassification.Version, Model = version });
-            if (!refreshModel && store.CachedClassification(hash, modelKey) is { } cached) return cached;
+            string modelKey = InvoiceClassification.Digest(new { config, Prompt = InvoiceClassification.Prompt(settings, evidence),
+                InvoiceClassification.Version, Model = version });
+            if (!refreshModel && store.CachedClassification(hash, modelKey) is { } cached)
+                return InvoiceClassification.VerifyPrediction(row, settings, evidence,
+                    cached with { EvidenceVersion = evidenceVersion, Observation = evidence });
             onModel();
             token.ThrowIfCancellationRequested();
             var reply = model!.Classify(snapshot, pdf, settings, evidence, token);
             token.ThrowIfCancellationRequested();
-            string? name = reply.Category;
-            string? quote = reply.Evidence;
-            string? failure = reply.Failure;
-            if (failure is null && name is not null)
+            var prediction = baseResult with
             {
-                string normalizedQuote = Normalize.Compact(quote);
-                bool itemQuote = normalizedQuote.Length > 0 && evidence.Items
-                    .Any(text => Normalize.Compact(text).Contains(normalizedQuote, StringComparison.OrdinalIgnoreCase));
-                bool sellerQuote = normalizedQuote.Length > 0 &&
-                    Normalize.Compact(evidence.Seller).Contains(normalizedQuote, StringComparison.OrdinalIgnoreCase);
-                bool onlyBuyer = normalizedQuote.Length > 0 &&
-                    new[] { row.Fields.BuyerName, automatic?.Local?.Xiaomi?.Fields.BuyerName, automatic?.Local?.Paddle?.Fields.BuyerName }
-                        .Any(text => Normalize.Compact(text).Contains(normalizedQuote, StringComparison.OrdinalIgnoreCase)) &&
-                    !itemQuote && !sellerQuote;
-                if (!settings.Categories.Any(c => c.Name == name) || quote is not { Length: > 0 and <= 64 } ||
-                    normalizedQuote.Length == 0 || onlyBuyer ||
-                    evidence.CompleteItems && !itemQuote && !sellerQuote ||
-                    name == "其他" && !itemQuote && (sellerQuote || evidence.CompleteItems))
-                    failure = "模型分类引用无法在定位到的商品、服务或销售方文字中确认。";
-                else if (name == "其他" && InvoiceClassification.Match(settings, evidence) is { Name: not "其他" })
-                    failure = "模型返回「其他」，但定位到的项目与具体类别的关键词吻合，请核对分类。";
-            }
-            else if (failure is null && quote is not null)
-                failure = "模型分类响应无效。";
-
-            var result = baseResult with
-            {
-                Category = failure is null ? name : null,
-                Evidence = failure is null ? quote : null,
-                Source = failure is null && name is not null ? ClassificationSource.Xiaomi : ClassificationSource.Unclassified,
                 ModelVersion = version,
-                Failure = failure ?? (name is null ? "模型未能确定唯一分类。" : null),
                 ElapsedMs = reply.ElapsedMs,
                 Execution = reply.Execution
             };
-            // Transient failures or a reduced GPU retry may give a different result on the next run.
-            if (failure is null && reply.Execution?.Reduced != true) store.CacheClassification(modelKey, result);
-            return result;
+            if (reply.Failure is not null) return prediction with { Failure = reply.Failure };
+            if (!InvoiceClassification.IsWellFormed(settings, reply.Category, reply.Evidence))
+                return prediction with { Failure = "模型分类响应无效。" };
+            prediction = prediction with { Category = reply.Category, Evidence = reply.Evidence, Source = ClassificationSource.Xiaomi };
+            // Cache the raw, well-formed prediction. Its acceptance always depends on the current row.
+            if (reply.Execution?.Reduced != true) store.CacheClassification(modelKey, prediction with { Observation = null });
+            return InvoiceClassification.VerifyPrediction(row, settings, evidence, prediction);
         }
         catch (Exception ex) when (IsClassificationFailure(ex) || ex is OperationCanceledException && !token.IsCancellationRequested)
         {
             return baseResult with { Failure = "分类失败：" + ex.Message };
         }
+    }
+
+    private static CategoryEvidence? NativeEvidence(Recognition? automatic) => automatic?.State == RecognitionState.Native
+        ? automatic.ClassificationEvidence : automatic?.Local?.Native?.ClassificationEvidence;
+
+    private static CategoryEvidence ReadEvidence(Recognition? automatic, Recognition? previous = null, CategoryEvidence? native = null)
+    {
+        native ??= NativeEvidence(automatic) ?? NativeEvidence(previous);
+        var paddle = CategoryLayout.FromOcr(automatic?.Local?.Paddle is { Failed: false } ? automatic.Local : previous?.Local);
+        if (native is null) return paddle;
+        var items = native.ConfirmedEmpty || native.CompleteItems && native.Items.Length > 0 || paddle.Items.Length == 0
+            ? native : paddle;
+        return items with
+        {
+            CompleteItems = items.CompleteItems && items.Items.Length > 0,
+            Seller = native.Seller,
+            ExcludedText = (native.ExcludedText ?? []).Concat(paddle.ExcludedText ?? []).Distinct().ToArray()
+        };
     }
 
     private static bool IsClassificationFailure(Exception ex) => ex is IOException or UnauthorizedAccessException or

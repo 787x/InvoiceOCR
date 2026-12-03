@@ -125,7 +125,7 @@ public sealed class WpfWorkflowTests
                             System.Windows.Automation.AutomationProperties.GetName(x).StartsWith("开票日期"));
                         date.Text = "2026-12-01";
                         CategoryChoice(dialog).SelectedItem = "项目报销";
-                        Children<CheckBox>(dialog).Single().IsChecked = true;
+                        Children<CheckBox>(dialog).Single(box => box.Content?.ToString()?.StartsWith("我已") == true).IsChecked = true;
                         Click(dialog, "保存并重新校验");
                     });
                     Click(window, "人工复核…");
@@ -273,7 +273,7 @@ public sealed class WpfWorkflowTests
                                 Local = new(null, xiaomi, paddle, ["价税合计不一致。"], null)
                             }
                         };
-                        var review = new ReviewDialog(reviewRow, new Pdfium()) { Owner = window };
+                        var review = new ReviewDialog(reviewRow, new Pdfium(), categories: vm.Job!.Categories) { Owner = window };
                         var verify = InDialog(app, "人工复核", async dialog =>
                         {
                             await WaitFor(() => ReviewPreview(dialog).Source is not null);
@@ -288,12 +288,14 @@ public sealed class WpfWorkflowTests
                                 System.Windows.Automation.AutomationProperties.GetName(box) == "价税合计小写");
                             Assert.Equal("68.90", price.Text);
                             price.Text = "69.00";
-                            Children<CheckBox>(dialog).Single().IsChecked = true;
+                            Children<CheckBox>(dialog).Single(box => Equals(box.Content, "将所选分类保存为人工分类")).IsChecked = true;
+                            Children<CheckBox>(dialog).Single(box => box.Content?.ToString()?.StartsWith("我已") == true).IsChecked = true;
                             Click(dialog, "保存并重新校验");
                         });
                         Assert.True(review.ShowDialog());
                         await verify;
                         Assert.Equal(69.00m, review.Reviewed!.TotalAmount);
+                        Assert.Equal(row.Category, review.CategoryChoice);
                     }
 
                     async Task PauseActualOcr()

@@ -137,13 +137,14 @@ public sealed class NativeRecognizer(Pdfium pdf) : IInvoiceRecognizer
                 if (name.Length > 0 && name.All(IsVisible)) sellerName = string.Concat(name.Select(g => g.Text));
             }
 
+            var excluded = CategoryLayout.Exclusions(lines.Select(l => l.Text));
             var headers = Find(lines, CategoryLayout.ItemHeader).Where(IsRegionLabel).ToArray();
             if (headers is not [{ } header] || header.Line.Y >= parties.Min(p => p.Line.Y) - unit ||
-                header.Line.Y <= totalLines[0].Y + unit) return new([], sellerName);
+                header.Line.Y <= totalLines[0].Y + unit) return Unknown();
             var next = Find([header.Line], CategoryLayout.NextColumn).Where(h => h.Left > header.Left + 3 * unit)
                 .OrderBy(h => h.Left).FirstOrDefault();
             var summaryLines = summary.Where(l => l.Y < header.Line.Y && l.Text.StartsWith("合计", StringComparison.Ordinal)).ToArray();
-            if (next is null || summaryLines is not [{ } end]) return new([], sellerName);
+            if (next is null || summaryLines is not [{ } end]) return Unknown();
             // The next column's heading is centered inside that column. Leave a margin before it.
             double right = next.Left - unit;
             var items = new List<string>();
@@ -166,7 +167,15 @@ public sealed class NativeRecognizer(Pdfium pdf) : IInvoiceRecognizer
                 }
                 items.Add(item);
             }
-            return new([.. items], sellerName, complete);
+            // Raster or outlined text can occupy an apparent blank in the text layer.
+            bool clearItemRegion = page.GraphicBounds is { } graphics && !graphics.Any(bounds =>
+                bounds.Right > header.Left - 12 * unit && bounds.Left < right &&
+                bounds.Top > end.Y + unit && bounds.Bottom < header.Line.Y - unit);
+            return new([.. items], sellerName, complete && clearItemRegion,
+                ConfirmedEmpty: complete && items.Count == 0 && clearItemRegion,
+                ExcludedText: excluded, LayoutVersion: CategoryLayout.Version);
+
+            CategoryEvidence Unknown() => new([], sellerName, ExcludedText: excluded, LayoutVersion: CategoryLayout.Version);
         }
 
         bool InHeader(Hit label) => titles.Length == 1 &&
