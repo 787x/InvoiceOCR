@@ -37,14 +37,23 @@
                 <DockPanel>
                     <Button x:Name="Pause" DockPanel.Dock="Right" VerticalAlignment="Top" Content="暂停" IsEnabled="{Binding CanPause}"/>
                     <WrapPanel IsEnabled="{Binding Idle}">
-                        <TextBlock Text="目标购买方税号" VerticalAlignment="Center" Margin="0,0,8,4"/>
-                        <TextBox x:Name="TaxId" Width="189" MaxLength="60" Margin="0,0,10,4" AutomationProperties.Name="目标购买方税号"/>
+                        <TextBlock Text="购方税号（选填）" VerticalAlignment="Center" Margin="0,0,8,4"/>
+                        <TextBox x:Name="TaxId" Width="252" Margin="0,0,10,4" AutomationProperties.Name="目标购买方税号"
+                                 AcceptsReturn="True" TextWrapping="Wrap" MaxHeight="64" VerticalScrollBarVisibility="Auto"
+                                 ToolTip="多个税号用逗号或换行分隔，留空时跳过核对。"/>
                         <CheckBox x:Name="Recursive" Content="扫描子文件夹" VerticalAlignment="Center" Margin="0,0,14,4"/>
                         <Button x:Name="Start" Content="开始新任务" Background="#17685F" Foreground="White"/>
                         <Button x:Name="Resume" Content="恢复任务／重新扫描" IsEnabled="{Binding HasJob}"/>
-                        <Button x:Name="Revalidate" Content="按新税号重新校验" IsEnabled="{Binding HasJob}"/>
+                        <Button x:Name="ReviewQueue" Content="继续复核…"
+                                Visibility="{Binding HasPendingReview, Converter={StaticResource ShowWhenTrue}}"/>
+                        <Button x:Name="Revalidate" Content="应用税号并重新校验" IsEnabled="{Binding HasJob}"/>
                     </WrapPanel>
                 </DockPanel>
+                <Expander x:Name="SavedTaxChoices" Header="勾选常用购方税号" Visibility="Collapsed" IsEnabled="{Binding Idle}">
+                    <ScrollViewer MaxHeight="96" VerticalScrollBarVisibility="Auto">
+                        <WrapPanel x:Name="SavedTaxOptions" Margin="5,3,0,3"/>
+                    </ScrollViewer>
+                </Expander>
                 <Grid IsEnabled="{Binding Idle}" Margin="0,3,0,0">
                     <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
                     <TextBlock Text="历史任务" VerticalAlignment="Center" Margin="0,0,9,0"/>
@@ -71,6 +80,7 @@
                 <TextBox x:Name="Search" Width="140" Margin="0,0,7,4" AutomationProperties.Name="搜索文件名、号码或税号"/>
                 <ComboBox x:Name="Filter" Width="143" Margin="0,0,12,4" AutomationProperties.Name="处理状态筛选"/>
                 <StackPanel Orientation="Horizontal" IsEnabled="{Binding Idle}">
+                    <Button x:Name="RetryOcr" Content="重跑本地 OCR" IsEnabled="{Binding HasSelection}"/>
                     <Button x:Name="Review" Content="人工复核" IsEnabled="{Binding HasSelection}"/>
                     <Button x:Name="Export" Content="导出 Excel" IsEnabled="{Binding Finished}"/>
                     <Button x:Name="Rename" Content="预览重命名" IsEnabled="{Binding Finished}"/>

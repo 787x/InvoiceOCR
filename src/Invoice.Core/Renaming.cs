@@ -16,12 +16,14 @@ public sealed class Renaming(Store store)
     public IReadOnlyList<RenamePlan> Plan(Job job, bool includePreviouslyRenamed = true)
     {
         if (!store.GetJob(job.Id).Finished) return [];
+        var rows = store.Rows(job.Id);
+        Batch.RequireCurrentOcrRules(rows);
         var result = new List<RenamePlan>();
         var protectedPaths = store.PendingFilePaths();
         var reserved = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var occupied = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
         var nextSuffix = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-        foreach (var row in store.Rows(job.Id).Where(row => row.IsQualified && (includePreviouslyRenamed || !row.IsAtRenamedPath)))
+        foreach (var row in rows.Where(row => row.IsQualified && (includePreviouslyRenamed || !row.IsAtRenamedPath)))
         {
             string source = row.CurrentPath;
             string folder = Path.GetDirectoryName(source)!;

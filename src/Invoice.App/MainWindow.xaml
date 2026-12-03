@@ -26,16 +26,23 @@
                     <TextBox x:Name="Folder" Grid.Column="1" IsReadOnly="True" AutomationProperties.Name="发票文件夹"
                              ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}" Margin="0,0,0,6"/>
                     <Button Grid.Column="2" Content="选择文件夹…" Click="OnFolder" Margin="8,0,0,6"/>
-                    <Label Grid.Row="1" Content="_购买方税号" Target="{Binding ElementName=TaxId}" VerticalAlignment="Center"/>
-                    <TextBox x:Name="TaxId" Grid.Row="1" Grid.Column="1" MaxLength="60" Width="310"
+                    <Label Grid.Row="1" Content="_购方税号（选填）" Target="{Binding ElementName=TaxId}" VerticalAlignment="Center"/>
+                    <TextBox x:Name="TaxId" Grid.Row="1" Grid.Column="1" Width="380" AcceptsReturn="True" TextWrapping="Wrap" MaxHeight="76" VerticalScrollBarVisibility="Auto"
                              HorizontalAlignment="Left" AutomationProperties.Name="目标购买方税号"
-                             ToolTip="输入要核对的购买方纳税人识别号。"/>
+                             ToolTip="多个税号用逗号或换行分隔，留空时跳过核对。"/>
                     <CheckBox Grid.Row="1" Grid.Column="2" x:Name="Recursive" Content="包括子文件夹" VerticalAlignment="Center" Margin="12,0,3,0"/>
                 </Grid>
+                <Expander x:Name="SavedTaxChoices" Header="勾选常用购方税号" Visibility="Collapsed" IsEnabled="{Binding Idle}">
+                    <ScrollViewer MaxHeight="110" VerticalScrollBarVisibility="Auto">
+                        <WrapPanel x:Name="SavedTaxOptions" Margin="5,3,0,3"/>
+                    </ScrollViewer>
+                </Expander>
                 <WrapPanel Margin="0,9,0,0">
                     <Button Style="{StaticResource Primary}" Content="开始整理" Click="OnStart" IsEnabled="{Binding Idle}" MinWidth="128"/>
                     <Button Content="继续上次任务" Click="OnResume" IsEnabled="{Binding Idle}"
                             Visibility="{Binding CanResume, Converter={StaticResource ShowWhenTrue}}"/>
+                    <Button Content="继续复核…" Click="OnReviewPending"
+                            Visibility="{Binding HasPendingReview, Converter={StaticResource ShowWhenTrue}}"/>
                     <Button Content="暂停整理" Click="OnPause" IsEnabled="{Binding CanPause}"
                             Visibility="{Binding CanPause, Converter={StaticResource ShowWhenTrue}}"/>
                 </WrapPanel>
@@ -58,7 +65,7 @@
                         </Grid>
                         <WrapPanel>
                             <Button Content="重新扫描这个任务" Click="OnResume" IsEnabled="{Binding HasJob}"/>
-                            <Button Content="用输入的新税号核对" Click="OnTax" IsEnabled="{Binding HasJob}"/>
+                            <Button Content="应用税号并重新校验" Click="OnTax" IsEnabled="{Binding HasJob}"/>
                             <Button Content="撤销改名…" Click="OnUndo" IsEnabled="{Binding HasJob}"/>
                         </WrapPanel>
                     </StackPanel>
@@ -107,6 +114,7 @@
                 <WrapPanel Grid.Row="3" IsEnabled="{Binding Idle}" Margin="0,8,0,0"
                            Visibility="{Binding HasRows, Converter={StaticResource ShowWhenTrue}}">
                     <Button Content="查看原件和详情" Click="OnViewInvoice" IsEnabled="{Binding HasSelection}"/>
+                    <Button Content="重跑本地 OCR" Click="OnRetryOcr" IsEnabled="{Binding HasSelection}"/>
                     <Button Content="人工复核…" Click="OnReview" IsEnabled="{Binding HasSelection}"/>
                     <Button Style="{StaticResource Primary}" Content="导出 Excel…" Click="OnExport" IsEnabled="{Binding Finished}"/>
                     <Button Content="按金额改名…" Click="OnRename" IsEnabled="{Binding Finished}"/>

@@ -659,6 +659,70 @@ public class WorkflowTests
     }
 
     [Fact]
+    public void BlankTargetAllowsOtherwiseQualifiedInvoicesAndCanBeAppliedOrCleared()
+    {
+        using var temp = new TestFolder();
+        temp.Write("01.pdf", PdfFixture.Invoice());
+        temp.Write("02.pdf", PdfFixture.Invoice(124, missingDate: true));
+        using var store = new Store(temp.Database);
+        var counter = new CountingRecognizer(new NativeRecognizer(new Pdfium()));
+        var batch = new Batch(store, counter);
+        var job = batch.Run(store.AddJob(temp.Files, Settings() with { BuyerTaxId = "  " }), null, default).Job;
+        Assert.Empty(job.Settings.BuyerTaxId);
+        var rows = store.Rows(job.Id);
+        Assert.Equal(ValidationState.Qualified, rows[0].Validation);
+        Assert.Equal(ValidationState.Pending, rows[1].Validation);
+        batch.CheckCurrent(job);
+        new ExcelExport(store).Save(job, Path.Combine(temp.Root, "no-target.xlsx"), () => batch.CheckCurrent(job));
+        Assert.Single(new Renaming(store).Plan(job));
+
+        job = batch.Revalidate(job, PdfFixture.Seller);
+        Assert.Equal(ValidationState.TaxMismatch, store.GetRow(rows[0].Id).Validation);
+        Assert.Equal(ExportState.Outdated, store.GetRow(rows[0].Id).Export);
+        Assert.Empty(new Renaming(store).Plan(job));
+
+        job = batch.Revalidate(job, "");
+        batch.CheckCurrent(job);
+        Assert.Empty(job.Settings.BuyerTaxId);
+        Assert.Equal(ValidationState.Qualified, store.GetRow(rows[0].Id).Validation);
+        Assert.Equal(ValidationState.Pending, store.GetRow(rows[1].Id).Validation);
+        Assert.Equal(2, counter.Calls);
+    }
+
+    [Fact]
+    public void MultipleTargetsMatchAnyTaxIdAndNormalizeBeforePersisting()
+    {
+        using var temp = new TestFolder();
+        const string otherTax = "91300000555555555C";
+        temp.Write("01.pdf", PdfFixture.Invoice(123, buyer: PdfFixture.Buyer));
+        temp.Write("02.pdf", PdfFixture.Invoice(124, buyer: PdfFixture.Seller, seller: otherTax));
+        temp.Write("03.pdf", PdfFixture.Invoice(125, buyer: otherTax));
+        using var store = new Store(temp.Database);
+        var counter = new CountingRecognizer(new NativeRecognizer(new Pdfium()));
+        var batch = new Batch(store, counter);
+        var input = $" {PdfFixture.Seller.ToLowerInvariant()}，{PdfFixture.Buyer}\r\n{PdfFixture.Seller} ";
+        var job = batch.Run(store.AddJob(temp.Files, Settings() with { BuyerTaxId = input }), null, default).Job;
+        string canonical = $"{PdfFixture.Buyer}, {PdfFixture.Seller}";
+        Assert.Equal(canonical, job.Settings.BuyerTaxId);
+        Assert.Equal(canonical, store.GetJob(job.Id).Settings.BuyerTaxId);
+        Assert.Equal(new[] { ValidationState.Qualified, ValidationState.Qualified, ValidationState.TaxMismatch },
+            store.Rows(job.Id).Select(row => row.Validation));
+        batch.CheckCurrent(job);
+        var workbook = Path.Combine(temp.Root, "targets.xlsx");
+        new ExcelExport(store).Save(job, workbook, () => batch.CheckCurrent(job));
+        using (var book = new XLWorkbook(workbook))
+            Assert.Equal(2, book.Worksheet("合格发票").RowsUsed().Skip(1).Count());
+        Assert.Equal(2, new Renaming(store).Plan(job).Count);
+
+        job = batch.Revalidate(job, $"{PdfFixture.Seller}；{PdfFixture.Buyer}");
+        Assert.Equal(canonical, job.Settings.BuyerTaxId);
+        Assert.All(store.Rows(job.Id).Where(row => row.IsQualified), row => Assert.Equal(ExportState.Exported, row.Export));
+        Assert.Throws<ArgumentException>(() => batch.Revalidate(job, $"{PdfFixture.Buyer}, invalid"));
+        Assert.Equal(canonical, store.GetJob(job.Id).Settings.BuyerTaxId);
+        Assert.Equal(3, counter.Calls);
+    }
+
+    [Fact]
     public void MissingFileDuringReviewInvalidatesTheJobAndItsExport()
     {
         using var temp = new TestFolder();

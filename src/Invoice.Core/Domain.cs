@@ -5,7 +5,7 @@ using System.Text.RegularExpressions;
 
 namespace Invoice.Core;
 
-public enum RecognitionState { Native, NeedsOcr, Review, Error }
+public enum RecognitionState { Native, NeedsOcr, Review, Error, LocalConsensus, LocalDisputed, OcrUnavailable, OcrFailed }
 public enum ValidationState { Pending, Qualified, TaxMismatch, DuplicateFile, DuplicateInvoice, Conflict, Stale, AwaitingScan }
 public enum MoveState { None, Pending, Renamed, Failed, Undone }
 public enum ExportState { None, Exported, Outdated }
@@ -19,12 +19,71 @@ public record Fields(
     string? SellerTaxId = null, decimal? NetAmount = null, decimal? TaxAmount = null, string? UpperTotal = null);
 
 public record Evidence(string Field, int Page, double Left, double Bottom, double Right, double Top, string Raw);
-public record Recognition(RecognitionState State, string Source, string Version, Cardinality Cardinality,
-    Fields Fields, Evidence[] Evidence, string[] Reasons, ConfirmedFields? Confirmed = null)
+
+public record DuplicateEvidence(Fields Fields, ConfirmedFields Confirmed, bool BuyerNameTrusted = false)
 {
-    public bool HasConfirmed(ConfirmedFields field) => Confirmed?.HasFlag(field) ?? State == RecognitionState.Native;
+    internal const ConfirmedFields AllFields =
+        ConfirmedFields.Identity | ConfirmedFields.Date | ConfirmedFields.Amount | ConfirmedFields.BuyerTaxId;
+    private bool HasBuyerName => BuyerNameTrusted && !string.IsNullOrWhiteSpace(Fields.BuyerName);
+
+    // Keep newer confirmed values. Older values can fill only the same identity's unresolved fields.
+    internal static DuplicateEvidence? Combine(DuplicateEvidence? newer, DuplicateEvidence? older)
+    {
+        if (newer is null) return older;
+        older = older?.UnresolvedBy(newer);
+        if (older is null) return newer;
+        return newer with
+        {
+            Fields = newer.Fields with
+            {
+                InvoiceDate = older.Confirmed.HasFlag(ConfirmedFields.Date) ? older.Fields.InvoiceDate : newer.Fields.InvoiceDate,
+                TotalAmount = older.Confirmed.HasFlag(ConfirmedFields.Amount) ? older.Fields.TotalAmount : newer.Fields.TotalAmount,
+                BuyerTaxId = older.Confirmed.HasFlag(ConfirmedFields.BuyerTaxId) ? older.Fields.BuyerTaxId : newer.Fields.BuyerTaxId,
+                BuyerName = older.HasBuyerName ? older.Fields.BuyerName : newer.Fields.BuyerName
+            },
+            Confirmed = newer.Confirmed | older.Confirmed,
+            BuyerNameTrusted = newer.BuyerNameTrusted || older.BuyerNameTrusted
+        };
+    }
+
+    internal DuplicateEvidence? UnresolvedBy(DuplicateEvidence? current)
+    {
+        if (current is null) return this;
+        if (InvoiceRules.Identity(Fields) != InvoiceRules.Identity(current.Fields)) return null;
+        var verified = current.Confirmed;
+        if (current.Fields.InvoiceDate is null) verified &= ~ConfirmedFields.Date;
+        if (current.Fields.TotalAmount is null) verified &= ~ConfirmedFields.Amount;
+        if (current.Fields.BuyerTaxId is null) verified &= ~ConfirmedFields.BuyerTaxId;
+        var remaining = Confirmed & ~verified & ~ConfirmedFields.Identity;
+        bool keepName = HasBuyerName && !current.HasBuyerName;
+        return remaining != ConfirmedFields.None || keepName
+            ? this with { Confirmed = remaining | ConfirmedFields.Identity, BuyerNameTrusted = keepName }
+            : null;
+    }
 }
-public record ManualReview(Fields Fields, DateTimeOffset Time, string Note, string? ContentHash = null);
+public record Recognition(RecognitionState State, string Source, string Version, Cardinality Cardinality,
+    Fields Fields, Evidence[] Evidence, string[] Reasons, ConfirmedFields? Confirmed = null, LocalOcrDetails? Local = null, bool ForcedOcr = false, bool ModelMultipleRisk = false, string? OcrRulesVersion = null, bool StoredConflictOnly = false, DuplicateEvidence? RetainedDuplicateEvidence = null,
+    ConfirmedFields RetainedNativeConflicts = ConfirmedFields.None, bool RetainedDefiniteMultipleRisk = false)
+{
+    [JsonIgnore] public bool IsTrusted => State == RecognitionState.Native ||
+        State == RecognitionState.LocalConsensus && Cardinality == Cardinality.Single &&
+        HasConfirmed(ConfirmedFields.Identity | ConfirmedFields.Date | ConfirmedFields.Amount | ConfirmedFields.BuyerTaxId);
+    [JsonIgnore] public bool HasModelMultipleRisk => ModelMultipleRisk ||
+        Local?.Xiaomi?.Cardinality == Cardinality.Multiple || Local?.Paddle?.Cardinality == Cardinality.Multiple;
+    [JsonIgnore] public bool IsDefiniteMultiple => RetainedDefiniteMultipleRisk || Local?.Native?.Cardinality == Cardinality.Multiple ||
+        Cardinality == Cardinality.Multiple && !HasModelMultipleRisk;
+    [JsonIgnore] internal bool CanReuseLocalCache =>
+        OcrRulesVersion == LocalInvoiceOcr.RulesVersion && !StoredConflictOnly &&
+        RetainedDuplicateEvidence is null && RetainedNativeConflicts == ConfirmedFields.None && !RetainedDefiniteMultipleRisk &&
+        !(ModelMultipleRisk && Local?.Xiaomi?.Cardinality != Cardinality.Multiple && Local?.Paddle?.Cardinality != Cardinality.Multiple) &&
+        State is RecognitionState.LocalConsensus or RecognitionState.LocalDisputed &&
+        Local?.Xiaomi?.Failed != true && Local?.Paddle?.Failed != true && Local?.Xiaomi?.Execution?.Reduced != true;
+    public bool HasConfirmed(ConfirmedFields field) => Confirmed?.HasFlag(field) ?? State == RecognitionState.Native;
+    internal DuplicateEvidence? ConfirmedDuplicateEvidence() =>
+        HasConfirmed(ConfirmedFields.Identity) && InvoiceRules.Identity(Fields) is not null
+            ? new(Fields, Confirmed ?? DuplicateEvidence.AllFields, IsTrusted) : null;
+}
+public record ManualReview(Fields Fields, DateTimeOffset Time, string Note, string? ContentHash = null, string? ResolvedMultipleRiskVersion = null);
 public interface IInvoiceRecognizer
 {
     string Version { get; }
@@ -33,17 +92,21 @@ public interface IInvoiceRecognizer
 
 public record JobSettings(string BuyerTaxId, bool Recursive, bool AutoRename, string OutputDirectory);
 public record Preferences(string BuyerTaxId = "", bool Recursive = false, bool AutoRename = false,
-    bool SoftwareRendering = false, string OutputDirectory = "", bool ClassicLayout = false);
+    bool SoftwareRendering = false, string OutputDirectory = "", bool ClassicLayout = false, LocalOcrSettings? LocalOcr = null,
+    string SavedBuyerTaxIds = "");
 public record Job(long Id, string Folder, JobSettings Settings, DateTimeOffset Created, bool Finished,
     string[]? RecoveryDeferredPaths = null);
 public record InvoiceRow(long Id, long JobId, string OriginalPath, string CurrentPath, string? Hash,
     Recognition? Automatic, ManualReview? Review, ValidationState Validation, string Message,
     MoveState Move, ExportState Export, string FileMessage, long? DuplicateContentOf = null, DateTimeOffset? ReadAt = null)
 {
+    [JsonIgnore] public bool HasUnresolvedMultipleRisk => Automatic is { } automatic &&
+        (automatic.IsDefiniteMultiple || automatic.HasModelMultipleRisk &&
+            (Review is null || Review.ContentHash != Hash || Review.ResolvedMultipleRiskVersion != automatic.Version));
     [JsonIgnore] public Fields Fields => Review?.Fields ?? Automatic?.Fields ?? new();
     [JsonIgnore] internal bool RecoveryProtected { get; init; }
     [JsonIgnore] public bool FileOperationPending => RecoveryProtected || Move == MoveState.Pending;
-    [JsonIgnore] public bool IsQualified => !FileOperationPending && Validation == ValidationState.Qualified && Hash is not null;
+    [JsonIgnore] public bool IsQualified => !FileOperationPending && Validation == ValidationState.Qualified && Hash is not null && !HasUnresolvedMultipleRisk;
     [JsonIgnore] public bool IsAtRenamedPath => !StringComparer.OrdinalIgnoreCase.Equals(OriginalPath, CurrentPath);
     [JsonIgnore] public string NameAdvice => !IsAtRenamedPath ? "" : Validation switch
     {
@@ -54,13 +117,49 @@ public record InvoiceRow(long Id, long JobId, string OriginalPath, string Curren
         _ when Fields.TotalAmount is decimal amount && !Normalize.HasAmountName(CurrentPath, amount) => "需重新改名",
         _ => ""
     };
-    public bool HasConfirmed(ConfirmedFields field) =>
-        !FileOperationPending && Validation is not (ValidationState.AwaitingScan or ValidationState.Stale) && Hash is not null &&
-        Automatic?.Cardinality != Cardinality.Multiple && (Review is not null || Automatic?.HasConfirmed(field) == true);
-    [JsonIgnore] public string Name => Path.GetFileName(OriginalPath);
-    [JsonIgnore] public string Status => RecoveryProtected ? "文件操作待恢复" : Validation switch
+    [JsonIgnore] internal bool HasCurrentSource => !FileOperationPending && Hash is not null &&
+        Validation is not (ValidationState.AwaitingScan or ValidationState.Stale);
+    [JsonIgnore] internal bool HasOcrConflictEvidence
     {
-        ValidationState.Qualified => Review is null ? "原生解析通过" : "人工复核通过",
+        get
+        {
+            if (Automatic is not { } automatic) return false;
+            if (HasUnresolvedMultipleRisk) return true;
+            if (automatic.Local is not { } local) return false;
+            if (Review is not null ||
+                automatic.State is not (RecognitionState.LocalDisputed or RecognitionState.LocalConsensus) && !automatic.StoredConflictOnly)
+                return false;
+            if (automatic.RetainedNativeConflicts != ConfirmedFields.None || automatic.RetainedDuplicateEvidence is not null ||
+                automatic.ConfirmedDuplicateEvidence() is not null)
+                return true;
+            var identity = OcrFields.ConfirmedNativeIdentity(local.Native);
+            return OcrFields.DuplicateEvidenceFromAgreedAmount(local, identity) is not null ||
+                identity is not null && (OcrFields.HasCompetingIdentity(local, identity) ||
+                    OcrFields.HasCompetingAmount(local, local.Native!, identity));
+        }
+    }
+    [JsonIgnore] internal bool CanReplayImageConflict =>
+        Automatic is { State: RecognitionState.LocalDisputed, Local.Native: null } automatic &&
+        (automatic.StoredConflictOnly || automatic.OcrRulesVersion != LocalInvoiceOcr.RulesVersion) &&
+        HasOcrConflictEvidence;
+    [JsonIgnore] internal bool UsesLocalEvidenceForOutput => HasCurrentSource && Review is null && !HasUnresolvedMultipleRisk &&
+        Automatic is { } automatic &&
+        (automatic.State == RecognitionState.LocalConsensus || HasOcrConflictEvidence ||
+            (automatic.Local is not null ||
+                automatic.State is RecognitionState.LocalDisputed or RecognitionState.OcrFailed or RecognitionState.OcrUnavailable) &&
+            (automatic.Confirmed.GetValueOrDefault() != ConfirmedFields.None ||
+                automatic.Local?.Native is { Cardinality: Cardinality.Single } native && native.HasConfirmed(ConfirmedFields.Identity)));
+    [JsonIgnore] internal bool UsesOldOcrRules =>
+        UsesLocalEvidenceForOutput && Automatic!.OcrRulesVersion != LocalInvoiceOcr.RulesVersion;
+    public bool HasConfirmed(ConfirmedFields field) =>
+        HasCurrentSource && !HasUnresolvedMultipleRisk && (Review is not null || Automatic?.HasConfirmed(field) == true);
+    [JsonIgnore] public string Name => Path.GetFileName(OriginalPath);
+    [JsonIgnore] public string Status => RecoveryProtected ? "文件操作待恢复" :
+        Automatic?.IsDefiniteMultiple == true ? "多页或多票，须拆分" :
+        HasUnresolvedMultipleRisk ? "疑似多票，待核实" : Validation switch
+    {
+        ValidationState.Qualified => Review is not null ? "人工复核通过" :
+            Automatic?.State == RecognitionState.LocalConsensus ? "本地双模型一致" : "原生解析通过",
         ValidationState.TaxMismatch => "购买方税号不匹配",
         ValidationState.DuplicateFile => "文件内容重复",
         ValidationState.DuplicateInvoice => "重复发票",
@@ -70,6 +169,9 @@ public record InvoiceRow(long Id, long JobId, string OriginalPath, string Curren
         _ => Automatic?.State switch
         {
             RecognitionState.NeedsOcr when Review is null => "待 OCR",
+            RecognitionState.OcrUnavailable when Review is null => "OCR 模型未配置或不可用",
+            RecognitionState.OcrFailed when Review is null => "OCR 推理失败，待复核",
+            RecognitionState.LocalDisputed when Review is null => "本地 OCR 有争议，待复核",
             RecognitionState.Error when Review is null => "读取或解析失败",
             null => "待处理",
             _ => "待人工复核"
@@ -98,7 +200,26 @@ public static class Normalize
         var normalized = Compact(value).ToUpperInvariant();
         return Regex.IsMatch(normalized, @"\A[A-Z0-9]{1,40}\z") ? normalized : null;
     }
-    public const string TargetTaxIdHint = "请输入 15 位数字税号或包含数字的 18 位字母数字税号。";
+    public const string TargetTaxIdHint = "目标购买方税号可留空。请输入 15 位数字税号或包含数字的 18 位字母数字税号，多个税号用逗号或换行分隔。";
+
+    public static string[] SplitTargetTaxIds(string? value) =>
+        (value ?? "").Split([',', '，', '、', ';', '；', '\r', '\n'], StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
+
+    public static string[]? TargetTaxIds(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return [];
+        string[] entries = SplitTargetTaxIds(value);
+        var normalized = new SortedSet<string>(StringComparer.Ordinal);
+        foreach (string entry in entries)
+        {
+            if (TargetTaxId(entry) is not { } tax) return null;
+            normalized.Add(tax);
+        }
+        return normalized.Count > 0 ? normalized.ToArray() : null;
+    }
+
+    public static string? OptionalTargetTaxIds(string? value) =>
+        TargetTaxIds(value) is { } targets ? string.Join(", ", targets) : null;
     public static string? TargetTaxId(string? value)
     {
         var tax = TaxId(value);
@@ -160,6 +281,7 @@ public static class InvoiceRules
 
     public static IReadOnlyList<InvoiceRow> Validate(IReadOnlyList<InvoiceRow> rows, string target)
     {
+        var targets = Normalize.TargetTaxIds(target)?.ToHashSet(StringComparer.Ordinal);
         var seen = new Dictionary<string, long>(StringComparer.Ordinal);
         var result = rows.Select(row =>
         {
@@ -170,37 +292,42 @@ public static class InvoiceRules
                 if (seen.TryGetValue(hash, out var id)) first = id;
                 else seen.Add(hash, row.Id);
             }
-            return Check(row with { DuplicateContentOf = first }, target);
+            return Check(row with { DuplicateContentOf = first }, target, targets);
         }).ToArray();
-        var identified = result.Select((row, index) => (row, index, identity: Identity(row.Fields)))
-            .Where(x => x.identity is not null && x.row.HasConfirmed(ConfirmedFields.Identity)).ToArray();
+        var identified = result.SelectMany(DuplicateObservations).ToArray();
         var conflictingIdentities = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var group in identified
-            .GroupBy(x => x.row.Hash, StringComparer.Ordinal))
+        foreach (var group in identified.GroupBy(x => result[x.Index].Hash, StringComparer.Ordinal))
         {
-            if (group.Select(x => x.identity).Distinct(StringComparer.Ordinal).Skip(1).Any())
-                foreach (var item in group) conflictingIdentities.Add(item.identity!);
+            if (group.Select(x => x.Identity).Distinct(StringComparer.Ordinal).Skip(1).Any())
+                foreach (var item in group) conflictingIdentities.Add(item.Identity);
         }
-        foreach (var group in identified.GroupBy(x => x.identity!, StringComparer.Ordinal))
+        foreach (var group in identified.GroupBy(x => x.Identity, StringComparer.Ordinal))
         {
-            var copies = group.OrderBy(x => x.row.Id).ToArray();
-            var names = copies.Where(x => x.row.Review is not null || x.row.Automatic?.State == RecognitionState.Native)
-                .Select(x => Normalize.Compact(x.row.Fields.BuyerName)).Where(x => x.Length > 0);
+            var members = group.Select(x => x.Index).Distinct().OrderBy(index => result[index].Id).ToArray();
+            var names = group.Where(x => x.Evidence.BuyerNameTrusted)
+                .Select(x => Normalize.Compact(x.Evidence.Fields.BuyerName)).Where(name => name.Length > 0);
             string? conflict = conflictingIdentities.Contains(group.Key) ? "相同文件内容对应不同发票标识，请核对人工录入及原件。" :
+                members.Length > 1 && group.Any(x => x.UnresolvedIdentity)
+                    ? "同一原生发票标识涉及未解决的双 OCR 标识冲突，请核对原件。" :
+                members.Length > 1 && group.Any(x => x.UnresolvedAmount)
+                    ? "同一发票标识涉及可靠原生金额与双 OCR 金额冲突，请核对原件。" :
                 Differs(ConfirmedFields.Date, f => f.InvoiceDate) || Differs(ConfirmedFields.Amount, f => f.TotalAmount) ||
                 Differs(ConfirmedFields.BuyerTaxId, f => f.BuyerTaxId)
-                    ? "同一发票标识的已确认开票日期、金额或购买方税号不一致。" :
+                    ? "同一发票标识的可靠开票日期、金额或购买方税号证据不一致。" :
                 names.Distinct(StringComparer.Ordinal).Skip(1).Any() ? "同一发票标识的购买方名称不一致。" : null;
             if (conflict is not null)
             {
-                foreach (var (row, index, _) in copies)
-                    result[index] = row with { Validation = ValidationState.Conflict, Message = conflict + row.Message };
+                foreach (int index in members)
+                    result[index] = result[index] with { Validation = ValidationState.Conflict, Message = conflict + result[index].Message };
                 continue;
             }
-            var comparable = copies.Where(x => x.row.Validation is ValidationState.Qualified or ValidationState.TaxMismatch).ToArray();
-            foreach (var (row, index, _) in comparable.Skip(1))
+            // Native observations only protect the group. Only final confirmed rows may represent a duplicate.
+            var comparable = group.Where(x => x.IsFinal && result[x.Index].Validation is
+                ValidationState.Qualified or ValidationState.TaxMismatch).Select(x => x.Index).OrderBy(index => result[index].Id).ToArray();
+            foreach (int index in comparable.Skip(1))
             {
-                var first = comparable[0].row;
+                var first = result[comparable[0]];
+                var row = result[index];
                 result[index] = row with
                 {
                     Validation = row.Hash == first.Hash ? ValidationState.DuplicateFile : ValidationState.DuplicateInvoice,
@@ -208,14 +335,55 @@ public static class InvoiceRules
                 };
             }
 
-            bool Differs<T>(ConfirmedFields field, Func<Fields, T> select) => copies
-                .Where(x => x.row.HasConfirmed(field)).Select(x => select(x.row.Fields))
+            bool Differs<T>(ConfirmedFields field, Func<Fields, T> select) => group
+                .Where(x => x.Evidence.Confirmed.HasFlag(field))
+                .Select(x => select(x.Evidence.Fields))
                 .Where(value => value is not null).Distinct().Skip(1).Any();
         }
         return result;
     }
 
-    private static InvoiceRow Check(InvoiceRow row, string target)
+    private static IEnumerable<DuplicateObservation> DuplicateObservations(InvoiceRow row, int index)
+    {
+        if (!row.HasCurrentSource || row.HasUnresolvedMultipleRisk) yield break;
+        if (row.HasConfirmed(ConfirmedFields.Identity) && Identity(row.Fields) is { } identity)
+        {
+            var evidence = row.Review is not null
+                ? new DuplicateEvidence(row.Fields, DuplicateEvidence.AllFields, BuyerNameTrusted: true)
+                : row.Automatic!.ConfirmedDuplicateEvidence()!;
+            yield return new(index, identity, evidence, IsFinal: true);
+        }
+        if (row.Review is not null || row.Automatic is not { Local: { } local } automatic)
+            yield break;
+
+        var retained = automatic.RetainedDuplicateEvidence;
+        if (retained is not null && Identity(retained.Fields) is { } retainedIdentity)
+            yield return new(index, retainedIdentity, retained);
+        if (automatic.IsTrusted && automatic.RetainedNativeConflicts == ConfirmedFields.None) yield break;
+
+        var nativeIdentity = OcrFields.ConfirmedNativeIdentity(local.Native);
+        if (automatic.StoredConflictOnly)
+        {
+            if (retained?.Confirmed.HasFlag(ConfirmedFields.Amount) != true &&
+                OcrFields.DuplicateEvidenceFromAgreedAmount(local, nativeIdentity) is { } replayed &&
+                Identity(replayed.Fields) is { } replayedIdentity)
+                yield return new(index, replayedIdentity, replayed);
+        }
+
+        if (nativeIdentity is null || local.Native?.ConfirmedDuplicateEvidence() is not { } native)
+            yield break;
+        // A competing OCR identity only raises a group-level warning when both engines support it.
+        // It never becomes a second identity under which this file participates in duplicate handling.
+        var nativeConflicts = OcrFields.NativeConflictFields(local) | automatic.RetainedNativeConflicts;
+        yield return new(index, nativeIdentity, native with { BuyerNameTrusted = false },
+            UnresolvedIdentity: nativeConflicts.HasFlag(ConfirmedFields.Identity),
+            UnresolvedAmount: nativeConflicts.HasFlag(ConfirmedFields.Amount));
+    }
+
+    private record DuplicateObservation(int Index, string Identity, DuplicateEvidence Evidence, bool IsFinal = false,
+        bool UnresolvedIdentity = false, bool UnresolvedAmount = false);
+
+    private static InvoiceRow Check(InvoiceRow row, string target, HashSet<string>? targets)
     {
         if (row.FileOperationPending)
             return row with { Validation = ValidationState.AwaitingScan, Message = "文件操作待恢复，解除保护后请重新扫描。" };
@@ -223,9 +391,11 @@ public static class InvoiceRules
             return row;
         var automatic = row.Automatic;
         var fields = row.Fields;
-        if (automatic?.Cardinality == Cardinality.Multiple)
-            return row with { Validation = ValidationState.Pending, Message = "文件可能包含多张发票，整份文件需要另行处理。" };
-        if (row.Review is null && automatic?.State != RecognitionState.Native || row.Hash is null)
+        if (row.HasUnresolvedMultipleRisk)
+            return row with { Validation = ValidationState.Pending, Message = automatic!.IsDefiniteMultiple
+                ? "文件确认含多页或多张发票，请先拆分。"
+                : "识别引擎报告可能含多张发票，请核对整个原件的单票条件。" };
+        if (row.Review is null && automatic?.IsTrusted != true || row.Hash is null)
             return row with { Validation = ValidationState.Pending, Message = automatic is null ? "尚未处理。" : string.Join(" ", automatic.Reasons) };
         if (Identity(fields) is null || Normalize.Number(fields.InvoiceNumber) != fields.InvoiceNumber ||
             fields.InvoiceDate is not { Year: >= 1900 } || fields.TotalAmount is not decimal total ||
@@ -234,9 +404,11 @@ public static class InvoiceRules
             return row with { Validation = ValidationState.Pending, Message = "发票号码、开票日期、金额或购买方税号无法确认，传统票还需要发票代码。" };
         if (AmountProblem(fields) is { } reason)
             return row with { Validation = ValidationState.Pending, Message = reason };
-        if (Normalize.TargetTaxId(target) != target)
+        if (targets is null)
             return row with { Validation = ValidationState.Pending, Message = Normalize.TargetTaxIdHint };
-        return fields.BuyerTaxId == target
+        if (targets.Count == 0)
+            return row with { Validation = ValidationState.Qualified, Message = "可执行的金额校验通过。任务未设置目标购买方税号。" };
+        return targets.Contains(fields.BuyerTaxId)
             ? row with { Validation = ValidationState.Qualified, Message = "购买方税号及可执行的金额校验通过。" }
             : row with { Validation = ValidationState.TaxMismatch, Message = $"实际税号 {fields.BuyerTaxId}，目标税号 {target}。" };
     }

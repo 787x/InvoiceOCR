@@ -1,0 +1,78 @@
+using System.IO;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+using Invoice.Core;
+using PhotoSauce.MagicScaler;
+
+namespace Invoice.App;
+
+internal sealed class OcrImageReader(IPdfPageRenderer pdf, int rotate) : IOcrImageReader
+{
+    public OcrPage Read(byte[] snapshot, bool isPdf, int maxEdge, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        BitmapSource image;
+        int width, height, orientation, pdfRotation = 0;
+        PageBounds? pdfBounds = null;
+        if (isPdf)
+        {
+            var page = pdf.Render(snapshot, 0, maxEdge);
+            if (page.PageCount != 1) throw new MultipleOcrPagesException();
+            pdfBounds = page.Bounds;
+            pdfRotation = page.Rotation;
+            width = page.Width;
+            height = page.Height;
+            orientation = 1;
+            image = BitmapSource.Create(width, height, 96, 96, System.Windows.Media.PixelFormats.Bgr32, null, page.Bgra, width * 4);
+        }
+        else
+        {
+            var info = ImageFileInfo.Load(snapshot);
+            if (info.Frames.Count > 1 || Animated(snapshot)) throw new MultipleOcrPagesException();
+            if (info.Frames.Count != 1) throw new InvalidDataException("无法读取图像帧。");
+            var frame = info.Frames[0];
+            (width, height, orientation) = (frame.Width, frame.Height, (int)frame.ExifOrientation);
+            if (orientation >= 5) (width, height) = (height, width);
+            if (width < 1 || height < 1 || width > 20000 || height > 20000 || (long)width * height > 48_000_000)
+                throw new InvalidDataException("图片尺寸超出处理范围。");
+            using var scaled = new MemoryStream();
+            var settings = new ProcessImageSettings
+            {
+                Width = Math.Min(maxEdge, frame.Width), Height = Math.Min(maxEdge, frame.Height), ResizeMode = CropScaleMode.Max,
+                OrientationMode = OrientationMode.Normalize, MatteColor = System.Drawing.Color.White
+            };
+            settings.TrySetEncoderFormat(ImageMimeTypes.Png);
+            using var input = new MemoryStream(snapshot, writable: false);
+            MagicImageProcessor.ProcessImage(input, scaled, settings);
+            scaled.Position = 0;
+            image = BitmapDecoder.Create(scaled, BitmapCreateOptions.IgnoreColorProfile, BitmapCacheOption.OnLoad).Frames[0];
+        }
+        token.ThrowIfCancellationRequested();
+        if (rotate != 0) image = new TransformedBitmap(image, new RotateTransform(rotate));
+        using var output = new MemoryStream();
+        var encoder = new PngBitmapEncoder();
+        encoder.Frames.Add(BitmapFrame.Create(image));
+        encoder.Save(output);
+        if (output.Length > 48 * 1024 * 1024) throw new InvalidDataException("OCR PNG 超过处理上限。");
+        return new(output.ToArray(), image.PixelWidth, image.PixelHeight, width, height, orientation, ExtraRotation: rotate, PdfBounds: pdfBounds, PdfRotation: pdfRotation);
+    }
+
+    private static bool Animated(ReadOnlySpan<byte> data)
+    {
+        // The PNG decoder can expose an APNG as a single frame. Fail closed on its animation chunk.
+        if (data.Length >= 8 && data[..8].SequenceEqual(new byte[] { 137, 80, 78, 71, 13, 10, 26, 10 }))
+        {
+            int offset = 8;
+            while (offset <= data.Length - 12)
+            {
+                if (data.Slice(offset + 4, 4).SequenceEqual("acTL"u8)) return true;
+                uint length = System.Buffers.Binary.BinaryPrimitives.ReadUInt32BigEndian(data.Slice(offset, 4));
+                if (length > data.Length - offset - 12) throw new InvalidDataException("PNG 数据块长度无效。");
+                offset += (int)length + 12;
+            }
+        }
+        // VP8X bit 1 indicates the presence of animation, even when only one frame is decoded.
+        return data.Length >= 21 && data[..4].SequenceEqual("RIFF"u8) && data.Slice(8, 8).SequenceEqual("WEBPVP8X"u8) &&
+            (data[20] & 2) != 0;
+    }
+}

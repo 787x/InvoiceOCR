@@ -1,3 +1,5 @@
+using System.Diagnostics;
+using System.Text.Json;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
@@ -49,8 +51,20 @@ public sealed class WpfWorkflowTests
                     Assert.Equal(historyFolder, ((TextBox)window.FindName("Folder")).Text);
                     Assert.Equal(PdfFixture.Buyer, ((TextBox)window.FindName("TaxId")).Text);
                     Assert.False(((CheckBox)window.FindName("Recursive")).IsChecked);
+                    var saveTaxes = InDialog(app, "软件设置", dialog =>
+                    {
+                        var input = Children<TextBox>(dialog).Single(box =>
+                            System.Windows.Automation.AutomationProperties.GetName(box).StartsWith("常用购买方税号"));
+                        input.Text = $"{PdfFixture.Seller}\n{PdfFixture.Buyer}";
+                        Click(dialog, "保存设置");
+                    });
+                    Click(window, "设置");
+                    await saveTaxes;
+                    await WaitFor(() => vm.Idle);
+                    using (var store = new Store(temp.Database))
+                        Assert.Equal($"{PdfFixture.Buyer}, {PdfFixture.Seller}", store.ReadPreferences().SavedBuyerTaxIds);
                     SetText(window, "Folder", temp.Files);
-                    SetText(window, "TaxId", PdfFixture.Buyer);
+                    SetText(window, "TaxId", "");
                     Click(window, "开始整理");
                     Assert.False(vm.Idle);
                     Assert.True(vm.CanPause);
@@ -61,9 +75,20 @@ public sealed class WpfWorkflowTests
                     }, DispatcherPriority.Background);
                     await WaitFor(() => vm.Idle);
                     Assert.False(vm.Job!.Finished);
+                    var automaticReview = InDialog(app, "人工复核", async dialog =>
+                    {
+                        Assert.Contains(Children<TextBlock>(dialog), text => text.Text.StartsWith("待复核 1 /"));
+                        await WaitFor(() => ReviewPreview(dialog).Source is not null);
+                        double fittedWidth = ReviewPreview(dialog).Width;
+                        Click(dialog, "放大 150%");
+                        Assert.True(ReviewPreview(dialog).Width > fittedWidth);
+                        Click(dialog, "稍后复核");
+                    });
                     Click(window, "继续上次任务");
+                    await automaticReview;
                     await WaitFor(() => vm.Idle);
                     Assert.True(vm.Job!.Finished);
+                    Assert.Empty(vm.Job.Settings.BuyerTaxId);
                     Assert.Equal(503, vm.Rows.Count);
                     Assert.Single(vm.Rows, r => r.Validation == ValidationState.Qualified);
                     var grid = (DataGrid)window.FindName("Results");
@@ -73,8 +98,9 @@ public sealed class WpfWorkflowTests
                     await OpenPreview(vm.Rows[0], true);
 
                     grid.SelectedItem = vm.Rows[1];
-                    Task review = InDialog(app, "人工复核", dialog =>
+                    Task review = InDialog(app, "人工复核", async dialog =>
                     {
+                        await WaitFor(() => ReviewPreview(dialog).Source is not null);
                         var date = Children<TextBox>(dialog).Single(x =>
                             System.Windows.Automation.AutomationProperties.GetName(x).StartsWith("开票日期"));
                         date.Text = "2026-12-01";
@@ -85,6 +111,7 @@ public sealed class WpfWorkflowTests
                     await review;
                     await WaitFor(() => vm.Idle);
                     Assert.Equal(2, vm.Rows.Count(r => r.Validation == ValidationState.Qualified));
+                    await ReviewModelConflict(vm.Rows[1]);
 
                     Task rename = InDialog(app, "重命名计划", dialog => Click(dialog, "执行 2 项重命名"));
                     Click(window, "按金额改名…");
@@ -94,6 +121,29 @@ public sealed class WpfWorkflowTests
                     Assert.True(File.Exists(Path.Combine(temp.Files, "68.90_2.pdf")));
                     Assert.Equal(2, vm.Rows.Count(r => r.Move == MoveState.Renamed));
                     Assert.Equal(Visibility.Visible, ((FrameworkElement)window.FindName("LargeWorkspace")).Visibility);
+                    var taskTools = (Expander)window.FindName("TaskTools");
+                    taskTools.IsExpanded = true;
+                    await WaitFor(() => Children<Button>(window).Any(b => b.IsVisible && Equals(b.Content, "应用税号并重新校验")));
+                    var savedTaxes = (Expander)window.FindName("SavedTaxChoices");
+                    savedTaxes.IsExpanded = true;
+                    await WaitFor(() => Children<CheckBox>(savedTaxes).Count() == 2);
+                    var buyerChoice = Children<CheckBox>(savedTaxes).Single(c => Equals(c.Content, PdfFixture.Buyer));
+                    var sellerChoice = Children<CheckBox>(savedTaxes).Single(c => Equals(c.Content, PdfFixture.Seller));
+                    SetText(window, "TaxId", PdfFixture.Buyer);
+                    Assert.True(buyerChoice.IsChecked);
+                    sellerChoice.IsChecked = true;
+                    Click(window, "应用税号并重新校验");
+                    await WaitFor(() => vm.Idle);
+                    Assert.Equal($"{PdfFixture.Buyer}, {PdfFixture.Seller}", vm.Job!.Settings.BuyerTaxId);
+                    sellerChoice = Children<CheckBox>(savedTaxes).Single(c => Equals(c.Content, PdfFixture.Seller));
+                    Assert.True(sellerChoice.IsChecked);
+                    sellerChoice.IsChecked = false;
+                    Assert.Equal(PdfFixture.Buyer, ((TextBox)window.FindName("TaxId")).Text);
+                    Click(window, "应用税号并重新校验");
+                    await WaitFor(() => vm.Idle);
+                    Assert.Equal(PdfFixture.Buyer, vm.Job!.Settings.BuyerTaxId);
+                    savedTaxes.IsExpanded = false;
+                    taskTools.IsExpanded = false;
                     await ChangeLayout(1);
                     Assert.Equal(Visibility.Visible, ((FrameworkElement)window.FindName("ClassicHost")).Visibility);
                     await WaitFor(() => vm.Preview is BitmapSource);
@@ -110,7 +160,127 @@ public sealed class WpfWorkflowTests
                     Assert.Equal(2, vm.Rows.Count(r => r.Move == MoveState.Renamed));
                     Assert.Equal(PdfFixture.Buyer, ((TextBox)window.FindName("TaxId")).Text);
                     Assert.False(((CheckBox)window.FindName("Recursive")).IsChecked);
+                    var modelSettings = InDialog(app, "软件设置", async settings =>
+                    {
+                        var ocr = InDialog(app, "本地 OCR 设置", dialog =>
+                        {
+                            var visibleText = string.Join(" ", Children<TextBlock>(dialog).Where(t => t.IsVisible).Select(t => t.Text));
+                            Assert.Contains("三项都留空", visibleText);
+                            Assert.Contains("Xiaomi-OCR-0.Q4_K_M.gguf", visibleText);
+                            Assert.Contains("mmproj-f16.gguf", visibleText);
+                            Assert.Contains("PP-OCRv6_medium_det_onnx", visibleText);
+                            Assert.Contains("PP-OCRv6_medium_rec_onnx", visibleText);
+                            var advanced = Children<Expander>(dialog).Single(expander => Equals(expander.Header, "高级设置"));
+                            advanced.IsExpanded = true;
+                            dialog.UpdateLayout();
+                            var customServer = Children<TextBox>(dialog).Single(box =>
+                                System.Windows.Automation.AutomationProperties.GetName(box) == "自定义 llama-server.exe");
+                            customServer.Text = Path.Combine(temp.Root, "missing", "llama-server.exe");
+                            Assert.Contains(Children<TextBlock>(dialog), text => text.Text.StartsWith("找不到指定的 llama-server.exe"));
+                            Click(dialog, "恢复自带运行组件");
+                            Assert.Empty(customServer.Text);
+                            var gpuLayers = Children<TextBox>(dialog).Single(box =>
+                                System.Windows.Automation.AutomationProperties.GetName(box) == "GPU 卸载层数");
+                            Click(dialog, "显卡投影 + 12 层");
+                            Assert.Equal("12", gpuLayers.Text);
+                            Assert.True(Children<CheckBox>(dialog).Single(box => Equals(box.Content, "视觉投影器使用 GPU")).IsChecked);
+                            Click(dialog, "显卡投影 + 全部层（试跑）");
+                            Assert.Equal("99", gpuLayers.Text);
+                            dialog.Close();
+                        });
+                        try
+                        {
+                            Click(settings, "本地 OCR 设置…");
+                            await ocr;
+                        }
+                        finally { settings.Close(); }
+                    });
+                    Click(window, "设置");
+                    await modelSettings;
+                    if (Environment.GetEnvironmentVariable("INVOICE_DESK_OCR_GUI_TEST") == "1")
+                        await PauseActualOcr();
                     completed.SetResult();
+
+                    async Task ReviewModelConflict(InvoiceRow row)
+                    {
+                        var fields = row.Fields;
+                        var xiaomi = new OcrReading("Xiaomi-OCR-0", "测试", fields with { TotalAmount = 67.50m },
+                            Cardinality.Single, "", [], [], []);
+                        var paddle = new OcrReading("PP-OCRv6", "测试", fields with { TotalAmount = 68.90m },
+                            Cardinality.Single, "", [], [], []);
+                        var reviewRow = row with
+                        {
+                            Review = null,
+                            Automatic = row.Automatic! with
+                            {
+                                State = RecognitionState.LocalDisputed, Fields = fields with { TotalAmount = null },
+                                Reasons = ["价税合计不一致。"],
+                                Local = new(null, xiaomi, paddle, ["价税合计不一致。"], null)
+                            }
+                        };
+                        var review = new ReviewDialog(reviewRow, new Pdfium()) { Owner = window };
+                        var verify = InDialog(app, "人工复核", async dialog =>
+                        {
+                            await WaitFor(() => ReviewPreview(dialog).Source is not null);
+                            Assert.Contains(Children<TextBlock>(dialog), text => text.Text == "价税合计小写 · 两个模型不一致");
+                            Assert.Contains(Children<TextBlock>(dialog), text => text.Text == "67.50");
+                            Assert.Contains(Children<TextBlock>(dialog), text => text.Text == "68.90");
+                            CaptureIfRequested(dialog, "-review");
+                            var pick = Children<Button>(dialog).Single(button =>
+                                System.Windows.Automation.AutomationProperties.GetName(button) == "采用 PP-OCRv6 的价税合计小写");
+                            pick.RaiseEvent(new RoutedEventArgs(Button.ClickEvent, pick));
+                            var price = Children<TextBox>(dialog).Single(box =>
+                                System.Windows.Automation.AutomationProperties.GetName(box) == "价税合计小写");
+                            Assert.Equal("68.90", price.Text);
+                            price.Text = "69.00";
+                            Children<CheckBox>(dialog).Single().IsChecked = true;
+                            Click(dialog, "保存并重新校验");
+                        });
+                        Assert.True(review.ShowDialog());
+                        await verify;
+                        Assert.Equal(69.00m, review.Reviewed!.TotalAmount);
+                    }
+
+                    async Task PauseActualOcr()
+                    {
+                        string configPath = Environment.GetEnvironmentVariable("INVOICE_DESK_OCR_TEST_CONFIG")!;
+                        var settings = JsonSerializer.Deserialize<LocalOcrSettings>(File.ReadAllText(configPath))!;
+                        using (var store = new Store(temp.Database))
+                            store.SavePreferences(store.ReadPreferences() with { LocalOcr = settings });
+                        var input = Directory.CreateDirectory(Path.Combine(temp.Root, "OCR")).FullName;
+                        var reader = new OcrImageReader(new Pdfium(), 0);
+                        File.WriteAllBytes(Path.Combine(input, "image.png"), reader.Read(PdfFixture.Invoice(), true, 2560, default).Png);
+                        var imageWindow = new MainWindow(temp.Database) { Width = 1100, Height = 730 };
+                        var imageView = (WorkspaceView)imageWindow.DataContext;
+                        imageWindow.Show();
+                        try
+                        {
+                            await WaitFor(() => imageView.Idle);
+                            SetText(imageWindow, "Folder", input);
+                            SetText(imageWindow, "TaxId", PdfFixture.Buyer);
+                            var before = Running();
+                            Click(imageWindow, "开始整理");
+                            await WaitFor(() => Running().Except(before).Any());
+                            var started = Running().Except(before).ToArray();
+                            await dispatcher.InvokeAsync(() =>
+                            {
+                                Assert.True(imageView.CanPause);
+                                Click(imageWindow, "暂停整理");
+                            }, DispatcherPriority.Background);
+                            await WaitFor(() => imageView.Idle);
+                            Assert.False(imageView.Job!.Finished);
+                            Assert.DoesNotContain(imageView.Rows, row => row.IsQualified);
+                            Assert.Empty(Running().Intersect(started));
+                        }
+                        finally { imageWindow.Close(); }
+
+                        int[] Running()
+                        {
+                            var processes = Process.GetProcessesByName(Path.GetFileNameWithoutExtension(settings.Server));
+                            try { return processes.Select(process => process.Id).ToArray(); }
+                            finally { foreach (var process in processes) process.Dispose(); }
+                        }
+                    }
 
                     async Task ChangeLayout(int index)
                     {
@@ -188,6 +358,9 @@ public sealed class WpfWorkflowTests
         using var stream = File.Create(path);
         encoder.Save(stream);
     }
+
+    private static Image ReviewPreview(Window window) => Children<Image>(window).Single(image =>
+        System.Windows.Automation.AutomationProperties.GetName(image) == "发票原件");
 
     private static void SetText(Window window, string name, string text) =>
         ((TextBox)window.FindName(name)).Text = text;

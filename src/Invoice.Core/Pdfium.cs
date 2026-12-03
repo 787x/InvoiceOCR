@@ -15,7 +15,7 @@ public readonly record struct PageBounds(double Left, double Bottom, double Righ
     public bool IsValid => double.IsFinite(Width) && double.IsFinite(Height) && Width > 0 && Height > 0;
 }
 public record PdfPage(double Width, double Height, int Rotation, IReadOnlyList<Glyph> Glyphs, PageBounds? VisibleBounds = null);
-public record PageImage(int Width, int Height, int PageCount, byte[] Bgra);
+public record PageImage(int Width, int Height, int PageCount, byte[] Bgra, PageBounds? Bounds = null, int Rotation = 0);
 public interface IPdfPageRenderer
 {
     PageImage Render(ReadOnlyMemory<byte> document, int pageIndex, int maxEdge = 1600);
@@ -107,7 +107,9 @@ public sealed class Pdfium : IPdfPageRenderer
             int stride = Native.FPDFBitmap_GetStride(bitmap.Handle);
             var buffer = Native.FPDFBitmap_GetBuffer(bitmap.Handle);
             for (int y = 0; y < h; y++) Marshal.Copy(buffer + y * stride, pixels, y * w * 4, w * 4);
-            return new(w, h, count, pixels);
+            PageBounds? bounds = Native.FPDF_GetPageBoundingBox(page.Handle, out var box) != 0
+                ? new(box.Left, box.Bottom, box.Right, box.Top) : null;
+            return new(w, h, count, pixels, bounds, Native.FPDFPage_GetRotation(page.Handle) * 90);
         }
     }
 

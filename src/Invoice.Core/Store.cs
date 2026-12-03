@@ -59,7 +59,7 @@ public sealed class Store : IDisposable
     public Job GetJob(long id) => Query<Job>("SELECT data FROM jobs WHERE id=$a;", id).Single();
     public Job AddJob(string folder, JobSettings settings)
     {
-        var target = Normalize.TargetTaxId(settings.BuyerTaxId) ?? throw new ArgumentException(Normalize.TargetTaxIdHint);
+        var target = Normalize.OptionalTargetTaxIds(settings.BuyerTaxId) ?? throw new ArgumentException(Normalize.TargetTaxIdHint);
         settings = settings with { BuyerTaxId = target };
         Job job = new(0, folder, settings, DateTimeOffset.Now, false);
         Atomic(() =>

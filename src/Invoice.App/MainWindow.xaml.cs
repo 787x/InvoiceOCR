@@ -21,9 +21,11 @@ public partial class MainWindow : Window
     private CancellationTokenSource? previewCancellation;
     private Preferences preferences = new();
     private ClassicWorkspace? classic;
-    private bool classicActive, changingHistory, closeRequested;
+    private bool classicActive, changingHistory, closeRequested, syncingTaxChoices;
     private TextBox FolderBox => classicActive ? classic!.Folder : Folder;
     private TextBox TaxBox => classicActive ? classic!.TaxId : TaxId;
+    private Expander TaxChoices => classicActive ? classic!.SavedTaxChoices : SavedTaxChoices;
+    private WrapPanel TaxOptions => classicActive ? classic!.SavedTaxOptions : SavedTaxOptions;
     private CheckBox IncludeChildren => classicActive ? classic!.Recursive : Recursive;
     private ComboBox JobPicker => classicActive ? classic!.History : History;
     private TextBox SearchBox => classicActive ? classic!.Search : Search;
@@ -35,6 +37,7 @@ public partial class MainWindow : Window
         this.database = database;
         InitializeComponent();
         DataContext = view;
+        TaxId.TextChanged += OnTaxInputChanged;
         Filter.ItemsSource = StatusChoices;
         Filter.SelectedIndex = 0;
     }
@@ -88,7 +91,7 @@ public partial class MainWindow : Window
     private async void OnStart(object sender, RoutedEventArgs e)
     {
         string folder = FolderBox.Text;
-        string? tax = Normalize.TargetTaxId(TaxBox.Text);
+        string? tax = Normalize.OptionalTargetTaxIds(TaxBox.Text);
         if (!Path.IsPathFullyQualified(folder)) { Notice("请选择有效文件夹。"); return; }
         if (tax is null) { Notice(Normalize.TargetTaxIdHint); return; }
         var settings = new JobSettings(tax, IncludeChildren.IsChecked == true, preferences.AutoRename, preferences.OutputDirectory);
@@ -105,7 +108,27 @@ public partial class MainWindow : Window
         view.Status("正在暂停并保存…");
     }
 
-    private async Task RunBatch(Job? job, string folder, JobSettings settings)
+    private async void OnRetryOcr(object sender, RoutedEventArgs e)
+    {
+        if (view.Selected is not { } row || view.Job is not { } job) return;
+        if (preferences.LocalOcr?.Enabled == false) { Notice("请先在设置中启用本地 OCR。"); return; }
+        if (row.FileOperationPending || row.Automatic?.IsDefiniteMultiple == true ||
+            row.Automatic?.State == RecognitionState.Error)
+        {
+            Notice("当前文件不符合本地 OCR 条件。");
+            return;
+        }
+        await RunBatch(job, job.Folder, job.Settings, row.Id);
+    }
+
+    private LocalInvoiceOcr OpenOcr()
+    {
+        var settings = OcrInstallation.Resolve(preferences.LocalOcr ?? new LocalOcrSettings());
+        return new(settings, new OcrImageReader(pdf, settings.Rotate),
+            Path.Combine(AppContext.BaseDirectory, "Ocr", "paddle_worker.py"));
+    }
+
+    private async Task RunBatch(Job? job, string folder, JobSettings settings, long? forceOcrRow = null)
     {
         using var cancellation = new CancellationTokenSource();
         batchCancellation = cancellation;
@@ -113,6 +136,7 @@ public partial class MainWindow : Window
         var clock = Stopwatch.StartNew();
         long last = -100;
         IProgress<BatchProgress> progress = new Progress<BatchProgress>(view.Report);
+        bool completed = false;
         await Operation("正在准备任务…", async () =>
         {
             view.Load(job is null ? null : job with { Finished = false }, []);
@@ -122,7 +146,8 @@ public partial class MainWindow : Window
                 renaming.Recover();
                 var active = job ?? store.AddJob(folder, settings);
                 id = active.Id;
-                var batch = new Batch(store, new NativeRecognizer(pdf));
+                using var ocr = OpenOcr();
+                var batch = new Batch(store, new NativeRecognizer(pdf), ocr);
                 var result = batch.Run(active, new ProgressAdapter(update =>
                 {
                     var ticks = clock.ElapsedMilliseconds;
@@ -131,8 +156,8 @@ public partial class MainWindow : Window
                         last = ticks;
                         progress.Report(update);
                     }
-                }), cancellation.Token);
-                if (result.Job.Finished && active.Settings.AutoRename && !cancellation.IsCancellationRequested)
+                }), cancellation.Token, forceOcrRow);
+                if (forceOcrRow is null && result.Job.Finished && active.Settings.AutoRename && !cancellation.IsCancellationRequested)
                 {
                     progress.Report(new(0, 0, "正在执行设定的自动重命名…"));
                     batch.CheckCurrent(result.Job);
@@ -150,14 +175,17 @@ public partial class MainWindow : Window
             });
             await Reload(id, loadSettings: true);
             view.ShowBatchOutcome(outcome.Warnings);
+            completed = outcome.Job.Finished && view.Finished && !cancellation.IsCancellationRequested;
         }, canPause: true, reloadId: () => id);
         batchCancellation = null;
+        if (completed && !closeRequested)
+            await ReviewPending(forceOcrRow);
     }
 
     private async void OnTax(object sender, RoutedEventArgs e)
     {
         if (view.Job is not { } job) return;
-        string? tax = Normalize.TargetTaxId(TaxBox.Text);
+        string? tax = Normalize.OptionalTargetTaxIds(TaxBox.Text);
         if (tax is null) { Notice(Normalize.TargetTaxIdHint); return; }
         await Operation("正在重新校验…", async () =>
         {
@@ -167,7 +195,8 @@ public partial class MainWindow : Window
                 return true;
             });
             await Reload(job.Id, loadSettings: true);
-            view.Status("已按当前税号重新校验。旧工作簿可重新导出。");
+            view.Status(tax.Length > 0 ? "已按当前税号重新校验。旧工作簿可重新导出。" :
+                "已清除目标购买方税号并重新校验。旧工作簿可重新导出。");
         });
     }
 
@@ -197,8 +226,8 @@ public partial class MainWindow : Window
             {
                 1 => row.IsQualified,
                 2 => row.Validation == ValidationState.TaxMismatch,
-                3 => row.Status == "待 OCR",
-                4 => row.Status == "待人工复核",
+                3 => row.Review is null && row.Automatic?.State is RecognitionState.NeedsOcr or RecognitionState.OcrUnavailable,
+                4 => row.HasUnresolvedMultipleRisk && WorkspaceView.CanReview(row) || row.Review is null && row.Automatic?.State is RecognitionState.Review or RecognitionState.OcrFailed or RecognitionState.LocalDisputed,
                 5 => row.Validation is ValidationState.Conflict or ValidationState.DuplicateFile or ValidationState.DuplicateInvoice,
                 6 => row.Status == "读取或解析失败",
                 7 => row.Validation == ValidationState.Stale,
@@ -262,25 +291,51 @@ public partial class MainWindow : Window
     private async void OnReview(object sender, RoutedEventArgs e)
     {
         if (view.Selected is not { } row || view.Job is not { } job) return;
-        if (row.Hash is null || row.FileOperationPending ||
-            row.Validation is ValidationState.Stale or ValidationState.AwaitingScan ||
-            row.Automatic?.Cardinality == Cardinality.Multiple)
+        if (!WorkspaceView.CanReview(row))
         {
-            Notice("当前文件不可确认。请检查文件状态；多张发票须先在其他工具中分开，再重新扫描。");
+            Notice("当前文件不可确认。请检查文件状态，多张发票须先分开再重新扫描。");
             return;
         }
-        var dialog = new ReviewDialog(row, ShowInvoice) { Owner = this };
-        if (dialog.ShowDialog() != true) return;
+        var dialog = new ReviewDialog(row, pdf) { Owner = this };
+        if (dialog.ShowDialog() == true) await SaveReview(job, row.Id, dialog);
+    }
+
+    private async void OnReviewPending(object sender, RoutedEventArgs e) => await ReviewPending();
+
+    private async Task ReviewPending(long? onlyRow = null)
+    {
+        if (!view.Idle || view.Job is not { Finished: true } job) return;
+        var pending = view.Rows.Where(row => (onlyRow is null || row.Id == onlyRow) && WorkspaceView.NeedsReview(row))
+            .Select(row => row.Id).ToArray();
+        var rows = view.Rows.ToDictionary(row => row.Id);
+        for (int i = 0; i < pending.Length && !closeRequested; i++)
+        {
+            if (!rows.TryGetValue(pending[i], out var row) || !WorkspaceView.NeedsReview(row)) continue;
+            var dialog = new ReviewDialog(row, pdf, i + 1, pending.Length) { Owner = this };
+            if (dialog.ShowDialog() == true)
+            {
+                if (!await SaveReview(job, row.Id, dialog)) break;
+                rows = view.Rows.ToDictionary(current => current.Id);
+            }
+            else if (!dialog.Skipped) break;
+        }
+    }
+
+    private async Task<bool> SaveReview(Job job, long rowId, ReviewDialog dialog)
+    {
+        bool saved = false;
         await Operation("正在保存复核并重新校验…", async () =>
         {
             await WithStore(store =>
             {
-                new Batch(store, new NativeRecognizer(pdf)).CompleteReview(job, row.Id, dialog.Reviewed!, dialog.Note);
+                new Batch(store, new NativeRecognizer(pdf)).CompleteReview(job, rowId, dialog.Reviewed!, dialog.Note, confirmedWholeDocument: dialog.ConfirmedWholeDocument);
                 return true;
             });
             await Reload(job.Id);
-            view.Status("复核已保存。若已导出，请重新导出；重命名计划需重新预览。");
+            view.Status("复核已保存。若已导出，请重新导出。重命名计划需重新预览。");
+            saved = true;
         });
+        return saved;
     }
 
     private async void OnExport(object sender, RoutedEventArgs e)
@@ -297,7 +352,8 @@ public partial class MainWindow : Window
         {
             await WithStore(store =>
             {
-                var batch = new Batch(store, new NativeRecognizer(pdf));
+                using var ocr = OpenOcr();
+                var batch = new Batch(store, new NativeRecognizer(pdf), ocr);
                 batch.CheckCurrent(job);
                 new ExcelExport(store).Save(job, dialog.FileName, () => batch.CheckCurrent(job));
                 return true;
@@ -314,7 +370,8 @@ public partial class MainWindow : Window
         {
             var plan = await WithStore(store =>
             {
-                new Batch(store, new NativeRecognizer(pdf)).CheckCurrent(job);
+                using var ocr = OpenOcr();
+                new Batch(store, new NativeRecognizer(pdf), ocr).CheckCurrent(job);
                 return new Renaming(store).Plan(job);
             });
             if (plan.Count == 0) { Notice("当前任务没有符合文件操作条件的发票。"); return; }
@@ -323,7 +380,8 @@ public partial class MainWindow : Window
             view.Status("正在执行重命名…");
             await WithStore(store =>
             {
-                new Batch(store, new NativeRecognizer(pdf)).CheckCurrent(job);
+                using var ocr = OpenOcr();
+                new Batch(store, new NativeRecognizer(pdf), ocr).CheckCurrent(job);
                 new Renaming(store).Execute(job, plan);
                 return true;
             });
@@ -352,7 +410,7 @@ public partial class MainWindow : Window
 
     private async void OnSettings(object sender, RoutedEventArgs e)
     {
-        var dialog = new SettingsDialog(preferences) { Owner = this };
+        var dialog = new SettingsDialog(preferences, pdf) { Owner = this };
         if (dialog.ShowDialog() != true) return;
         var chosen = dialog.Value;
         await Operation("正在保存设置…", async () =>
@@ -365,6 +423,7 @@ public partial class MainWindow : Window
                 TaxBox.Text = chosen.BuyerTaxId;
                 IncludeChildren.IsChecked = chosen.Recursive;
             }
+            RefreshTaxChoices();
             App.Rendering(chosen.SoftwareRendering);
             view.Status("新任务默认设置已保存。当前历史任务继续使用自己的设置。");
         });
@@ -392,6 +451,7 @@ public partial class MainWindow : Window
                 FolderBox.Text = saved.job?.Folder ?? "";
                 TaxBox.Text = saved.job?.Settings.BuyerTaxId ?? preferences.BuyerTaxId;
                 IncludeChildren.IsChecked = saved.job?.Settings.Recursive ?? preferences.Recursive;
+                RefreshTaxChoices();
             }
         }
         finally { changingHistory = false; }
@@ -416,7 +476,10 @@ public partial class MainWindow : Window
             classic.Pause.Click += OnPause;
             classic.Resume.Click += OnResume;
             classic.Revalidate.Click += OnTax;
+            classic.TaxId.TextChanged += OnTaxInputChanged;
             classic.Review.Click += OnReview;
+            classic.ReviewQueue.Click += OnReviewPending;
+            classic.RetryOcr.Click += OnRetryOcr;
             classic.Export.Click += OnExport;
             classic.Rename.Click += OnRename;
             classic.Undo.Click += OnUndo;
@@ -442,6 +505,7 @@ public partial class MainWindow : Window
         LargeWorkspace.Visibility = useClassic ? Visibility.Collapsed : Visibility.Visible;
         FolderBox.Text = folder;
         TaxBox.Text = tax;
+        RefreshTaxChoices();
         IncludeChildren.IsChecked = recursive;
         SearchBox.Text = query;
         StatusPicker.SelectedIndex = Math.Max(filter, 0);
@@ -450,6 +514,44 @@ public partial class MainWindow : Window
         ResultGrid.SelectedItem = selected;
         if (useClassic && selected is not null) _ = Preview(selected, 0);
         else view.ShowPage(null, "选择文件以查看预览", 0, 0);
+    }
+
+    private void RefreshTaxChoices()
+    {
+        TaxOptions.Children.Clear();
+        var saved = Normalize.TargetTaxIds(preferences.SavedBuyerTaxIds) ?? [];
+        var defaults = Normalize.TargetTaxIds(preferences.BuyerTaxId) ?? [];
+        foreach (string tax in saved.Concat(defaults).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal))
+        {
+            var choice = new CheckBox { Content = tax, Margin = new Thickness(0, 3, 12, 3) };
+            choice.Checked += OnSavedTaxChanged;
+            choice.Unchecked += OnSavedTaxChanged;
+            TaxOptions.Children.Add(choice);
+        }
+        TaxChoices.Visibility = TaxOptions.Children.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+        OnTaxInputChanged(TaxBox, null);
+    }
+
+    private void OnTaxInputChanged(object sender, TextChangedEventArgs? e)
+    {
+        if (!ReferenceEquals(sender, TaxBox)) return;
+        var entered = Normalize.SplitTargetTaxIds(TaxBox.Text).Select(Normalize.TargetTaxId).ToHashSet(StringComparer.Ordinal);
+        syncingTaxChoices = true;
+        try
+        {
+            foreach (CheckBox option in TaxOptions.Children)
+                option.IsChecked = entered.Contains((string)option.Content);
+        }
+        finally { syncingTaxChoices = false; }
+    }
+
+    private void OnSavedTaxChanged(object sender, RoutedEventArgs e)
+    {
+        if (syncingTaxChoices || sender is not CheckBox { Content: string tax } choice) return;
+        var selected = Normalize.SplitTargetTaxIds(TaxBox.Text);
+        TaxBox.Text = string.Join(", ", choice.IsChecked == true
+            ? selected.Append(tax)
+            : selected.Where(entry => Normalize.TargetTaxId(entry) != tax));
     }
 
     private async Task Operation(string message, Func<Task> action, bool canPause = false, Func<long?>? reloadId = null)

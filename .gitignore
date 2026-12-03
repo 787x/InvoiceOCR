@@ -6,3 +6,8 @@
 *.pdf
 *.db*
 *.xlsx
+*.gguf
+*.onnx
+*.onnx_data
+*.pdiparams
+.venv/
