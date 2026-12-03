@@ -4,32 +4,19 @@
 
 ## 安装
 
-基础发布目录支持 Windows x64，与 PR 1 的 .NET 10 支持范围相同。可选 OCR 组件独立存放。首次准备组件需要网络和足够磁盘空间。应用启动、打开设置和扫描文件均不会下载组件。
+日常使用请使用 **带本地 OCR 的 Windows x64 完整版**。复制完整目录并打开 **InvoiceDesk.exe** 即可整理发票。完整版自带两个 OCR 运行环境和一套默认模型。**设置 → 本地 OCR 设置** 可手动选择主识别模型、配套视觉模型或整套模型目录，也可选择一张样本检查识别结果。
 
-在一台联网的 Windows x64 电脑上，从仓库根目录执行以下命令。准备脚本会验证 llama.cpp 发布 ZIP、GGUF、ONNX 及 YAML 的 SHA-256。它将验证后的路径写入 OCR 验证用 JSON，供填写界面设置或运行验证。
-
-~~~powershell
-$ocrDir = 'D:\InvoiceOCR-components'
-.\scripts\Prepare-LocalOcrModels.ps1 -Directory $ocrDir
-uv python install 3.12.14
-uv venv --python 3.12.14 "$ocrDir\.venv"
-uv pip sync --python "$ocrDir\.venv\Scripts\python.exe" scripts\requirements-ocr-win-x64.txt
-~~~
-
-默认使用已通过合成票验收的 prithivMLmods Q4_K_M 和 xzl01 F16 投影器。已有 `Xiaomi-OCR-0.Q4_K_M.gguf` 可通过 `-ExistingXiaomiQ4 D:\Projects\xiaomi-ocr-0\Xiaomi-OCR-0.Q4_K_M.gguf` 复用。传入 `-Quantization Q8_0` 可准备 richardyoung Q8_0 和同一修订的 F16 投影器。若要用相同转换来源和投影器对照两种量化，另用 `-MatchedGguf` 准备其 Q4_K_M 版本。
-
-断网部署时，复制模型及 llama.cpp 目录。Python 虚拟环境引用基础解释器路径，应在目标机的本地 Python 3.12.14 下重新创建。可在联网机器上预备 Windows x64 Python 发行包和 wheelhouse，再在目标机按以下方法离线安装。联机准备与离线安装分别使用对应的两个命令。
+维护者可在联网 Windows x64 构建机上生成完整版。需要 .NET 10 SDK 和 uv。构建脚本将可搬移的 Python、固定版本的 PaddleOCR 组件、CUDA 12.4 运行组件及默认模型放在应用目录中，并验证下载的 CUDA 组件和模型文件。将完整目录复制到目标机即可离线使用。Xiaomi 主模型需要目标机已有兼容的 NVIDIA 显卡驱动。
 
 ~~~powershell
-# 联网 Windows x64 上，用带 pip 的 Python 3.12 预下载 Windows wheels
-python -m pip download --only-binary=:all: -r scripts\requirements-ocr-win-x64.txt -d D:\ocr-wheelhouse
-
-# 目标 Windows x64 上，用本地 Python 3.12.14 创建环境、从 wheelhouse 安装
-uv venv --offline --python D:\Python312\python.exe "$ocrDir\.venv"
-uv pip sync --offline --no-index --find-links D:\ocr-wheelhouse --python "$ocrDir\.venv\Scripts\python.exe" scripts\requirements-ocr-win-x64.txt
+.\scripts\Publish-InvoiceDeskOcr.ps1 -OutputDirectory artifacts\win-x64-ocr -ComponentCache D:\InvoiceOCR-components
 ~~~
 
-在 **设置 → 本地 OCR 设置** 浏览并选择 `llama-server.exe`、语言权重、F16 投影器、虚拟环境的 `python.exe`、检测模型目录和识别模型目录。点击 **选择样本并测试实际图片推理**，核对两边的字段、CUDA 层卸载和 CPU 提供程序。保存 OCR 设置后，再点击外层的 **保存设置**。重扫旧任务会处理 PR 1 中待 OCR 的记录。想忽略已有识别缓存时，选中记录后点击 **重跑本地 OCR**。已保存的人工结论仍与原内容哈希绑定。
+已有 `Xiaomi-OCR-0.Q4_K_M.gguf` 可以向发布脚本传入 `-ExistingXiaomiQ4 D:\Projects\xiaomi-ocr-0\Xiaomi-OCR-0.Q4_K_M.gguf`。脚本会验证权重并配上匹配的 F16 视觉模型。可以使用 `-Quantization Q8_0` 构建相应模型版本的完整版。用于开发和测量的 `Prepare-LocalOcrModels.ps1` 仍支持 `-MatchedGguf` 同源量化对照和 `-Variant small`。
+
+手动更换整套模型时，目录内的主模型和视觉模型分别使用 `Xiaomi-OCR-0.gguf` 和 `mmproj-f16.gguf`，并按 `PP-OCRv6_medium_det_onnx`、`PP-OCRv6_medium_rec_onnx` 放置两个复核模型。也可直接浏览任意文件名的 GGUF，在高级设置中选择任意位置的检测和识别模型。已保存的手动模型路径优先于目录中的默认模型。
+
+普通 `dotnet publish` 仍可生成轻量版，适用于只需要原生 PDF 功能的电脑。过去手动设置的运行环境可在轻量版继续使用。完整版优先使用随软件提供的运行环境。
 
 ### 固定版本
 
@@ -73,6 +60,8 @@ dotnet restore InvoiceDesk.slnx --locked-mode
 .\scripts\Measure-LocalOcr.ps1 -Config "$ocrDir\ocr-Q4_K_M-medium.json" -OutputDirectory D:\ocr-test\q4
 .\scripts\Measure-LocalOcr.ps1 -Config "$ocrDir\ocr-Q8_0-medium.json" -OutputDirectory D:\ocr-test\q8
 ~~~
+
+验证搬移后的完整版可将 `INVOICE_DESK_OCR_INSTALL_DIR` 指向复制后的应用目录，把 `-Config` 指向仅含 `{}` 的 JSON 文件，再运行同一测量脚本。
 
 额外图像样本测试覆盖 EXIF 旋转 JPEG、TIFF、WebP 和低清晰度 JPEG。清晰度不足时允许保留双模型证据并转复核。任何自动确认的值都必须与预期字段相同。
 

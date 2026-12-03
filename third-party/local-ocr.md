@@ -1,6 +1,6 @@
 # Optional local OCR components
 
-The self-contained InvoiceDesk directory includes the application-owned Python worker and the built-in KIE prompt. The model files, CUDA libraries, Python distribution and Python wheels are prepared and installed separately. Retain the package licenses and notices when sharing a prepared component directory.
+The self-contained InvoiceDesk directory includes the application-owned Python worker and the built-in KIE prompt. The full OCR publishing script adds the model files, the llama.cpp release with CUDA runtime libraries, the portable Python distribution and pinned Python wheels. Keep the licenses directory and package notices when distributing the full OCR directory.
 
 | Component | License or distribution terms |
 | --- | --- |

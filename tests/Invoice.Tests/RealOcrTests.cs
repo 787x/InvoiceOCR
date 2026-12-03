@@ -21,10 +21,10 @@ public sealed class RealOcrTests(ITestOutputHelper output)
     public void SyntheticInvoicesThroughActualLocalEngines()
     {
         var config = Environment.GetEnvironmentVariable("INVOICE_DESK_OCR_TEST_CONFIG");
-        var settings = JsonSerializer.Deserialize<LocalOcrSettings>(File.ReadAllText(config!))!;
+        var settings = InstalledSettings(config!);
         var pdf = new Pdfium();
         var reader = new OcrImageReader(pdf, settings.Rotate);
-        using var ocr = new LocalInvoiceOcr(settings, reader, Path.Combine(AppContext.BaseDirectory, "Ocr", "paddle_worker.py"));
+        using var ocr = new LocalInvoiceOcr(settings, reader, Path.Combine(InstallDirectory, "Ocr", "paddle_worker.py"));
         var clock = Stopwatch.StartNew();
         var version = ocr.Version(default);
         using var folder = new TestFolder();
@@ -68,11 +68,11 @@ public sealed class RealOcrTests(ITestOutputHelper output)
     public void DetectsRotatedAndCompressedImageInvoices()
     {
         var config = Environment.GetEnvironmentVariable("INVOICE_DESK_OCR_TEST_CONFIG")!;
-        var settings = JsonSerializer.Deserialize<LocalOcrSettings>(File.ReadAllText(config))!;
+        var settings = InstalledSettings(config);
         var pdf = new Pdfium();
         var reader = new OcrImageReader(pdf, 0);
         CodecManager.Configure(codecs => codecs.UseLibwebp());
-        using var ocr = new LocalInvoiceOcr(settings, reader, Path.Combine(AppContext.BaseDirectory, "Ocr", "paddle_worker.py"));
+        using var ocr = new LocalInvoiceOcr(settings, reader, Path.Combine(InstallDirectory, "Ocr", "paddle_worker.py"));
         string? version = ocr.Version(default);
         var page = reader.Read(PdfFixture.Invoice(reversed: false, printedNumber: ExpectedNumber, upperAmount: "陆拾捌元玖角整"),
             true, settings.MaxEdge, default);
@@ -134,6 +134,12 @@ public sealed class RealOcrTests(ITestOutputHelper output)
             return bytes.ToArray();
         }
     }
+
+    private static string InstallDirectory =>
+        Environment.GetEnvironmentVariable("INVOICE_DESK_OCR_INSTALL_DIR") ?? AppContext.BaseDirectory;
+
+    private static LocalOcrSettings InstalledSettings(string config) =>
+        OcrInstallation.Resolve(JsonSerializer.Deserialize<LocalOcrSettings>(File.ReadAllText(config))!, InstallDirectory);
 
     internal static byte[] ScannedPdf(PageImage raster)
     {

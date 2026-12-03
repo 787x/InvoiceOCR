@@ -16,7 +16,7 @@ public record LocalOcrSettings(
     double Temperature = 0, double TopP = 1, int TopK = 40, int MaxTokens = 384,
     int TimeoutSeconds = 180, bool RetryOom = true, int CpuThreads = 2, int DetectionSide = 2048,
     double DetectionThreshold = .3, double BoxThreshold = .6, double Unclip = 1.5, double MinimumScore = .85,
-    int Rotate = 0, int CpuRecognitionBatch = 4, bool ReuseWorkers = true)
+    int Rotate = 0, int CpuRecognitionBatch = 4, bool ReuseWorkers = true, string ModelDirectory = "")
 {
     public void Validate()
     {
@@ -29,7 +29,7 @@ public record LocalOcrSettings(
             MinimumScore is > 0 and <= 1 && DetectionThreshold is > 0 and <= 1 && BoxThreshold is > 0 and <= 1 &&
             Unclip is >= 1 and <= 4 && GpuMemoryMiB is >= 256 and < 2048))
             throw new InvalidDataException("OCR 高级参数超出支持范围，或上下文无法容纳图像、提示词和生成。");
-        foreach (var path in new[] { Server, Model, Projector, Python, Detection, Recognition, PromptFile, TemplateFile })
+        foreach (var path in new[] { Server, Model, Projector, Python, Detection, Recognition, PromptFile, TemplateFile, ModelDirectory })
             if (path is null || path.Length > 0 && (!Path.IsPathFullyQualified(path) || path.StartsWith(@"\\", StringComparison.Ordinal)))
                 throw new InvalidDataException("OCR 组件请使用完整本地路径。");
     }
@@ -84,10 +84,12 @@ public sealed class LocalInvoiceOcr(LocalOcrSettings settings, IOcrImageReader r
             }
             if (File.Exists(settings.Python))
             {
-                var pythonRoot = Path.GetDirectoryName(Path.GetDirectoryName(settings.Python))!;
-                var packages = Path.Combine(pythonRoot, "Lib", "site-packages");
+                var pythonDirectory = Path.GetDirectoryName(settings.Python)!;
+                var portablePackages = Path.Combine(pythonDirectory, "Lib", "site-packages");
+                var packages = Directory.Exists(portablePackages) ? portablePackages :
+                    Path.Combine(Path.GetDirectoryName(pythonDirectory)!, "Lib", "site-packages");
                 if (!Directory.Exists(packages))
-                    throw new FileNotFoundException("请配置安装受支持 PP-OCR 组件的独立 Python 虚拟环境。");
+                    throw new FileNotFoundException("本地复核组件缺少运行文件。");
                 files.AddRange(Directory.EnumerateFiles(packages, "RECORD", SearchOption.AllDirectories).Order(StringComparer.OrdinalIgnoreCase));
                 foreach (var package in new[] { "paddleocr-3.7.0.dist-info", "paddlex-3.7.0.dist-info", "onnxruntime-1.26.0.dist-info" })
                     files.Add(Path.Combine(packages, package, "METADATA"));

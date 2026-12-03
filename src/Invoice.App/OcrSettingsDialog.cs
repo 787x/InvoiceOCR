@@ -16,17 +16,22 @@ internal sealed class OcrSettingsDialog : FormDialog
     {
         Value = initial;
         var enabled = Toggle("启用本地双模型 OCR", initial.Enabled);
-        var server = PathField("llama-server.exe（CUDA 12.4）", initial.Server, "可执行程序|*.exe");
-        var model = PathField("Xiaomi-OCR-0 GGUF", initial.Model, "GGUF|*.gguf");
-        var projector = PathField("视觉投影器 GGUF", initial.Projector, "GGUF|*.gguf");
-        var python = PathField("PP-OCR 工作环境的 python.exe", initial.Python, "Python|python.exe");
-        var det = PathField("PP-OCRv6 检测模型目录", initial.Detection);
-        var rec = PathField("PP-OCRv6 识别模型目录", initial.Recognition);
-        var variant = new ComboBox { ItemsSource = new[] { "medium", "small" }, SelectedItem = initial.Variant };
-        Form.Children.Add(new TextBlock { Text = "PP-OCRv6 规格" });
-        Form.Children.Add(variant);
+        var readiness = new TextBlock { TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 4, 0, 12) };
+        Form.Children.Add(readiness);
+        var model = PathField("主识别模型（留空使用随软件提供的模型）", initial.Model, "模型文件|*.gguf");
+        var projector = PathField("配套视觉模型（留空使用随软件提供的模型）", initial.Projector, "模型文件|*.gguf");
+        var modelDirectory = PathField("整套模型目录（留空使用随软件提供的模型）", initial.ModelDirectory);
         var advanced = new StackPanel();
-        Form.Children.Add(new Expander { Header = "高级参数（默认值需在目标设备验证）", Content = advanced });
+        Form.Children.Add(new Expander { Header = "高级设置", Content = advanced });
+        var det = PathField("PP-OCRv6 检测模型目录", initial.Detection, parent: advanced);
+        var rec = PathField("PP-OCRv6 识别模型目录", initial.Recognition, parent: advanced);
+        var variant = new ComboBox { ItemsSource = new[] { "medium", "small" }, SelectedItem = initial.Variant };
+        advanced.Children.Add(new TextBlock { Text = "PP-OCRv6 规格" });
+        advanced.Children.Add(variant);
+        UpdateReadiness();
+        foreach (var field in new[] { modelDirectory, model, projector, det, rec })
+            field.TextChanged += (_, _) => UpdateReadiness();
+        variant.SelectionChanged += (_, _) => UpdateReadiness();
         var prompt = PathField("自定义提示词（留空用内置资源）", initial.PromptFile, "文本|*.txt", advanced);
         var template = PathField("自定义 Jinja 模板（留空用 GGUF 模板）", initial.TemplateFile, "Jinja|*.jinja;*.j2;*.txt", advanced);
         var mm = new CheckBox { Content = "视觉投影器使用 GPU", IsChecked = initial.ProjectorOnGpu };
@@ -81,7 +86,7 @@ internal sealed class OcrSettingsDialog : FormDialog
             {
                 var result = await Task.Run(() =>
                 {
-                    using var ocr = new LocalInvoiceOcr(settings with { Enabled = true }, new OcrImageReader(pdf, settings.Rotate),
+                    using var ocr = new LocalInvoiceOcr(OcrInstallation.Resolve(settings with { Enabled = true }), new OcrImageReader(pdf, settings.Rotate),
                         Path.Combine(AppContext.BaseDirectory, "Ocr", "paddle_worker.py"));
                     var version = ocr.Version(cts.Token);
                     return ocr.Recognize(Batch.ReadSnapshot(picker.FileName, cts.Token),
@@ -102,17 +107,33 @@ internal sealed class OcrSettingsDialog : FormDialog
             DialogResult = true;
         });
 
+        void UpdateReadiness()
+        {
+            var resolved = OcrInstallation.Resolve(initial with
+            {
+                ModelDirectory = modelDirectory.Text.Trim(),
+                Model = model.Text.Trim(), Projector = projector.Text.Trim(), Detection = det.Text.Trim(),
+                Recognition = rec.Text.Trim(), Variant = (string?)variant.SelectedItem ?? "medium"
+            });
+            readiness.Text = !File.Exists(resolved.Server) || !File.Exists(resolved.Python)
+                ? "需要安装带本地 OCR 的完整版。"
+                : !File.Exists(resolved.Model) || !File.Exists(resolved.Projector) ||
+                    !Directory.Exists(resolved.Detection) || !Directory.Exists(resolved.Recognition)
+                    ? "OCR 模型文件不齐。请使用完整版或在高级设置中选择模型。"
+                    : "已找到本地 OCR 组件，可以选择样本试识别。";
+        }
+
         bool TryRead(out LocalOcrSettings settings)
         {
             settings = initial;
             try
             {
-                settings = new(enabled.IsChecked == true, server.Text.Trim(), model.Text.Trim(), projector.Text.Trim(),
-                    python.Text.Trim(), det.Text.Trim(), rec.Text.Trim(), (string)variant.SelectedItem, prompt.Text.Trim(), template.Text.Trim(),
+                settings = new(enabled.IsChecked == true, initial.Server, model.Text.Trim(), projector.Text.Trim(),
+                    initial.Python, det.Text.Trim(), rec.Text.Trim(), (string)variant.SelectedItem, prompt.Text.Trim(), template.Text.Trim(),
                     Int(gpu), Int(layers), mm.IsChecked == true, Int(memory), Int(context), Int(batch), Int(ubatch), Int(imageTokens),
                     Int(edge), Real(temperature), Real(topP), Int(topK), Int(maxTokens), Int(timeout), retry.IsChecked == true,
                     Int(threads), Int(side), Real(threshold), Real(box), Real(unclip), Real(score), Int(rotate), Int(cpuBatch),
-                    reuse.IsChecked == true);
+                    reuse.IsChecked == true, modelDirectory.Text.Trim());
                 settings.Validate();
                 return true;
             }

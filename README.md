@@ -1,10 +1,10 @@
 # 发票整理台
 
-面向 Windows x64 的中文发票批量整理工具。选择文件夹、填写要核对的购买方税号，即可整理支持的电子发票。安装可选模型后，扫描 PDF 和图片可由两套本地 OCR 独立识别。应用在本机完成识别、复核、Excel 导出和文件改名。
+面向 Windows x64 的中文发票批量整理工具。选择文件夹、填写要核对的购买方税号，即可整理支持的电子发票。带本地 OCR 的完整版可以使用两套本地模型独立识别扫描 PDF 和图片。应用在本机完成识别、复核、Excel 导出和文件改名。
 
 ## 启动与使用
 
-将完整发布目录复制到目标电脑，双击 **InvoiceDesk.exe**。目录自带 .NET 10、WPF、PDFium、SQLite 和 WebP 解码组件。运行需要受 .NET 10 支持的 Windows x64 桌面版本。要使用扫描件和图片的自动识别，在 **设置 → 本地 OCR 设置** 配置独立模型组件。 [微软 .NET 的 Windows 支持清单](https://learn.microsoft.com/en-us/dotnet/core/install/windows) · [本地 OCR 安装、离线部署和 MX150 验证](docs/local-ocr.md)
+将完整发布目录复制到目标电脑，双击 **InvoiceDesk.exe**。目录自带 .NET 10、WPF、PDFium、SQLite 和 WebP 解码组件。运行需要受 .NET 10 支持的 Windows x64 桌面版本。处理扫描件和图片请使用带本地 OCR 的完整版，它自带推理组件和默认模型。在 **设置 → 本地 OCR 设置** 可手动更换模型。 [微软 .NET 的 Windows 支持清单](https://learn.microsoft.com/en-us/dotnet/core/install/windows) · [本地 OCR 安装、离线部署和 MX150 验证](docs/local-ocr.md)
 
 1. 点击 **选择文件夹**，填入购买方税号，再点击 **开始整理**。需要处理子文件夹时勾选对应选项。
 2. 选中一行，点击 **查看原件和详情**。可以翻页、放大原件，并在另一标签查看字段、异常和 PDF 坐标证据。需要更正时点击 **人工复核**，填入原件记载的值并确认整份文件只对应一张发票。
@@ -35,6 +35,9 @@
 dotnet restore InvoiceDesk.slnx --locked-mode
 dotnet build InvoiceDesk.slnx -c Release --no-restore
 dotnet test InvoiceDesk.slnx -c Release --no-build
+# 日常发行的 OCR 完整版
+.\scripts\Publish-InvoiceDeskOcr.ps1 -OutputDirectory artifacts\win-x64-ocr -ComponentCache D:\InvoiceOCR-components
+# 仅原生 PDF 的轻量版
 dotnet publish src/Invoice.App -c Release -r win-x64 --self-contained true -p:RestoreLockedMode=true -o artifacts/win-x64
 ~~~
 
