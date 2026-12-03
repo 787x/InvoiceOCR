@@ -20,14 +20,21 @@ public record Fields(
 
 public record Evidence(string Field, int Page, double Left, double Bottom, double Right, double Top, string Raw);
 public record Recognition(RecognitionState State, string Source, string Version, Cardinality Cardinality,
-    Fields Fields, Evidence[] Evidence, string[] Reasons, ConfirmedFields? Confirmed = null, LocalOcrDetails? Local = null, bool ForcedOcr = false)
+    Fields Fields, Evidence[] Evidence, string[] Reasons, ConfirmedFields? Confirmed = null, LocalOcrDetails? Local = null, bool ForcedOcr = false, bool ModelMultipleRisk = false)
 {
     [JsonIgnore] public bool IsTrusted => State == RecognitionState.Native ||
         State == RecognitionState.LocalConsensus && Cardinality == Cardinality.Single &&
         HasConfirmed(ConfirmedFields.Identity | ConfirmedFields.Date | ConfirmedFields.Amount | ConfirmedFields.BuyerTaxId);
+    [JsonIgnore] public bool HasModelMultipleRisk => ModelMultipleRisk ||
+        Local?.Xiaomi?.Cardinality == Cardinality.Multiple || Local?.Paddle?.Cardinality == Cardinality.Multiple;
+    [JsonIgnore] public bool IsDefiniteMultiple => Local?.Native?.Cardinality == Cardinality.Multiple ||
+        Cardinality == Cardinality.Multiple && !HasModelMultipleRisk;
+    [JsonIgnore] internal bool CanReuseLocalCache =>
+        State is RecognitionState.LocalConsensus or RecognitionState.LocalDisputed &&
+        Local?.Xiaomi?.Failed != true && Local?.Paddle?.Failed != true && Local?.Xiaomi?.Execution?.Reduced != true;
     public bool HasConfirmed(ConfirmedFields field) => Confirmed?.HasFlag(field) ?? State == RecognitionState.Native;
 }
-public record ManualReview(Fields Fields, DateTimeOffset Time, string Note, string? ContentHash = null);
+public record ManualReview(Fields Fields, DateTimeOffset Time, string Note, string? ContentHash = null, string? ResolvedMultipleRiskVersion = null);
 public interface IInvoiceRecognizer
 {
     string Version { get; }
@@ -44,10 +51,13 @@ public record InvoiceRow(long Id, long JobId, string OriginalPath, string Curren
     Recognition? Automatic, ManualReview? Review, ValidationState Validation, string Message,
     MoveState Move, ExportState Export, string FileMessage, long? DuplicateContentOf = null, DateTimeOffset? ReadAt = null)
 {
+    [JsonIgnore] public bool HasUnresolvedMultipleRisk => Automatic is { } automatic &&
+        (automatic.IsDefiniteMultiple || automatic.HasModelMultipleRisk &&
+            (Review is null || Review.ContentHash != Hash || Review.ResolvedMultipleRiskVersion != automatic.Version));
     [JsonIgnore] public Fields Fields => Review?.Fields ?? Automatic?.Fields ?? new();
     [JsonIgnore] internal bool RecoveryProtected { get; init; }
     [JsonIgnore] public bool FileOperationPending => RecoveryProtected || Move == MoveState.Pending;
-    [JsonIgnore] public bool IsQualified => !FileOperationPending && Validation == ValidationState.Qualified && Hash is not null;
+    [JsonIgnore] public bool IsQualified => !FileOperationPending && Validation == ValidationState.Qualified && Hash is not null && !HasUnresolvedMultipleRisk;
     [JsonIgnore] public bool IsAtRenamedPath => !StringComparer.OrdinalIgnoreCase.Equals(OriginalPath, CurrentPath);
     [JsonIgnore] public string NameAdvice => !IsAtRenamedPath ? "" : Validation switch
     {
@@ -60,9 +70,11 @@ public record InvoiceRow(long Id, long JobId, string OriginalPath, string Curren
     };
     public bool HasConfirmed(ConfirmedFields field) =>
         !FileOperationPending && Validation is not (ValidationState.AwaitingScan or ValidationState.Stale) && Hash is not null &&
-        Automatic?.Cardinality != Cardinality.Multiple && (Review is not null || Automatic?.HasConfirmed(field) == true);
+        !HasUnresolvedMultipleRisk && (Review is not null || Automatic?.HasConfirmed(field) == true);
     [JsonIgnore] public string Name => Path.GetFileName(OriginalPath);
-    [JsonIgnore] public string Status => RecoveryProtected ? "文件操作待恢复" : Validation switch
+    [JsonIgnore] public string Status => RecoveryProtected ? "文件操作待恢复" :
+        Automatic?.IsDefiniteMultiple == true ? "多页或多票，须拆分" :
+        HasUnresolvedMultipleRisk ? "疑似多票，待核实" : Validation switch
     {
         ValidationState.Qualified => Review is not null ? "人工复核通过" :
             Automatic?.State == RecognitionState.LocalConsensus ? "本地双模型一致" : "原生解析通过",
@@ -251,8 +263,10 @@ public static class InvoiceRules
             return row;
         var automatic = row.Automatic;
         var fields = row.Fields;
-        if (automatic?.Cardinality == Cardinality.Multiple)
-            return row with { Validation = ValidationState.Pending, Message = "文件可能包含多张发票，整份文件需要另行处理。" };
+        if (row.HasUnresolvedMultipleRisk)
+            return row with { Validation = ValidationState.Pending, Message = automatic!.IsDefiniteMultiple
+                ? "文件确认含多页或多张发票，请先拆分。"
+                : "识别引擎报告可能含多张发票，请核对整个原件的单票条件。" };
         if (row.Review is null && automatic?.IsTrusted != true || row.Hash is null)
             return row with { Validation = ValidationState.Pending, Message = automatic is null ? "尚未处理。" : string.Join(" ", automatic.Reasons) };
         if (Identity(fields) is null || Normalize.Number(fields.InvoiceNumber) != fields.InvoiceNumber ||

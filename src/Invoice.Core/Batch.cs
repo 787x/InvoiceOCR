@@ -147,8 +147,8 @@ public sealed class Batch(Store store, IInvoiceRecognizer recognizer, ILocalInvo
                 Recognition? cached = null;
                 if (!force && local is not null)
                     cached = same && row.Automatic?.Version == local &&
-                        row.Automatic.State is RecognitionState.LocalConsensus or RecognitionState.LocalDisputed
-                        ? row.Automatic : store.Cache(hash, local);
+                        row.Automatic.CanReuseLocalCache
+                        ? row.Automatic : store.Cache(hash, local) is { CanReuseLocalCache: true } stored ? stored : null;
                 if (cached is null)
                 {
                     onOcr();
@@ -160,7 +160,7 @@ public sealed class Batch(Store store, IInvoiceRecognizer recognizer, ILocalInvo
                     return row with { Validation = ValidationState.Stale, Message = "OCR 期间文件内容已变化，请重新读取。" };
                 result = result with { ForcedOcr = forced };
                 if (cached is null && local is not null && result.Version == local &&
-                    result.State is RecognitionState.LocalConsensus or RecognitionState.LocalDisputed)
+                    result.CanReuseLocalCache)
                     store.SaveCache(hash, result);
             }
             var review = same ? row.Review : row.Automatic is null ? null : store.ReviewFor(row.Id, hash);
@@ -194,15 +194,17 @@ public sealed class Batch(Store store, IInvoiceRecognizer recognizer, ILocalInvo
         return updated;
     }
 
-    public void CompleteReview(Job job, long id, Fields fields, string note)
+    public void CompleteReview(Job job, long id, Fields fields, string note, bool confirmedWholeDocument = false)
     {
         job = store.GetJob(job.Id);
         var row = store.GetRow(id);
         if (row.JobId != job.Id || row.Hash is null || row.Move == MoveState.Pending ||
             Store.IsProtectedPath(store.PendingFilePaths(), row.CurrentPath) ||
             row.Validation is ValidationState.Stale or ValidationState.AwaitingScan ||
-            row.Automatic?.Cardinality == Cardinality.Multiple)
+            row.Automatic?.IsDefiniteMultiple == true)
             throw new InvalidOperationException("当前文件无法确认是一张有效的独立发票。");
+        if (row.Automatic?.HasModelMultipleRisk == true && !confirmedWholeDocument)
+            throw new InvalidOperationException("请查看整个原件并明确确认文件只对应一张发票。");
         if (FileProblem(row) is { } problem)
         {
             store.Atomic(() =>
@@ -215,7 +217,8 @@ public sealed class Batch(Store store, IInvoiceRecognizer recognizer, ILocalInvo
         }
         store.Atomic(() =>
         {
-            var correction = new ManualReview(fields, DateTimeOffset.Now, note, row.Hash);
+            var correction = new ManualReview(fields, DateTimeOffset.Now, note, row.Hash,
+                row.Automatic?.HasModelMultipleRisk == true ? row.Automatic.Version : null);
             store.SaveReview(id, correction);
             store.InvalidateExport(job.Id);
             store.SaveRow(store.GetRow(id) with { Review = correction });

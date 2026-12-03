@@ -48,7 +48,8 @@ public sealed class LocalOcrTests
         Assert.Contains(result.Reasons, r => r.Contains(reason));
         Assert.Equal(first.Raw, result.Local!.Xiaomi!.Raw);
         Assert.Equal(second.Raw, result.Local.Paddle!.Raw);
-        Assert.False(result.HasConfirmed(ConfirmedFields.Identity));
+        Assert.False(result.IsTrusted);
+        Assert.Equal(key != "InvoiceNumber", result.HasConfirmed(ConfirmedFields.Identity));
     }
 
     [Fact]

@@ -112,7 +112,7 @@ public partial class MainWindow : Window
     {
         if (view.Selected is not { } row || view.Job is not { } job) return;
         if (preferences.LocalOcr?.Enabled == false) { Notice("请先在设置中启用本地 OCR。"); return; }
-        if (row.FileOperationPending || row.Automatic?.Cardinality == Cardinality.Multiple ||
+        if (row.FileOperationPending || row.Automatic?.IsDefiniteMultiple == true ||
             row.Automatic?.State == RecognitionState.Error)
         {
             Notice("当前文件不符合本地 OCR 条件。");
@@ -227,7 +227,7 @@ public partial class MainWindow : Window
                 1 => row.IsQualified,
                 2 => row.Validation == ValidationState.TaxMismatch,
                 3 => row.Review is null && row.Automatic?.State is RecognitionState.NeedsOcr or RecognitionState.OcrUnavailable,
-                4 => row.Review is null && row.Automatic?.State is RecognitionState.Review or RecognitionState.OcrFailed or RecognitionState.LocalDisputed,
+                4 => row.HasUnresolvedMultipleRisk && WorkspaceView.CanReview(row) || row.Review is null && row.Automatic?.State is RecognitionState.Review or RecognitionState.OcrFailed or RecognitionState.LocalDisputed,
                 5 => row.Validation is ValidationState.Conflict or ValidationState.DuplicateFile or ValidationState.DuplicateInvoice,
                 6 => row.Status == "读取或解析失败",
                 7 => row.Validation == ValidationState.Stale,
@@ -328,7 +328,7 @@ public partial class MainWindow : Window
         {
             await WithStore(store =>
             {
-                new Batch(store, new NativeRecognizer(pdf)).CompleteReview(job, rowId, dialog.Reviewed!, dialog.Note);
+                new Batch(store, new NativeRecognizer(pdf)).CompleteReview(job, rowId, dialog.Reviewed!, dialog.Note, confirmedWholeDocument: dialog.ConfirmedWholeDocument);
                 return true;
             });
             await Reload(job.Id);

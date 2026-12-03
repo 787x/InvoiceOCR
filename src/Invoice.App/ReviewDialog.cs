@@ -20,6 +20,7 @@ internal sealed class ReviewDialog : FormDialog
     private bool singlePageLoaded;
     public Fields? Reviewed { get; private set; }
     public string Note { get; private set; } = "";
+    public bool ConfirmedWholeDocument { get; private set; }
     public bool Skipped { get; private set; }
 
     private record ReviewField(string Key, string Label, Func<Fields, string?> Format, bool Required = false);
@@ -57,6 +58,8 @@ internal sealed class ReviewDialog : FormDialog
 
         var footer = new StackPanel { Margin = new Thickness(0, 10, 0, 0) };
         var verified = new CheckBox { Content = "我已核对原件，并确认整个文件只对应这一张发票。", Margin = new Thickness(0, 0, 0, 6) };
+        if (row.HasUnresolvedMultipleRisk)
+            verified.Content = "我已查看整个原件，确认文件只含一张发票。";
         footer.Children.Add(verified);
         var actions = new WrapPanel { HorizontalAlignment = HorizontalAlignment.Right };
         footer.Children.Add(actions);
@@ -195,6 +198,7 @@ internal sealed class ReviewDialog : FormDialog
                     UpperTotal = BlankToNull(Normalize.Compact(Input("UpperTotal")))
                 };
                 Note = note.Text.Trim();
+                ConfirmedWholeDocument = true;
                 DialogResult = true;
             }
         };

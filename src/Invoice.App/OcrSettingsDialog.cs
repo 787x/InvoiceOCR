@@ -46,8 +46,19 @@ internal sealed class OcrSettingsDialog : FormDialog
             startAt: () => OcrInstallation.Resolve(FolderSettings() with { Recognition = "", Variant = (string?)variant.SelectedItem ?? "medium" }).Recognition);
         advanced.Children.Add(new TextBlock { Text = "PP-OCRv6 规格" });
         advanced.Children.Add(variant);
+        var server = PathField("自定义 llama-server.exe", initial.Server, "llama-server|*.exe", advanced,
+            help: "留空使用软件自带的主识别组件。可在此选择为 MX150 编译的版本。",
+            startAt: () => OcrInstallation.Resolve(initial with { Server = "" }).Server);
+        var python = PathField("自定义 Python 运行环境", initial.Python, "Python|python.exe", advanced,
+            help: "留空使用软件自带的复核组件。自定义时请选择已安装指定 PP-OCRv6 依赖的 python.exe。",
+            startAt: () => OcrInstallation.Resolve(initial with { Python = "" }).Python);
+        var restoreRuntime = new Button { Content = "恢复自带运行组件", HorizontalAlignment = HorizontalAlignment.Left };
+        restoreRuntime.Click += (_, _) => { server.Clear(); python.Clear(); };
+        advanced.Children.Add(restoreRuntime);
+        var components = new TextBlock { TextWrapping = TextWrapping.Wrap, FontSize = 13, Margin = new Thickness(0, 0, 0, 8) };
+        advanced.Children.Add(components);
         UpdateReadiness();
-        foreach (var field in new[] { modelDirectory, model, projector, det, rec })
+        foreach (var field in new[] { modelDirectory, model, projector, det, rec, server, python })
             field.TextChanged += (_, _) => UpdateReadiness();
         variant.SelectionChanged += (_, _) => UpdateReadiness();
         var prompt = PathField("自定义提示词（留空用内置资源）", initial.PromptFile, "文本|*.txt", advanced);
@@ -80,6 +91,18 @@ internal sealed class OcrSettingsDialog : FormDialog
         var box = Number("检测框阈值", initial.BoxThreshold);
         var unclip = Number("检测框扩展系数", initial.Unclip);
         var score = Number("字段证据最低文字置信度", initial.MinimumScore);
+        var profiles = new WrapPanel();
+        AddGpuProfile("显卡投影 + 12 层", "12");
+        AddGpuProfile("显卡投影 + 全部层（试跑）", "99");
+        advanced.Children.Add(profiles);
+
+        void AddGpuProfile(string label, string layerCount)
+        {
+            var preset = new Button { Content = label };
+            preset.ToolTip = "应用后先用实际发票测试正确性、耗时和显存，再保存。";
+            preset.Click += (_, _) => { mm.IsChecked = true; layers.Text = layerCount; batch.Text = "128"; ubatch.Text = "64"; };
+            profiles.Children.Add(preset);
+        }
 
         var probe = new Button { Content = "选择样本并测试实际图片推理…" };
         var cancel = new Button { Content = "取消测试", IsEnabled = false };
@@ -129,16 +152,21 @@ internal sealed class OcrSettingsDialog : FormDialog
         {
             var resolved = OcrInstallation.Resolve(initial with
             {
-                ModelDirectory = modelDirectory.Text.Trim(),
+                ModelDirectory = modelDirectory.Text.Trim(), Server = server.Text.Trim(), Python = python.Text.Trim(),
                 Model = model.Text.Trim(), Projector = projector.Text.Trim(), Detection = det.Text.Trim(),
                 Recognition = rec.Text.Trim(), Variant = (string?)variant.SelectedItem ?? "medium"
             });
-            readiness.Text = !File.Exists(resolved.Server) || !File.Exists(resolved.Python)
-                ? "需要安装带本地 OCR 的完整版。"
-                : !File.Exists(resolved.Model) || !File.Exists(resolved.Projector) ||
-                    !HasPaddleModel(resolved.Detection) || !HasPaddleModel(resolved.Recognition)
-                    ? "OCR 模型文件不齐。请检查上面的模型文件和目录。"
-                    : "已找到本地 OCR 组件，可以选择样本试识别。";
+            readiness.Text = !File.Exists(resolved.Server) && !string.IsNullOrWhiteSpace(server.Text)
+                ? "找不到指定的 llama-server.exe。请更正路径或恢复自带运行组件。"
+                : !File.Exists(resolved.Python) && !string.IsNullOrWhiteSpace(python.Text)
+                    ? "找不到指定的 python.exe。请更正路径或恢复自带运行组件。"
+                    : !File.Exists(resolved.Server) || !File.Exists(resolved.Python)
+                        ? "需要安装带本地 OCR 的完整版。"
+                        : !File.Exists(resolved.Model) || !File.Exists(resolved.Projector) ||
+                            !HasPaddleModel(resolved.Detection) || !HasPaddleModel(resolved.Recognition)
+                            ? "OCR 模型文件不齐。请检查上面的模型文件和目录。"
+                            : "已找到本地 OCR 组件，可以选择样本试识别。";
+            components.Text = $"主识别组件  {resolved.Server}\n复核组件  {resolved.Python}\n模型  {resolved.Model}\n视觉投影  {resolved.Projector}\n检测模型  {resolved.Detection}\n识别模型  {resolved.Recognition}";
         }
 
         static bool HasPaddleModel(string directory) =>
@@ -149,8 +177,8 @@ internal sealed class OcrSettingsDialog : FormDialog
             settings = initial;
             try
             {
-                settings = new(enabled.IsChecked == true, initial.Server, model.Text.Trim(), projector.Text.Trim(),
-                    initial.Python, det.Text.Trim(), rec.Text.Trim(), (string)variant.SelectedItem, prompt.Text.Trim(), template.Text.Trim(),
+                settings = new(enabled.IsChecked == true, server.Text.Trim(), model.Text.Trim(), projector.Text.Trim(),
+                    python.Text.Trim(), det.Text.Trim(), rec.Text.Trim(), (string)variant.SelectedItem, prompt.Text.Trim(), template.Text.Trim(),
                     Int(gpu), Int(layers), mm.IsChecked == true, Int(memory), Int(context), Int(batch), Int(ubatch), Int(imageTokens),
                     Int(edge), Real(temperature), Real(topP), Int(topK), Int(maxTokens), Int(timeout), retry.IsChecked == true,
                     Int(threads), Int(side), Real(threshold), Real(box), Real(unclip), Real(score), Int(rotate), Int(cpuBatch),

@@ -10,6 +10,9 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
 $output = [IO.Path]::GetFullPath($OutputDirectory)
 $cache = [IO.Path]::GetFullPath($ComponentCache)
+if ((Test-Path -LiteralPath $output) -and @(Get-ChildItem -LiteralPath $output -Force).Count -gt 0) {
+    throw "Publish to a new or empty directory to avoid mixing OCR releases: $output"
+}
 $params = @{ Directory = $cache; Quantization = $Quantization }
 if ($ExistingXiaomiQ4) { $params.ExistingXiaomiQ4 = $ExistingXiaomiQ4 }
 $manifest = & (Join-Path $PSScriptRoot 'Prepare-LocalOcrModels.ps1') @params
@@ -28,7 +31,7 @@ $llama = Join-Path $ocr 'llama'
 $models = Join-Path $ocr 'models'
 $null = New-Item -ItemType Directory -Force -Path $runtime,$llama,$models
 Copy-Item -Path (Join-Path (Split-Path $python) '*') -Destination $runtime -Recurse -Force
-uv pip install --python (Join-Path $runtime 'python.exe') --target (Join-Path $runtime 'Lib/site-packages') --no-deps -r (Join-Path $PSScriptRoot 'requirements-ocr-win-x64.txt')
+uv pip install --python (Join-Path $runtime 'python.exe') --target (Join-Path $runtime 'Lib/site-packages') --link-mode copy --no-deps -r (Join-Path $PSScriptRoot 'requirements-ocr-win-x64.txt')
 if ($LASTEXITCODE -ne 0) { throw 'Unable to install the pinned OCR worker packages.' }
 Copy-Item -Path (Join-Path (Split-Path $config.Server) '*') -Destination $llama -Recurse -Force
 Copy-Item -LiteralPath $config.Model -Destination (Join-Path $models 'Xiaomi-OCR-0.gguf') -Force
@@ -36,6 +39,24 @@ Copy-Item -LiteralPath $config.Projector -Destination (Join-Path $models 'mmproj
 foreach ($directory in $config.Detection,$config.Recognition) {
     $target = Join-Path $models (Split-Path $directory -Leaf)
     $null = New-Item -ItemType Directory -Force -Path $target
-    Copy-Item -Path (Join-Path $directory '*') -Destination $target -Force
+    foreach ($file in 'inference.onnx','inference.yml') {
+        Copy-Item -LiteralPath (Join-Path $directory $file) -Destination $target
+    }
 }
+$licenses = Join-Path $output 'licenses/ocr'
+$null = New-Item -ItemType Directory -Force -Path $licenses
+Copy-Item -Path (Join-Path $cache 'ocr-licenses/*') -Destination $licenses
+$required = @(
+    (Join-Path $output 'InvoiceDesk.exe'), (Join-Path $ocr 'paddle_worker.py'),
+    (Join-Path $llama 'llama-server.exe'), (Join-Path $llama 'ggml-cuda.dll'), (Join-Path $llama 'cudart64_12.dll'),
+    (Join-Path $runtime 'python.exe'), (Join-Path $runtime 'LICENSE.txt'),
+    (Join-Path $models 'Xiaomi-OCR-0.gguf'), (Join-Path $models 'mmproj-f16.gguf'),
+    (Join-Path $licenses 'llama-LICENSE.txt'), (Join-Path $licenses 'ocr-APACHE-2.0.txt'),
+    (Join-Path $output 'licenses/local-ocr.md')
+)
+foreach ($file in $required) {
+    if (!(Test-Path -LiteralPath $file -PathType Leaf)) { throw "Incomplete OCR release: $file" }
+}
+& (Join-Path $runtime 'python.exe') -I -B -c "import onnxruntime as ort; from paddleocr import PaddleOCR; assert 'CPUExecutionProvider' in ort.get_available_providers()"
+if ($LASTEXITCODE -ne 0) { throw 'Bundled PP-OCRv6 CPU runtime validation failed.' }
 Write-Output (Join-Path $output 'InvoiceDesk.exe')

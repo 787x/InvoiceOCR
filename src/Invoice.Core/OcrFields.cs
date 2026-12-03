@@ -10,7 +10,11 @@ public record OcrBlock(string Text, double Score, OcrPoint[] Polygon, bool Enhan
 public record OcrFieldEvidence(string Field, string Raw, int[] Blocks);
 public record OcrReading(string Engine, string Device, Fields Fields, Cardinality Cardinality, string Raw,
     string[] Issues, OcrBlock[] Blocks, OcrFieldEvidence[] Evidence, bool Failed = false, long? ElapsedMs = null,
-    long? PeakWorkingSetBytes = null);
+    long? PeakWorkingSetBytes = null, OcrExecution? Execution = null);
+public record OcrExecution(string Device, int? ProcessId = null, string? PciBusId = null, int? GpuLayers = null,
+    string? ProjectorDevice = null, int? Context = null, int? Batch = null, int? UBatch = null,
+    bool Reduced = false, double? LogBufferMiB = null, int[]? EarlierProcessIds = null,
+    string? RuntimePath = null, string[]? ModelPaths = null);
 public record LocalOcrDetails(OcrGeometry? Image, OcrReading? Xiaomi, OcrReading? Paddle, string[] Differences,
     Recognition? Native);
 
@@ -38,7 +42,7 @@ public static partial class OcrFields
 
     internal static bool IsEnhancedTitle(OcrBlock block, double minScore) => block.Score >= Math.Max(minScore, .93) &&
         Regex.IsMatch(Normalize.Compact(block.Text), $@"\A(?:{InvoiceTitle})\z");
-    private const string AmountValue = @"[-−¥￥]?[¥￥-]?[0-9][0-9,.]*";
+    private const string AmountValue = @"[-−¥￥]?[¥￥−-]?[0-9][0-9,.]*";
     private const string TaxLabel = @"(?:统一社会信用代码(?:/纳税人识别号)?|纳税人识别号|税号):?";
     private const ConfirmedFields All = ConfirmedFields.Identity | ConfirmedFields.Date | ConfirmedFields.Amount | ConfirmedFields.BuyerTaxId;
     private static readonly string[] Keys = ["InvoiceNumber", "InvoiceDate", "TotalAmount", "BuyerTaxId", "Type", "InvoiceCount",
@@ -175,24 +179,77 @@ public static partial class OcrFields
             var suffix = label.Text[start..(before is { } end && end.Box.Id == label.Id && end.Match.Index >= start
                 ? end.Match.Index : label.Text.Length)];
             string fullPattern = $@"\A(?:{pattern})\z";
-            Box[] anchors = extra is null ? [label] : [label, extra];
-            if (Regex.IsMatch(suffix, fullPattern))
+            var sources = new List<Box> { label };
+            if (extra is not null) sources.Add(extra);
+            int limit = before is { } stop && stop.Box.Id != label.Id ? Math.Min(boundary, stop.Box.X) : boundary;
+            // An inline value ends at the same visual boundary as a detached value. Retain the nearest
+            // boxes in reading order, including labels and prose that may terminate this field.
+            var candidates = before?.Box.Id == label.Id ? [] : boxes.Where(b =>
+                b.Id != label.Id && b.Id != extra?.Id && b.Id != before?.Box.Id &&
+                b.Right > label.Right && b.X >= label.Right - label.Height * .12 && b.X < limit &&
+                NearFieldRow(b, label) && b.X - label.Right <= 7 * label.Height).OrderBy(b => b.X).ToArray();
+            string value = suffix;
+            Box last = label;
+            foreach (var next in candidates)
             {
-                Add(field, suffix, anchors);
+                if (next.Right <= last.Right) continue;
+                bool fragment = PossibleFragment(next.Text, field);
+                int gap = next.X - last.Right;
+                if (value.Length == 0)
+                {
+                    if (!fragment) break;
+                }
+                else
+                {
+                    if (gap >= label.Height) break;
+                    if (!fragment)
+                    {
+                        // A labelled next field is a boundary. A touching lexical prefix with an
+                        // unknown suffix may instead be part of this value.
+                        if (gap <= label.Height * .28 && Regex.IsMatch(next.Text, @"\A[A-Za-z0-9.,/¥+−-]"))
+                            Reject(next);
+                        break;
+                    }
+                    if (gap > label.Height * .28 || gap < -label.Height * .12)
+                    {
+                        Reject(next);
+                        return;
+                    }
+                }
+                if (next.Right > limit)
+                {
+                    Reject(next);
+                    return;
+                }
+                sources.Add(next);
+                value += next.Text;
+                last = next;
+            }
+            if (value.Length == 0) return;
+            if (!Regex.IsMatch(value, fullPattern))
+            {
+                evidence.Add(new(field, value, sources.Select(b => b.Id).Distinct().ToArray()));
+                issues.Add($"{field} 的完整值无法确认。");
                 return;
             }
-            if (suffix.Length != 0) return;
-            var candidates = boxes.Where(b => b.X >= label.Right && b.Right <= boundary &&
-                (before is null || b.Right <= before.Value.Box.X) && SameRow(b, label) &&
-                b.X - label.Right <= 7 * label.Height).OrderBy(b => b.X).ToArray();
-            if (candidates is [var first, ..] && Regex.IsMatch(first.Text, fullPattern))
+            Add(field, value, [.. sources]);
+
+            void Reject(Box next)
             {
-                if (candidates.Skip(1).Any(b => Regex.IsMatch(b.Text, fullPattern) ||
-                    b.X - first.Right < first.Height && Regex.IsMatch(b.Text, "^[A-Za-z0-9.,-]+$")))
-                    issues.Add($"{field} 的同一行存在多个候选或断开的值。");
-                else Add(field, first.Text, [.. anchors, first]);
+                evidence.Add(new(field, value + " ｜ " + next.Text, [.. sources.Select(b => b.Id).Distinct(), next.Id]));
+                issues.Add($"{field} 的相邻文本框边界不明确。");
+                value = "";
             }
         }
+
+        static bool PossibleFragment(string text, string field) =>
+            field == nameof(Fields.UpperTotal)
+                ? Regex.IsMatch(text, @"\A[负零壹贰叁肆伍陆柒捌玖拾佰仟万亿兆圆元角分整正]+\z")
+                : Regex.IsMatch(text, @"\A[A-Za-z0-9.,/¥+−\-年月日]+\z");
+
+        static bool NearFieldRow(Box candidate, Box label) => SameRow(candidate, label) ||
+            candidate.Text is "." or "," or "-" or "−" && candidate.Y < label.Bottom + label.Height * .25 &&
+            candidate.Bottom > label.Y;
         void Add(string field, string value, params Box[] sources)
         {
             evidence.Add(new(field, value, sources.Select(b => b.Id).Distinct().ToArray()));
@@ -236,22 +293,33 @@ public static partial class OcrFields
         var n = native?.Fields;
         var reasons = new List<string>();
         var matches = ConfirmedFields.None;
-        bool multiple = paddle.Cardinality == Cardinality.Multiple;
-        if (xiaomi.Cardinality != Cardinality.Single || paddle.Cardinality != Cardinality.Single)
-            reasons.Add("双引擎未能确认整个输入仅对应一张发票。");
-        if (a.Type is null || a.Type != b.Type ||
-            (a.InvoiceNumber?.Length == 20) != (a.Type?.StartsWith("电子发票(", StringComparison.Ordinal) == true))
-            reasons.Add("无法确认一致且适用的发票类型。");
-        string? code = a.Code == b.Code ? a.Code : null;
-        bool identity = InvoiceRules.Identity(a) is not null && InvoiceRules.Identity(a) == InvoiceRules.Identity(b);
-        if (!identity && a.InvoiceNumber == b.InvoiceNumber && a.InvoiceNumber is not null)
-            reasons.Add("无法确认一致且有效的发票标识（传统票需要发票代码）。");
-        var common = new Fields(
-            Match("发票号码", identity ? ConfirmedFields.Identity : ConfirmedFields.None, a.InvoiceNumber, b.InvoiceNumber, n?.InvoiceNumber),
+        var restoredNative = ConfirmedFields.None;
+        bool nativeMultiple = native?.Cardinality == Cardinality.Multiple;
+        bool modelMultiple = xiaomi.Cardinality == Cardinality.Multiple || paddle.Cardinality == Cardinality.Multiple;
+        bool multiple = nativeMultiple || modelMultiple;
+        bool bothSingle = !xiaomi.Failed && !paddle.Failed &&
+            xiaomi.Cardinality == Cardinality.Single && paddle.Cardinality == Cardinality.Single;
+        foreach (var reading in new[] { xiaomi, paddle }.Where(r => r.Cardinality == Cardinality.Multiple))
+            reasons.Add($"{reading.Engine} 报告可能含多张发票，请核对整个原件。");
+        if (nativeMultiple) reasons.Add("原生解析已确认多页或多票。");
+        else if (!bothSingle && !modelMultiple) reasons.Add("双引擎未能确认整个输入仅对应一张发票。");
+        bool typeAgrees = a.Type is not null && a.Type == b.Type &&
+            (a.InvoiceNumber?.Length == 20) == a.Type.StartsWith("电子发票(", StringComparison.Ordinal);
+        if (!typeAgrees) reasons.Add("无法确认一致且适用的发票类型。");
+
+        string? idA = InvoiceRules.Identity(a), idB = InvoiceRules.Identity(b);
+        string? idN = n is not null && native!.HasConfirmed(ConfirmedFields.Identity) ? InvoiceRules.Identity(n) : null;
+        var identityLabel = a.InvoiceNumber != b.InvoiceNumber || a.InvoiceNumber is null ? "发票号码" : "发票标识";
+        string? matchedIdentity = Match(identityLabel, ConfirmedFields.Identity, idA, idB, idN);
+        bool nativeIdentity = idN is not null && matchedIdentity == idN;
+        bool sharedIdentity = !multiple && matchedIdentity is not null &&
+            (nativeIdentity || bothSingle && typeAgrees && matchedIdentity == idA && idA == idB);
+        var identityFields = sharedIdentity ? nativeIdentity ? n : a : null;
+        var common = new Fields(identityFields?.InvoiceNumber,
             Match<DateOnly?>("开票日期", ConfirmedFields.Date, a.InvoiceDate, b.InvoiceDate, n?.InvoiceDate),
             Match<decimal?>("价税合计", ConfirmedFields.Amount, a.TotalAmount, b.TotalAmount, n?.TotalAmount),
             Match("购买方税号", ConfirmedFields.BuyerTaxId, a.BuyerTaxId, b.BuyerTaxId, n?.BuyerTaxId),
-            a.Type == b.Type ? a.Type : null, code,
+            a.Type == b.Type ? a.Type : n?.Type, identityFields?.Code,
             Normalize.Compact(a.BuyerName) == Normalize.Compact(b.BuyerName) ? a.BuyerName : null,
             Auxiliary("销售方税号", a.SellerTaxId, b.SellerTaxId),
             Auxiliary<decimal?>("不含税金额", a.NetAmount, b.NetAmount, n?.NetAmount),
@@ -284,22 +352,49 @@ public static partial class OcrFields
                     ? "此引擎在大写栏重复返回了小写金额。大写核对使用 PP-OCRv6 读取的中文金额。" : i).ToArray()
             };
         bool failed = xiaomi.Failed || paddle.Failed;
-        bool agreed = !failed && reasons.Count == 0 && matches == All;
+        bool agreed = !failed && !multiple && reasons.Count == 0 && matches == All;
+        var confirmed = multiple ? ConfirmedFields.None : sharedIdentity ? matches : matches & restoredNative & ~ConfirmedFields.Identity;
+        if (!agreed && reasons.Any(reason => reason.Contains("金额") || reason.Contains("价税合计") ||
+            reason.Contains(nameof(Fields.UpperTotal)) || reason.Contains(nameof(Fields.NetAmount)) ||
+            reason.Contains(nameof(Fields.TaxAmount))) && !restoredNative.HasFlag(ConfirmedFields.Amount))
+            confirmed &= ~ConfirmedFields.Amount;
+        if (common.BuyerTaxId == common.SellerTaxId || common.BuyerTaxId?.Any(char.IsAsciiDigit) != true)
+            confirmed &= ~ConfirmedFields.BuyerTaxId;
         return new(failed ? RecognitionState.OcrFailed : agreed ? RecognitionState.LocalConsensus : RecognitionState.LocalDisputed,
             "双本地 OCR", version, multiple ? Cardinality.Multiple :
-            xiaomi.Cardinality == Cardinality.Single && paddle.Cardinality == Cardinality.Single ? Cardinality.Single : Cardinality.Unknown,
-            common, [], [.. reasons], failed || multiple || !identity || !agreed ? ConfirmedFields.None : matches,
+            bothSingle || native?.Cardinality == Cardinality.Single ? Cardinality.Single : Cardinality.Unknown,
+            common, native?.Evidence ?? [], [.. reasons], confirmed,
             new(new(page.Page, page.Width, page.Height, page.SourceWidth, page.SourceHeight, page.Orientation, page.ExtraRotation, page.PdfBounds, page.PdfRotation), xiaomi, paddle,
-                differences, native));
+                differences, native), ModelMultipleRisk: modelMultiple && !nativeMultiple);
 
         T? Match<T>(string label, ConfirmedFields field, T? left, T? right, T? original)
         {
-            if (left is null || right is null) reasons.Add($"{label}缺失或无效。");
-            else if (!EqualityComparer<T>.Default.Equals(left, right)) reasons.Add($"{label}不一致。");
-            else if (native?.HasConfirmed(field) == true && original is not null && !EqualityComparer<T>.Default.Equals(left, original))
+            var equal = EqualityComparer<T>.Default;
+            bool nativeConfirmed = original is not null && native?.HasConfirmed(field) == true;
+            bool directConflict = nativeConfirmed &&
+                (!xiaomi.Failed && xiaomi.Cardinality == Cardinality.Single && left is not null && !equal.Equals(left, original) ||
+                 !paddle.Failed && paddle.Cardinality == Cardinality.Single && right is not null && !equal.Equals(right, original));
+            if (directConflict)
+            {
                 reasons.Add($"{label}与可靠原生证据冲突。");
-            else { matches |= field; return left; }
-            return default;
+                return default;
+            }
+
+            if (left is null || right is null || xiaomi.Failed || paddle.Failed)
+                reasons.Add($"{label}缺失或无效。");
+            else if (!equal.Equals(left, right))
+                reasons.Add($"{label}不一致。");
+            else if (bothSingle && !multiple)
+            {
+                matches |= field;
+                if (nativeConfirmed) restoredNative |= field;
+                return left;
+            }
+
+            if (!nativeConfirmed) return default;
+            matches |= field;
+            restoredNative |= field;
+            return original;
         }
         T? Auxiliary<T>(string label, T? left, T? right, T? original = default)
         {

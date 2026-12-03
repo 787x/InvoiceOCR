@@ -37,10 +37,10 @@ public sealed class WorkspaceView : INotifyPropertyChanged
     internal static bool CanReview(InvoiceRow row) =>
         row.Hash is not null && !row.FileOperationPending &&
         row.Validation is not (ValidationState.Stale or ValidationState.AwaitingScan) &&
-        row.Automatic?.Cardinality != Cardinality.Multiple;
+        row.Automatic?.IsDefiniteMultiple != true;
 
     internal static bool NeedsReview(InvoiceRow row) =>
-        CanReview(row) && (row.Validation == ValidationState.Conflict ||
+        CanReview(row) && (row.HasUnresolvedMultipleRisk || row.Validation == ValidationState.Conflict ||
             row.Validation == ValidationState.Pending && (row.Review is not null ||
                 row.Automatic?.State is RecognitionState.Review or RecognitionState.NeedsOcr or RecognitionState.LocalDisputed or
                     RecognitionState.OcrUnavailable or RecognitionState.OcrFailed));
@@ -82,7 +82,7 @@ public sealed class WorkspaceView : INotifyPropertyChanged
         var targets = Normalize.SplitTargetTaxIds(job.Settings.BuyerTaxId);
         string taxSummary = targets.Length switch { 0 => "未设置", 1 => targets[0], _ => $"{targets.Length} 个" };
         Summary = $"任务税号 {taxSummary}    税号异常 {Count(ValidationState.TaxMismatch)}   " +
-            $"待 OCR {Label("待 OCR") + Label("OCR 模型未配置或不可用")}   待复核 {Label("待人工复核") + Label("OCR 推理失败，待复核") + Label("本地 OCR 有争议，待复核") + Count(ValidationState.Conflict)}   " +
+            $"待 OCR {Label("待 OCR") + Label("OCR 模型未配置或不可用")}   待复核 {Label("待人工复核") + Label("OCR 推理失败，待复核") + Label("本地 OCR 有争议，待复核") + Label("疑似多票，待核实") + Count(ValidationState.Conflict)}   " +
             $"重复 {Count(ValidationState.DuplicateFile) + Count(ValidationState.DuplicateInvoice)}   " +
             $"失败／失效 {Label("读取或解析失败") + Count(ValidationState.Stale)}   " +
             $"已重命名 {rows.Count(r => r.Move == MoveState.Renamed && r.NameAdvice.Length == 0)}   " +
@@ -154,6 +154,11 @@ public sealed class WorkspaceView : INotifyPropertyChanged
             lines.Add($"\n{reading.Engine} · {reading.Device}" +
                 (reading.ElapsedMs is long ms ? $" · {ms / 1000d:F1} 秒" : "") +
                 (reading.PeakWorkingSetBytes is long bytes ? $" · 峰值工作集 {bytes / 1048576d:F0} MiB" : ""));
+            if (reading.Execution is { GpuLayers: not null } profile)
+                lines.Add($"实际推理  {profile.PciBusId ?? "PCI 地址未知"} · 上下文 {profile.Context} · 批大小 {profile.Batch}/{profile.UBatch}" +
+                    (profile.Reduced ? " · 使用降载配置" : ""));
+            if (reading.Execution is { RuntimePath: { } runtime, ModelPaths: { } models })
+                lines.Add($"组件  {runtime}\n模型  {string.Join(" ｜ ", models)}");
             lines.Add($"发票号码 {f.InvoiceNumber ?? "未确认"} · 开票日期 {f.InvoiceDate:yyyy-MM-dd} · 金额 {f.TotalAmount:0.00} · 购买方税号 {f.BuyerTaxId ?? "未确认"}");
             lines.AddRange(reading.Issues);
             foreach (var evidence in reading.Evidence)

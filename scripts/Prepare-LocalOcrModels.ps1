@@ -18,17 +18,50 @@ function Get-VerifiedFile([string]$Url, [string]$Path, [string]$Sha) {
     Move-Item -LiteralPath $partial -Destination $Path -Force
 }
 
-$llama = Join-Path $Root 'llama-cuda12.4'
+$llama = Join-Path $Root 'llama-b10568-cuda12.4'
 $release = 'https://github.com/ggml-org/llama.cpp/releases/download/b10568'
 $packages = @{
     'llama-b10568-bin-win-cuda-12.4-x64.zip' = '21ea6ac44781451ad8aec1855d71bddb60a6bd01c257be76807e3604e008895a'
     'cudart-llama-bin-win-cuda-12.4-x64.zip' = '8c79a9b226de4b3cacfd1f83d24f962d0773be79f1e7b75c6af4ded7e32ae1d6'
 }
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$knownFiles = @{}
 foreach ($file in $packages.Keys) {
     $zip = Join-Path $Root $file
     Get-VerifiedFile "$release/$file" $zip $packages[$file]
-    Expand-Archive -LiteralPath $zip -DestinationPath $llama -Force
+    $archive = [IO.Compression.ZipFile]::OpenRead($zip)
+    try {
+        foreach ($entry in $archive.Entries) {
+            if (!$entry.Name) { continue }
+            $entryStream = $entry.Open()
+            $sha = [Security.Cryptography.SHA256]::Create()
+            try { $knownFiles[$entry.FullName.Replace('\', '/')] = [BitConverter]::ToString($sha.ComputeHash($entryStream)).Replace('-', '') }
+            finally { $entryStream.Dispose(); $sha.Dispose() }
+        }
+    } finally { $archive.Dispose() }
 }
+if (!(Test-Path -LiteralPath $llama)) {
+    $staging = Join-Path $Root ("llama-stage-" + [guid]::NewGuid().ToString('N'))
+    foreach ($file in $packages.Keys) {
+        Expand-Archive -LiteralPath (Join-Path $Root $file) -DestinationPath $staging -Force
+    }
+    Move-Item -LiteralPath $staging -Destination $llama
+}
+$actualFiles = @(Get-ChildItem -LiteralPath $llama -File -Recurse -Force)
+if ($actualFiles.Count -ne $knownFiles.Count) {
+    throw "Unexpected file count in the verified llama.cpp directory. Use a fresh component cache: $llama"
+}
+foreach ($file in $actualFiles) {
+    $relative = $file.FullName.Substring($llama.Length + 1).Replace('\', '/')
+    if (!$knownFiles.ContainsKey($relative) -or (Get-FileHash -LiteralPath $file.FullName).Hash -ne $knownFiles[$relative]) {
+        throw "Invalid extracted llama.cpp file: $relative. Use a fresh component cache."
+    }
+}
+
+$licenseDir = Join-Path $Root 'ocr-licenses'
+$null = New-Item -ItemType Directory -Force -Path $licenseDir
+Get-VerifiedFile 'https://raw.githubusercontent.com/ggml-org/llama.cpp/873e5d8e39feb34a376e0efd01bf3f665dfffeb5/LICENSE' (Join-Path $licenseDir 'llama-LICENSE.txt') '94f29bbed6a22c35b992c5c6ebf0e7c92f13b836b90f36f461c9cf2f0f1d010d'
+Get-VerifiedFile 'https://raw.githubusercontent.com/PaddlePaddle/PaddleX/v3.7.0/LICENSE' (Join-Path $licenseDir 'ocr-APACHE-2.0.txt') 'accc36c817ac5ede473d05732e14afc11cb6e55ef5919bc826b653f631165043'
 
 if ($ExistingXiaomiQ4 -and ($MatchedGguf -or $Quantization -ne 'Q4_K_M')) {
     throw 'ExistingXiaomiQ4 requires the default Q4_K_M family.'
@@ -78,11 +111,27 @@ foreach ($stage in 'det','rec') {
     Get-VerifiedFile "$base/inference.yml" (Join-Path $folder 'inference.yml') $spec[2]
 }
 
+$UV = (Get-Command uv -ErrorAction Stop).Source
+& $UV python install 3.12.14 | Out-Host
+if ($LASTEXITCODE -ne 0) { throw 'Unable to install Python 3.12.14.' }
+$environment = Join-Path $Root '.venv'
+$interpreter = Join-Path $environment 'Scripts/python.exe'
+if (!(Test-Path -LiteralPath $interpreter -PathType Leaf)) {
+    & $UV venv --python 3.12.14 --managed-python $environment | Out-Host
+    if ($LASTEXITCODE -ne 0) { throw 'Unable to create the PP-OCRv6 virtual environment.' }
+}
+& $interpreter -I -B -c "import sys; assert sys.version_info[:3] == (3,12,14)"
+if ($LASTEXITCODE -ne 0) { throw 'The component cache requires a Python 3.12.14 virtual environment.' }
+& $UV pip sync --python $interpreter (Join-Path $PSScriptRoot 'requirements-ocr-win-x64.txt') | Out-Host
+if ($LASTEXITCODE -ne 0) { throw 'Unable to install the pinned PP-OCRv6 dependencies.' }
+& $interpreter -I -B -c "import onnxruntime as ort; from paddleocr import PaddleOCR; assert 'CPUExecutionProvider' in ort.get_available_providers()"
+if ($LASTEXITCODE -ne 0) { throw 'PP-OCRv6 CPU environment validation failed.' }
+
 $settings = @{
     Server = Join-Path $llama 'llama-server.exe'
     Model = $weight
     Projector = $projector
-    Python = Join-Path $Root '.venv/Scripts/python.exe'
+    Python = $interpreter
     Detection = Join-Path $Root "PP-OCRv6_${Variant}_det_onnx"
     Recognition = Join-Path $Root "PP-OCRv6_${Variant}_rec_onnx"
     Variant = $Variant

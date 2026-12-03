@@ -1,3 +1,4 @@
+using ClosedXML.Excel;
 using System.Diagnostics;
 using System.IO.Compression;
 using System.Text;
@@ -43,21 +44,32 @@ public sealed class RealOcrTests(ITestOutputHelper output)
             output.WriteLine($"{row.Name}, elapsed {clock.Elapsed.TotalSeconds:F1} s");
             output.WriteLine(WorkspaceView.DescribeLocal(row.Automatic!));
             output.WriteLine(string.Join(Environment.NewLine, row.Automatic!.Reasons));
+            if (row.Automatic.Local?.Xiaomi?.Execution is { } active)
+                output.WriteLine($"OCR-CUDA {JsonSerializer.Serialize(active)}");
         }
-        foreach (var row in rows)
-        {
-            Assert.Equal(RecognitionState.LocalConsensus, row.Automatic!.State);
-            Assert.Equal(ExpectedNumber, row.Fields.InvoiceNumber);
-            Assert.Equal(new DateOnly(2026, 12, 1), row.Fields.InvoiceDate);
-            Assert.Equal(68.90m, row.Fields.TotalAmount);
-            Assert.Equal(PdfFixture.Buyer, row.Fields.BuyerTaxId);
-        }
+        Assert.Equal(2, rows.Count);
+        Assert.Single(rows, row => row.IsQualified);
+        Assert.Single(rows, row => row.Validation == ValidationState.DuplicateInvoice);
+        foreach (var row in rows) AssertNormal(row.Automatic!, PdfFixture.Buyer);
         Assert.NotNull(version);
         batch.CheckCurrent(job);
-        new ExcelExport(store).Save(job, Path.Combine(folder.Root, "report.xlsx"));
+        var workbook = Path.Combine(folder.Root, "report.xlsx");
+        new ExcelExport(store).Save(job, workbook, () => batch.CheckCurrent(job));
+        using (var book = new XLWorkbook(workbook))
+        {
+            var sheet = book.Worksheet("合格发票");
+            Assert.Single(sheet.RowsUsed().Skip(1));
+            Assert.Equal(XLDataType.Text, sheet.Cell("A2").DataType);
+            Assert.Equal(ExpectedNumber, sheet.Cell("A2").GetString());
+            Assert.Equal(XLDataType.DateTime, sheet.Cell("B2").DataType);
+            Assert.Equal(new DateTime(2026, 12, 1), sheet.Cell("B2").GetDateTime());
+            Assert.Equal(XLDataType.Number, sheet.Cell("C2").DataType);
+            Assert.Equal(68.90m, sheet.Cell("C2").GetValue<decimal>());
+        }
         var renaming = new Renaming(store);
         var plan = renaming.Plan(job);
         var move = Assert.Single(plan);
+        Assert.Equal("68.90.png", Path.GetFileName(move.Target));
         var hash = Batch.HashFile(move.Source);
         renaming.Execute(job, plan);
         Assert.Equal(hash, Batch.HashFile(move.Target));
@@ -98,18 +110,17 @@ public sealed class RealOcrTests(ITestOutputHelper output)
         {
             var result = ocr.Recognize(input, false, null, version ?? "", default);
             output.WriteLine($"{name}: {result.State}\n{WorkspaceView.DescribeLocal(result)}\n{string.Join(" ", result.Reasons)}");
-            Assert.NotNull(result.Local?.Paddle);
-            Assert.NotNull(result.Local.Xiaomi);
-            Assert.False(result.Local.Paddle.Failed);
-            if (result.State != RecognitionState.LocalConsensus)
+            AssertBothRan(result);
+            if (name != "Low quality JPEG")
+                AssertNormal(result, PdfFixture.Buyer);
+            else
             {
-                Assert.False(result.IsTrusted);
-                continue;
+                AssertConfirmedValues(result, PdfFixture.Buyer);
+                if (result.IsTrusted) AssertNormal(result, PdfFixture.Buyer);
+                else Assert.False(Assert.Single(InvoiceRules.Validate(
+                    [new(1, 1, "low.jpg", "low.jpg", "fixture", result, null, ValidationState.Pending, "", MoveState.None, ExportState.None, "")],
+                    PdfFixture.Buyer)).IsQualified);
             }
-            Assert.Equal(ExpectedNumber, result.Fields.InvoiceNumber);
-            Assert.Equal(new DateOnly(2026, 12, 1), result.Fields.InvoiceDate);
-            Assert.Equal(68.90m, result.Fields.TotalAmount);
-            Assert.Equal(PdfFixture.Buyer, result.Fields.BuyerTaxId);
         }
 
         string shortId = PdfFixture.Buyer[..^1];
@@ -120,12 +131,10 @@ public sealed class RealOcrTests(ITestOutputHelper output)
         var row = new InvoiceRow(1, 1, "source.png", "source.png", "fixture", shortResult, null,
             ValidationState.Pending, "", MoveState.None, ExportState.None, "");
         var validated = Assert.Single(InvoiceRules.Validate([row], PdfFixture.Buyer));
+        AssertNormal(shortResult, shortId);
         Assert.False(validated.IsQualified);
-        if (shortResult.IsTrusted)
-        {
-            Assert.Equal(shortId, validated.Fields.BuyerTaxId);
-            Assert.Equal(ValidationState.TaxMismatch, validated.Validation);
-        }
+        Assert.Equal(shortId, validated.Fields.BuyerTaxId);
+        Assert.Equal(ValidationState.TaxMismatch, validated.Validation);
 
         static byte[] Encode(BitmapEncoder encoder)
         {
@@ -133,6 +142,42 @@ public sealed class RealOcrTests(ITestOutputHelper output)
             encoder.Save(bytes);
             return bytes.ToArray();
         }
+    }
+
+    private static void AssertNormal(Recognition result, string taxId)
+    {
+        AssertBothRan(result);
+        Assert.Equal(RecognitionState.LocalConsensus, result.State);
+        Assert.True(result.IsTrusted);
+        var local = result.Local!;
+        foreach (var fields in new[] { result.Fields, local.Xiaomi!.Fields, local.Paddle!.Fields })
+        {
+            Assert.Equal(ExpectedNumber, fields.InvoiceNumber);
+            Assert.Equal(new DateOnly(2026, 12, 1), fields.InvoiceDate);
+            Assert.Equal(68.90m, fields.TotalAmount);
+            Assert.Equal(taxId, fields.BuyerTaxId);
+        }
+    }
+
+    private static void AssertBothRan(Recognition result)
+    {
+        var xiaomi = Assert.IsType<OcrReading>(result.Local?.Xiaomi);
+        var paddle = Assert.IsType<OcrReading>(result.Local?.Paddle);
+        Assert.False(xiaomi.Failed);
+        Assert.False(paddle.Failed);
+        Assert.True(xiaomi.Execution?.GpuLayers > 0);
+        Assert.True(xiaomi.Execution?.Batch > 0);
+        Assert.Equal("CPU / ONNX Runtime", paddle.Execution?.Device);
+        Assert.NotEmpty(xiaomi.Raw);
+        Assert.NotEmpty(paddle.Blocks);
+    }
+
+    private static void AssertConfirmedValues(Recognition result, string taxId)
+    {
+        if (result.HasConfirmed(ConfirmedFields.Identity)) Assert.Equal(ExpectedNumber, result.Fields.InvoiceNumber);
+        if (result.HasConfirmed(ConfirmedFields.Date)) Assert.Equal(new DateOnly(2026, 12, 1), result.Fields.InvoiceDate);
+        if (result.HasConfirmed(ConfirmedFields.Amount)) Assert.Equal(68.90m, result.Fields.TotalAmount);
+        if (result.HasConfirmed(ConfirmedFields.BuyerTaxId)) Assert.Equal(taxId, result.Fields.BuyerTaxId);
     }
 
     private static string InstallDirectory =>

@@ -66,6 +66,8 @@ public sealed class LocalInvoiceOcr(LocalOcrSettings settings, IOcrImageReader r
             if (string.IsNullOrEmpty(runtime)) throw new FileNotFoundException("尚未配置 llama-server.exe。");
             var files = new List<string> { settings.Server, settings.Model, settings.Projector };
             files.AddRange(Directory.EnumerateFiles(runtime, "*.dll").Order(StringComparer.OrdinalIgnoreCase));
+            string driver = Path.Combine(Environment.SystemDirectory, "nvcuda.dll");
+            if (File.Exists(driver)) files.Add(driver);
             if (settings.TemplateFile.Length > 0) files.Add(settings.TemplateFile);
             using var embedded = Assembly.GetExecutingAssembly().GetManifestResourceStream("Invoice.Core.Ocr.invoice-kie.txt")!;
             prompt = settings.PromptFile.Length == 0 ? new StreamReader(embedded).ReadToEnd() : ReadPrompt(settings.PromptFile);
@@ -82,18 +84,7 @@ public sealed class LocalInvoiceOcr(LocalOcrSettings settings, IOcrImageReader r
                 files.AddRange(Directory.EnumerateFiles(folder).Where(path => Path.GetExtension(path) is ".txt" or ".yaml" or ".dict" or ".onnx_data")
                     .Order(StringComparer.OrdinalIgnoreCase));
             }
-            if (File.Exists(settings.Python))
-            {
-                var pythonDirectory = Path.GetDirectoryName(settings.Python)!;
-                var portablePackages = Path.Combine(pythonDirectory, "Lib", "site-packages");
-                var packages = Directory.Exists(portablePackages) ? portablePackages :
-                    Path.Combine(Path.GetDirectoryName(pythonDirectory)!, "Lib", "site-packages");
-                if (!Directory.Exists(packages))
-                    throw new FileNotFoundException("本地复核组件缺少运行文件。");
-                files.AddRange(Directory.EnumerateFiles(packages, "RECORD", SearchOption.AllDirectories).Order(StringComparer.OrdinalIgnoreCase));
-                foreach (var package in new[] { "paddleocr-3.7.0.dist-info", "paddlex-3.7.0.dist-info", "onnxruntime-1.26.0.dist-info" })
-                    files.Add(Path.Combine(packages, package, "METADATA"));
-            }
+            files.AddRange(PythonRuntimeFiles(settings.Python));
             return files;
         }, out cpuIssue);
         if (gpuHash is not null && cpuHash is not null)
@@ -103,7 +94,7 @@ public sealed class LocalInvoiceOcr(LocalOcrSettings settings, IOcrImageReader r
             fingerprint.AppendData(gpuHash);
             fingerprint.AppendData(cpuHash);
             fingerprint.AppendData(Encoding.UTF8.GetBytes(prompt!));
-            version = "local-ocr-2/" + Convert.ToHexString(fingerprint.GetHashAndReset());
+            version = "local-ocr-3/" + Convert.ToHexString(fingerprint.GetHashAndReset());
         }
         versionRead = true;
         return version;
@@ -116,21 +107,27 @@ public sealed class LocalInvoiceOcr(LocalOcrSettings settings, IOcrImageReader r
             {
                 using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
                 var buffer = new byte[128 * 1024];
-                foreach (var path in components())
+                foreach (var path in components().Distinct(StringComparer.OrdinalIgnoreCase).Order(StringComparer.OrdinalIgnoreCase))
                 {
                     token.ThrowIfCancellationRequested();
                     if (!File.Exists(path)) throw new FileNotFoundException("缺少 OCR 组件：" + path, path);
-                    // Share reads with the workers while keeping the hashed files stable for this batch.
                     var stream = File.OpenRead(path);
-                    opened.Add(stream);
-                    using var fileHash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-                    int read;
-                    while ((read = stream.Read(buffer)) != 0)
+                    bool keepOpen = Path.GetExtension(path).ToLowerInvariant() is ".gguf" or ".onnx" or ".onnx_data" or ".dll" or ".pyd" or ".exe";
+                    if (keepOpen) opened.Add(stream);
+                    try
                     {
-                        token.ThrowIfCancellationRequested();
-                        fileHash.AppendData(buffer, 0, read);
+                        using var fileHash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+                        int read;
+                        while ((read = stream.Read(buffer)) != 0)
+                        {
+                            token.ThrowIfCancellationRequested();
+                            fileHash.AppendData(buffer, 0, read);
+                        }
+                        hash.AppendData(Encoding.UTF8.GetBytes(path));
+                        hash.AppendData([0]);
+                        hash.AppendData(fileHash.GetHashAndReset());
                     }
-                    hash.AppendData(fileHash.GetHashAndReset());
+                    finally { if (!keepOpen) stream.Dispose(); }
                 }
                 componentSnapshots.AddRange(opened);
                 opened.Clear();
@@ -146,6 +143,47 @@ public sealed class LocalInvoiceOcr(LocalOcrSettings settings, IOcrImageReader r
                 foreach (var stream in opened) stream.Dispose();
             }
         }
+    }
+
+    private static IEnumerable<string> PythonRuntimeFiles(string executable)
+    {
+        if (!File.Exists(executable)) throw new FileNotFoundException("找不到 PP-OCRv6 运行环境：" + executable);
+        string root = Path.GetDirectoryName(executable)!;
+        string packages = Path.Combine(root, "Lib", "site-packages");
+        if (Directory.Exists(packages))
+        {
+            yield return executable;
+            foreach (var path in LibraryFiles(root)) yield return path;
+            yield break;
+        }
+
+        string environment = Path.GetDirectoryName(root)!;
+        string config = Path.Combine(environment, "pyvenv.cfg");
+        packages = Path.Combine(environment, "Lib", "site-packages");
+        if (!File.Exists(config) || !Directory.Exists(packages))
+            throw new FileNotFoundException("PP-OCRv6 运行环境缺少 Lib\\site-packages 或 pyvenv.cfg：" + executable);
+        string? home = File.ReadLines(config).Select(line => line.Split('=', 2))
+            .Where(pair => pair.Length == 2 && pair[0].Trim().Equals("home", StringComparison.OrdinalIgnoreCase))
+            .Select(pair => pair[1].Trim()).FirstOrDefault();
+        if (home is null || !Path.IsPathFullyQualified(home) || !Directory.Exists(home))
+            throw new InvalidDataException("PP-OCRv6 虚拟环境的基础 Python 路径无效：" + config);
+        yield return config;
+        yield return Path.Combine(home, "python.exe");
+        foreach (var path in LibraryFiles(home)) yield return path;
+        foreach (var path in AllFiles(packages)) yield return path;
+
+        static IEnumerable<string> LibraryFiles(string directory) =>
+            Directory.EnumerateFiles(directory).Where(path => Path.GetExtension(path).ToLowerInvariant() is ".dll" or ".zip" or ".pth")
+                .Concat(AllFiles(Path.Combine(directory, "Lib"))).Concat(AllFiles(Path.Combine(directory, "DLLs")));
+
+        static IEnumerable<string> AllFiles(string directory) => Directory.Exists(directory)
+            ? Directory.EnumerateFiles(directory, "*", new EnumerationOptions
+            {
+                RecurseSubdirectories = true,
+                IgnoreInaccessible = false,
+                AttributesToSkip = FileAttributes.ReparsePoint
+            }).Where(path => Path.GetExtension(path).ToLowerInvariant() is not (".pyc" or ".pyo"))
+            : [];
     }
 
     public Recognition Recognize(byte[] snapshot, bool pdf, Recognition? native, string version, CancellationToken token)
@@ -181,8 +219,11 @@ public sealed class LocalInvoiceOcr(LocalOcrSettings settings, IOcrImageReader r
         return gpuIssue is not null || cpuIssue is not null ? result with { State = RecognitionState.OcrUnavailable } : result;
 
         Recognition Blocked(RecognitionState state, Cardinality cardinality, string issue) =>
-            new(state, "本地 OCR", version, cardinality, native?.Fields ?? new(), [], [issue],
-                cardinality == Cardinality.Multiple ? ConfirmedFields.None : native?.Confirmed ?? ConfirmedFields.None,
+            new(state, "本地 OCR", version, cardinality, native?.Fields ?? new(), native?.Evidence ?? [], [issue],
+                cardinality == Cardinality.Multiple ? ConfirmedFields.None : native?.Confirmed ??
+                    (native?.State == RecognitionState.Native
+                        ? ConfirmedFields.Identity | ConfirmedFields.Date | ConfirmedFields.Amount | ConfirmedFields.BuyerTaxId
+                        : ConfirmedFields.None),
                 new(null, null, null, [issue], native));
     }
 

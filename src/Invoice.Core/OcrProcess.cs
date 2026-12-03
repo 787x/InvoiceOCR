@@ -51,6 +51,8 @@ internal sealed class OcrProcess : IDisposable
         {
             if (deviceLog.Count < 32 && (line.Contains("offloaded ") || line.Contains("using device CUDA0") ||
                 line.Contains("CLIP using") || line.Contains("load_hparams: model size:") ||
+                line.Contains("llama_context: n_ctx ") || line.Contains("llama_context: n_batch ") ||
+                line.Contains("llama_context: n_ubatch ") ||
                 line.Contains("CUDA0") && line.Contains("buffer size"))) deviceLog.Add(line);
             while (log.Count >= 200) log.Dequeue();
             log.Enqueue(line.Length > 2048 ? line[..2048] : line);
@@ -130,7 +132,8 @@ internal sealed class PaddleOcr(LocalOcrSettings settings, string worker) : IDis
             if (process is null || process.Process.HasExited)
             {
                 Dispose();
-                process = new(settings.Python, ["-I", "-u", worker, settings.Detection, settings.Recognition,
+                var bytecode = Path.Combine(Path.GetTempPath(), "InvoiceDesk-ocr-" + Guid.NewGuid().ToString("N"));
+                process = new(settings.Python, ["-I", "-B", "-X", "pycache_prefix=" + bytecode, "-u", worker, settings.Detection, settings.Recognition,
                     $"PP-OCRv6_{settings.Variant}_det", $"PP-OCRv6_{settings.Variant}_rec",
                     settings.CpuThreads.ToString(), settings.DetectionSide.ToString(), LocalOcrSettings.Real(settings.DetectionThreshold),
                     LocalOcrSettings.Real(settings.BoxThreshold), LocalOcrSettings.Real(settings.Unclip),
@@ -143,7 +146,9 @@ internal sealed class PaddleOcr(LocalOcrSettings settings, string worker) : IDis
             using var result = await Exchange(png, ct).ConfigureAwait(false);
             raw = result.RootElement.GetRawText();
             var blocks = ReadBlocks(result, page);
-            initial = OcrFields.Paddle(blocks, raw, settings.MinimumScore) with { PeakWorkingSetBytes = PeakWorkingSet(result) };
+            var cpu = new OcrExecution("CPU / ONNX Runtime", Context: settings.DetectionSide, Batch: settings.CpuRecognitionBatch,
+                RuntimePath: settings.Python, ModelPaths: [settings.Detection, settings.Recognition]);
+            initial = OcrFields.Paddle(blocks, raw, settings.MinimumScore) with { PeakWorkingSetBytes = PeakWorkingSet(result), Execution = cpu };
             if (initial.Cardinality == Cardinality.Multiple || initial.Fields.InvoiceNumber is null ||
                 initial.Fields.InvoiceDate is null || initial.Fields.TotalAmount is null || blocks.Any(OcrFields.ContainsPaddleTitle))
                 return initial;
@@ -153,7 +158,7 @@ internal sealed class PaddleOcr(LocalOcrSettings settings, string worker) : IDis
                 .Select(b => b with { EnhancedHeader = true }).ToArray();
             var combined = $"{{\"page\":{raw},\"header\":{header.RootElement.GetRawText()}}}";
             return OcrFields.Paddle([.. blocks, .. enhanced], combined, settings.MinimumScore) with
-            { PeakWorkingSetBytes = PeakWorkingSet(header) ?? initial.PeakWorkingSetBytes };
+            { PeakWorkingSetBytes = PeakWorkingSet(header) ?? initial.PeakWorkingSetBytes, Execution = cpu };
         }
         catch (Exception e) when (e is IOException or InvalidDataException or JsonException or InvalidOperationException or
             KeyNotFoundException or Win32Exception or OperationCanceledException)
@@ -162,9 +167,12 @@ internal sealed class PaddleOcr(LocalOcrSettings settings, string worker) : IDis
             token.ThrowIfCancellationRequested();
             string reason = e is OperationCanceledException ? "CPU OCR 超时。" : e.Message;
             return initial is null ? OcrProcess.Failed("PP-OCRv6", "CPU 未完成", reason, raw) :
-                initial with { Issues = [.. initial.Issues, "票头补读未完成。" + reason] };
+                HeaderFailure(initial, reason);
         }
     }
+
+    internal static OcrReading HeaderFailure(OcrReading initial, string reason) =>
+        initial with { Failed = true, Issues = [.. initial.Issues, "票头补读未完成。" + reason] };
 
     private async Task<JsonDocument> Exchange(string input, CancellationToken token)
     {
@@ -218,9 +226,11 @@ internal sealed partial class LlamaOcr(LocalOcrSettings settings, string prompt)
     private string device = "CUDA 未确认";
     private bool reduced;
     private bool visionCuda;
+    private OcrExecution? execution;
 
     public async Task<OcrReading> Read(OcrPage page, CancellationToken token)
     {
+        var earlier = new List<int>(1);
         for (int attempt = 0; ; attempt++)
         {
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
@@ -271,25 +281,35 @@ internal sealed partial class LlamaOcr(LocalOcrSettings settings, string prompt)
                 return OcrFields.Xiaomi(raw, device + measured,
                     choice.GetProperty("finish_reason").GetString() == "stop" &&
                     (!message.TryGetProperty("reasoning_content", out var thinking) || string.IsNullOrWhiteSpace(thinking.GetString()))) with
-                    { PeakWorkingSetBytes = process.Process.PeakWorkingSet64 };
+                    { PeakWorkingSetBytes = process.Process.PeakWorkingSet64, Execution = execution! with { LogBufferMiB = used, EarlierProcessIds = [.. earlier] } };
             }
             catch (Exception e) when (e is IOException or InvalidDataException or InvalidOperationException or JsonException or KeyNotFoundException or
                 Win32Exception or HttpRequestException or SocketException or OperationCanceledException)
             {
                 string log = process?.Log ?? "";
                 string executionDevice = device;
+                var lastExecution = execution;
+                if (process?.Process.Id is int pid) earlier.Add(pid);
                 Dispose();
                 token.ThrowIfCancellationRequested();
                 string diagnostics = e.Message + "\n" + log;
-                bool oom = Oom().IsMatch(diagnostics) || e.Message.Contains("达到配置目标");
+                bool oom = Oom().IsMatch(diagnostics) || e.Message.Contains("达到配置目标") || e.Message.Contains("CUDA 显存不足");
                 if (oom && settings.RetryOom && !reduced && attempt == 0)
                 {
                     reduced = true;
                     continue;
                 }
+                if (!oom && attempt == 0 && lastExecution is null &&
+                    diagnostics.Contains("invalid device: CUDA0", StringComparison.OrdinalIgnoreCase))
+                {
+                    await Task.Delay(250, token).ConfigureAwait(false);
+                    continue;
+                }
                 string reason = e is OperationCanceledException ? "Xiaomi-OCR-0 启动或推理超时。" : e.Message;
-                if (oom) reason = "CUDA 显存不足或超出配置目标。" + reason;
-                return OcrProcess.Failed(ModelName, executionDevice, reason.Length > 3000 ? reason[..3000] : reason, raw);
+                if (oom) reason = "CUDA 显存不足或超出配置目标，可在高级设置中减少显卡卸载层数或关闭显卡视觉投影。" + reason;
+                else if (lastExecution is null && e is not OperationCanceledException)
+                    reason = "主识别组件未能启动 CUDA。请检查显卡驱动和设置中指定的 llama-server.exe，再用样本测试。" + reason;
+                return OcrProcess.Failed(ModelName, executionDevice, reason.Length > 3000 ? reason[..3000] : reason, raw) with { Execution = lastExecution is null ? null : lastExecution with { EarlierProcessIds = [.. earlier] } };
             }
         }
     }
@@ -303,12 +323,14 @@ internal sealed partial class LlamaOcr(LocalOcrSettings settings, string prompt)
         int port = ((IPEndPoint)listener.LocalEndpoint).Port;
         listener.Stop();
         string key = Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32));
+        int batch = reduced ? Math.Max(32, settings.Batch / 2) : settings.Batch;
+        int ubatch = reduced ? Math.Max(32, settings.UBatch / 2) : settings.UBatch;
         var args = new List<string> { "--host", "127.0.0.1", "--port", port.ToString(), "--model", settings.Model,
             "--alias", ModelName, "--mmproj", settings.Projector, "--device", "CUDA0", "--fit", "off",
             "--gpu-layers", (reduced ? Math.Max(1, settings.GpuLayers / 2) : settings.GpuLayers).ToString(),
             "--ctx-size", settings.Context.ToString(), "--threads", settings.CpuThreads.ToString(),
-            "--batch-size", (reduced ? Math.Max(32, settings.Batch / 2) : settings.Batch).ToString(),
-            "--ubatch-size", (reduced ? Math.Max(32, settings.UBatch / 2) : settings.UBatch).ToString(),
+            "--batch-size", batch.ToString(),
+            "--ubatch-size", ubatch.ToString(),
             "--parallel", "1", "--flash-attn", "off", "--cache-ram", "0", "--ctx-checkpoints", "0", "--no-context-shift",
             "--image-min-tokens", "1024", "--image-max-tokens", settings.ImageTokens.ToString(),
             "--verbose", "--jinja", "--reasoning-format", "deepseek", "--reasoning-budget", "0", "--no-webui", "--no-warmup",
@@ -347,6 +369,17 @@ internal sealed partial class LlamaOcr(LocalOcrSettings settings, string prompt)
                     visionCuda = log.Contains("CLIP using CUDA0 backend", StringComparison.Ordinal);
                     device = $"CUDA GPU {settings.Gpu} · {gpu.Groups[1].Value.Trim()} · 卸载 {offload.Groups[1].Value}/{offload.Groups[2].Value} 层" +
                         (visionCuda ? " · 视觉投影 CUDA" : " · 视觉投影 CPU");
+                    execution = new(device, pid, gpu.Groups[2].Success ? gpu.Groups[2].Value : null,
+                        int.Parse(offload.Groups[1].Value), visionCuda ? "CUDA" : "CPU",
+                        Context: EffectiveOption(log, "n_ctx", settings.Context), Batch: EffectiveOption(log, "n_batch", batch),
+                        UBatch: EffectiveOption(log, "n_ubatch", ubatch), Reduced: reduced || settings.ProjectorOnGpu != visionCuda,
+                        LogBufferMiB: DeviceBuffers(log, visionCuda), RuntimePath: settings.Server,
+                        ModelPaths: [settings.Model, settings.Projector]);
+                    if (execution.LogBufferMiB >= settings.GpuMemoryMiB)
+                        throw new InvalidDataException($"启动阶段 CUDA 日志缓冲区达到配置目标 {settings.GpuMemoryMiB} MiB。");
+                    if (execution.LogBufferMiB is double estimate && int.TryParse(gpu.Groups[3].Value, out int available) &&
+                        estimate + 128 > available)
+                        throw new InvalidDataException($"CUDA 显存不足。启动时可用 {available} MiB，预计缓冲区约 {estimate:F0} MiB，需留出运行余量。");
                     return;
                 }
             }
@@ -355,6 +388,9 @@ internal sealed partial class LlamaOcr(LocalOcrSettings settings, string prompt)
         }
         throw new IOException("llama-server 已退出：" + process.Log);
     }
+
+    private static int EffectiveOption(string log, string name, int fallback) =>
+        int.TryParse(Regex.Match(log, $@"llama_context:\s+{name}\s*=\s*(\d+)").Groups[1].Value, out int value) ? value : fallback;
 
     private static double? DeviceBuffers(string log, bool visionCuda)
     {
@@ -368,7 +404,7 @@ internal sealed partial class LlamaOcr(LocalOcrSettings settings, string prompt)
 
     [GeneratedRegex(@"offloaded ([0-9]+)/([0-9]+) layers to GPU", RegexOptions.IgnoreCase)]
     private static partial Regex Offload();
-    [GeneratedRegex(@"using device CUDA0 \(([^)]+)\)", RegexOptions.IgnoreCase)]
+    [GeneratedRegex(@"using device CUDA0 \(([^)]+)\)(?: \(([0-9a-f:.]+)\) - ([0-9]+) MiB free)?", RegexOptions.IgnoreCase)]
     private static partial Regex Gpu();
     [GeneratedRegex(@"(\w+):\s+CUDA0\s+(model|compute|KV|RS|state)\s+buffer size\s*=\s*([0-9.]+) MiB", RegexOptions.IgnoreCase)]
     private static partial Regex Buffer();
@@ -384,6 +420,7 @@ internal sealed partial class LlamaOcr(LocalOcrSettings settings, string prompt)
         process?.Dispose();
         process = null;
         device = "CUDA 未确认";
+        execution = null;
     }
 }
 

@@ -170,6 +170,22 @@ public sealed class WpfWorkflowTests
                             Assert.Contains("mmproj-f16.gguf", visibleText);
                             Assert.Contains("PP-OCRv6_medium_det_onnx", visibleText);
                             Assert.Contains("PP-OCRv6_medium_rec_onnx", visibleText);
+                            var advanced = Children<Expander>(dialog).Single(expander => Equals(expander.Header, "高级设置"));
+                            advanced.IsExpanded = true;
+                            dialog.UpdateLayout();
+                            var customServer = Children<TextBox>(dialog).Single(box =>
+                                System.Windows.Automation.AutomationProperties.GetName(box) == "自定义 llama-server.exe");
+                            customServer.Text = Path.Combine(temp.Root, "missing", "llama-server.exe");
+                            Assert.Contains(Children<TextBlock>(dialog), text => text.Text.StartsWith("找不到指定的 llama-server.exe"));
+                            Click(dialog, "恢复自带运行组件");
+                            Assert.Empty(customServer.Text);
+                            var gpuLayers = Children<TextBox>(dialog).Single(box =>
+                                System.Windows.Automation.AutomationProperties.GetName(box) == "GPU 卸载层数");
+                            Click(dialog, "显卡投影 + 12 层");
+                            Assert.Equal("12", gpuLayers.Text);
+                            Assert.True(Children<CheckBox>(dialog).Single(box => Equals(box.Content, "视觉投影器使用 GPU")).IsChecked);
+                            Click(dialog, "显卡投影 + 全部层（试跑）");
+                            Assert.Equal("99", gpuLayers.Text);
                             dialog.Close();
                         });
                         try
