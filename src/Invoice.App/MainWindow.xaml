@@ -26,10 +26,10 @@
                     <TextBox x:Name="Folder" Grid.Column="1" IsReadOnly="True" AutomationProperties.Name="发票文件夹"
                              ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}" Margin="0,0,0,6"/>
                     <Button Grid.Column="2" Content="选择文件夹…" Click="OnFolder" Margin="8,0,0,6"/>
-                    <Label Grid.Row="1" Content="_购买方税号" Target="{Binding ElementName=TaxId}" VerticalAlignment="Center"/>
+                    <Label Grid.Row="1" Content="_购方税号（选填）" Target="{Binding ElementName=TaxId}" VerticalAlignment="Center"/>
                     <TextBox x:Name="TaxId" Grid.Row="1" Grid.Column="1" MaxLength="60" Width="310"
                              HorizontalAlignment="Left" AutomationProperties.Name="目标购买方税号"
-                             ToolTip="输入要核对的购买方纳税人识别号。"/>
+                             ToolTip="留空时跳过税号核对。填写时输入要核对的购买方纳税人识别号。"/>
                     <CheckBox Grid.Row="1" Grid.Column="2" x:Name="Recursive" Content="包括子文件夹" VerticalAlignment="Center" Margin="12,0,3,0"/>
                 </Grid>
                 <WrapPanel Margin="0,9,0,0">
@@ -58,7 +58,7 @@
                         </Grid>
                         <WrapPanel>
                             <Button Content="重新扫描这个任务" Click="OnResume" IsEnabled="{Binding HasJob}"/>
-                            <Button Content="用输入的新税号核对" Click="OnTax" IsEnabled="{Binding HasJob}"/>
+                            <Button Content="应用税号并重新校验" Click="OnTax" IsEnabled="{Binding HasJob}"/>
                             <Button Content="撤销改名…" Click="OnUndo" IsEnabled="{Binding HasJob}"/>
                         </WrapPanel>
                     </StackPanel>

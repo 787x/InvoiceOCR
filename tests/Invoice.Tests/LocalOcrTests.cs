@@ -101,7 +101,7 @@ public sealed class LocalOcrTests
         var oldFile = folder.Write("01.png", [1]);
         folder.Write("02.jpg", [2]);
         var native = new NativeRecognizer(new Pdfium());
-        var job = store.AddJob(folder.Files, new(PdfFixture.Buyer, false, false, ""));
+        var job = store.AddJob(folder.Files, new("", false, false, ""));
         new Batch(store, native).Run(job, null, default);
         Assert.All(store.Rows(job.Id), r => Assert.Equal("image-1", r.Automatic!.Version));
         var ocr = new RecordedEngine();
@@ -115,7 +115,11 @@ public sealed class LocalOcrTests
         Assert.Equal(ValidationState.TaxMismatch, store.Rows(job.Id)[0].Validation);
         batch.Run(job, null, default);
         Assert.Equal(2, ocr.Calls);
-        job = batch.Revalidate(job, PdfFixture.Buyer);
+        job = batch.Revalidate(job, "  ");
+        Assert.Empty(job.Settings.BuyerTaxId);
+        Assert.Equal(2, ocr.Calls);
+        Assert.Equal(ValidationState.Qualified, store.Rows(job.Id)[0].Validation);
+        Assert.Equal(PdfFixture.Buyer, store.Rows(job.Id)[0].Fields.BuyerTaxId);
         var report = Path.Combine(folder.Root, "out.xlsx");
         batch.CheckCurrent(job);
         new ExcelExport(store).Save(job, report);

@@ -120,6 +120,7 @@ internal sealed class SettingsDialog : FormDialog
     {
         Value = settings;
         var tax = Field("默认购买方税号", settings.BuyerTaxId);
+        tax.ToolTip = "可留空。填写后新任务才会核对购买方税号。";
         var output = Field("默认 Excel 保存目录（留空时使用任务文件夹）", settings.OutputDirectory, readOnly: true);
         var pathCommands = new WrapPanel();
         var choose = new Button { Content = "选择目录…" };
@@ -151,9 +152,9 @@ internal sealed class SettingsDialog : FormDialog
         Form.Children.Add(ocr);
         Buttons("保存设置", () =>
         {
-            var normalized = Normalize.TargetTaxId(tax.Text);
-            if (normalized is null && !string.IsNullOrWhiteSpace(tax.Text)) { Error(Normalize.TargetTaxIdHint); return; }
-            Value = new(normalized ?? "", recursive.IsChecked == true, auto.IsChecked == true,
+            var normalized = Normalize.OptionalTargetTaxId(tax.Text);
+            if (normalized is null) { Error(Normalize.TargetTaxIdHint); return; }
+            Value = new(normalized, recursive.IsChecked == true, auto.IsChecked == true,
                 software.IsChecked == true, output.Text, layout.SelectedIndex == 1, local);
             DialogResult = true;
         });

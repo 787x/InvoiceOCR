@@ -178,14 +178,16 @@ public sealed class Batch(Store store, IInvoiceRecognizer recognizer, ILocalInvo
 
     public Job Revalidate(Job job, string target)
     {
-        target = Normalize.TargetTaxId(target) ?? throw new ArgumentException(Normalize.TargetTaxIdHint);
+        target = Normalize.OptionalTargetTaxId(target) ?? throw new ArgumentException(Normalize.TargetTaxIdHint);
         job = store.GetJob(job.Id);
         if (target == job.Settings.BuyerTaxId) return job;
         var updated = job with { Settings = job.Settings with { BuyerTaxId = target } };
         store.Atomic(() =>
         {
             store.SaveJob(updated);
-            store.SaveExport(new(job.Id, "", DateTimeOffset.Now, "目标税号更改", $"{job.Settings.BuyerTaxId} → {target}"));
+            string before = job.Settings.BuyerTaxId.Length > 0 ? job.Settings.BuyerTaxId : "未设置";
+            string after = target.Length > 0 ? target : "未设置";
+            store.SaveExport(new(job.Id, "", DateTimeOffset.Now, "目标税号更改", $"{before} → {after}"));
             store.InvalidateExport(job.Id);
             Validate(updated);
         });
@@ -226,7 +228,7 @@ public sealed class Batch(Store store, IInvoiceRecognizer recognizer, ILocalInvo
         job = store.GetJob(job.Id);
         if (!job.Finished)
             throw new InvalidOperationException("请先处理完任务，再导出或执行重命名。");
-        if (Normalize.TargetTaxId(job.Settings.BuyerTaxId) != job.Settings.BuyerTaxId)
+        if (Normalize.OptionalTargetTaxId(job.Settings.BuyerTaxId) != job.Settings.BuyerTaxId)
             throw new InvalidOperationException(Normalize.TargetTaxIdHint);
         var all = store.Rows(job.Id);
         var changed = new List<(InvoiceRow Row, string Error)>();

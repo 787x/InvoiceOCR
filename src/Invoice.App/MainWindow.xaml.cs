@@ -88,7 +88,7 @@ public partial class MainWindow : Window
     private async void OnStart(object sender, RoutedEventArgs e)
     {
         string folder = FolderBox.Text;
-        string? tax = Normalize.TargetTaxId(TaxBox.Text);
+        string? tax = Normalize.OptionalTargetTaxId(TaxBox.Text);
         if (!Path.IsPathFullyQualified(folder)) { Notice("请选择有效文件夹。"); return; }
         if (tax is null) { Notice(Normalize.TargetTaxIdHint); return; }
         var settings = new JobSettings(tax, IncludeChildren.IsChecked == true, preferences.AutoRename, preferences.OutputDirectory);
@@ -178,7 +178,7 @@ public partial class MainWindow : Window
     private async void OnTax(object sender, RoutedEventArgs e)
     {
         if (view.Job is not { } job) return;
-        string? tax = Normalize.TargetTaxId(TaxBox.Text);
+        string? tax = Normalize.OptionalTargetTaxId(TaxBox.Text);
         if (tax is null) { Notice(Normalize.TargetTaxIdHint); return; }
         await Operation("正在重新校验…", async () =>
         {
@@ -188,7 +188,8 @@ public partial class MainWindow : Window
                 return true;
             });
             await Reload(job.Id, loadSettings: true);
-            view.Status("已按当前税号重新校验。旧工作簿可重新导出。");
+            view.Status(tax.Length > 0 ? "已按当前税号重新校验。旧工作簿可重新导出。" :
+                "已清除目标购买方税号并重新校验。旧工作簿可重新导出。");
         });
     }
 

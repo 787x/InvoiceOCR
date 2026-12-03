@@ -52,7 +52,7 @@ public sealed class WpfWorkflowTests
                     Assert.Equal(PdfFixture.Buyer, ((TextBox)window.FindName("TaxId")).Text);
                     Assert.False(((CheckBox)window.FindName("Recursive")).IsChecked);
                     SetText(window, "Folder", temp.Files);
-                    SetText(window, "TaxId", PdfFixture.Buyer);
+                    SetText(window, "TaxId", "");
                     Click(window, "开始整理");
                     Assert.False(vm.Idle);
                     Assert.True(vm.CanPause);
@@ -66,6 +66,7 @@ public sealed class WpfWorkflowTests
                     Click(window, "继续上次任务");
                     await WaitFor(() => vm.Idle);
                     Assert.True(vm.Job!.Finished);
+                    Assert.Empty(vm.Job.Settings.BuyerTaxId);
                     Assert.Equal(503, vm.Rows.Count);
                     Assert.Single(vm.Rows, r => r.Validation == ValidationState.Qualified);
                     var grid = (DataGrid)window.FindName("Results");
@@ -96,6 +97,14 @@ public sealed class WpfWorkflowTests
                     Assert.True(File.Exists(Path.Combine(temp.Files, "68.90_2.pdf")));
                     Assert.Equal(2, vm.Rows.Count(r => r.Move == MoveState.Renamed));
                     Assert.Equal(Visibility.Visible, ((FrameworkElement)window.FindName("LargeWorkspace")).Visibility);
+                    var taskTools = (Expander)window.FindName("TaskTools");
+                    taskTools.IsExpanded = true;
+                    await WaitFor(() => Children<Button>(window).Any(b => b.IsVisible && Equals(b.Content, "应用税号并重新校验")));
+                    SetText(window, "TaxId", PdfFixture.Buyer);
+                    Click(window, "应用税号并重新校验");
+                    await WaitFor(() => vm.Idle);
+                    Assert.Equal(PdfFixture.Buyer, vm.Job!.Settings.BuyerTaxId);
+                    taskTools.IsExpanded = false;
                     await ChangeLayout(1);
                     Assert.Equal(Visibility.Visible, ((FrameworkElement)window.FindName("ClassicHost")).Visibility);
                     await WaitFor(() => vm.Preview is BitmapSource);

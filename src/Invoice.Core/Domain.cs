@@ -105,7 +105,9 @@ public static class Normalize
         var normalized = Compact(value).ToUpperInvariant();
         return Regex.IsMatch(normalized, @"\A[A-Z0-9]{1,40}\z") ? normalized : null;
     }
-    public const string TargetTaxIdHint = "请输入 15 位数字税号或包含数字的 18 位字母数字税号。";
+    public const string TargetTaxIdHint = "目标购买方税号可留空。填写时请输入 15 位数字税号或包含数字的 18 位字母数字税号。";
+    public static string? OptionalTargetTaxId(string? value) =>
+        string.IsNullOrWhiteSpace(value) ? "" : TargetTaxId(value);
     public static string? TargetTaxId(string? value)
     {
         var tax = TaxId(value);
@@ -241,8 +243,10 @@ public static class InvoiceRules
             return row with { Validation = ValidationState.Pending, Message = "发票号码、开票日期、金额或购买方税号无法确认，传统票还需要发票代码。" };
         if (AmountProblem(fields) is { } reason)
             return row with { Validation = ValidationState.Pending, Message = reason };
-        if (Normalize.TargetTaxId(target) != target)
+        if (Normalize.OptionalTargetTaxId(target) is not { } normalized || normalized != target)
             return row with { Validation = ValidationState.Pending, Message = Normalize.TargetTaxIdHint };
+        if (target.Length == 0)
+            return row with { Validation = ValidationState.Qualified, Message = "可执行的金额校验通过。任务未设置目标购买方税号。" };
         return fields.BuyerTaxId == target
             ? row with { Validation = ValidationState.Qualified, Message = "购买方税号及可执行的金额校验通过。" }
             : row with { Validation = ValidationState.TaxMismatch, Message = $"实际税号 {fields.BuyerTaxId}，目标税号 {target}。" };
