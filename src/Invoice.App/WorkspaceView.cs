@@ -43,7 +43,7 @@ public sealed class WorkspaceView : INotifyPropertyChanged
         CanReview(row) && (row.HasUnresolvedMultipleRisk || row.Validation == ValidationState.Conflict ||
             row.Validation == ValidationState.Pending && (row.Review is not null ||
                 row.Automatic?.State is RecognitionState.Review or RecognitionState.NeedsOcr or RecognitionState.LocalDisputed or
-                    RecognitionState.OcrUnavailable or RecognitionState.OcrFailed));
+                    RecognitionState.OcrUnavailable or RecognitionState.OcrFailed or RecognitionState.CloudFailed));
     public string BriefSummary { get; private set; } = "选择文件夹即可开始整理。可按需设置购方税号。";
     public string Summary { get; private set; } = "";
     public string RecoveryDetails => Job?.RecoveryDeferredPaths is { Length: > 0 } paths
@@ -77,13 +77,18 @@ public sealed class WorkspaceView : INotifyPropertyChanged
         int Label(string status) => rows.Count(r => r.Status == status);
         var qualified = rows.Where(r => r.IsQualified).ToArray();
         var total = Normalize.Money(qualified.Sum(r => r.Fields.TotalAmount!.Value));
+        int files = rows.Select(r => r.SourceId).Distinct().Count();
+        int invoices = rows.Where(r => r.HasConfirmed(ConfirmedFields.Identity)).Select(r => InvoiceRules.Identity(r.Fields))
+            .OfType<string>().Distinct(StringComparer.Ordinal).Count();
+        string mode = job.Settings.RecognitionMode switch { RecognitionMode.CloudFirst => "云端优先", RecognitionMode.LocalOnly => "仅本地", _ => "智能自动" };
         BriefSummary = rows.Count == 0 ? (job.Finished ? "此任务没有找到支持的发票文件。" : "任务尚未完成，可以继续整理。") :
-            job.Finished ? $"共 {rows.Count} 份    合格 {qualified.Length} 份（¥{total}）    未纳入汇总 {rows.Count - qualified.Length} 份" :
+            job.Finished ? $"{mode} · {files} 个文件 · 已识别 {invoices} 张发票    合格 {qualified.Length} 张（¥{total}）    未纳入汇总 {rows.Count - qualified.Length} 条" :
             $"本轮已核对合格 {qualified.Length} 份（¥{total}），待核对历史记录 {Count(ValidationState.AwaitingScan)} 份。任务完成后可导出。";
         var targets = Normalize.SplitTargetTaxIds(job.Settings.BuyerTaxId);
         string taxSummary = targets.Length switch { 0 => "未设置", 1 => targets[0], _ => $"{targets.Length} 个" };
-        Summary = $"任务税号 {taxSummary}    税号异常 {Count(ValidationState.TaxMismatch)}   " +
-            $"待 OCR {Label("待 OCR") + Label("OCR 模型未配置或不可用")}   待复核 {Label("待人工复核") + Label("OCR 推理失败，待复核") + Label("本地 OCR 有争议，待复核") + Label("疑似多票，待核实") + Count(ValidationState.Conflict)}   " +
+        Summary = $"任务税号 {taxSummary}    税号异常 {Count(ValidationState.TaxMismatch)}    " +
+            $"原生 {rows.Count(r => r.Automatic?.State == RecognitionState.Native)}    本地一致 {rows.Count(r => r.Automatic?.State == RecognitionState.LocalConsensus)}    云端 {rows.Count(r => r.Automatic?.State == RecognitionState.Cloud)}    " +
+            $"待 OCR {Label("待 OCR") + Label("OCR 模型未配置或不可用")}   待复核 {rows.Count(r => NeedsReview(r) || r.Automatic?.IsDefiniteMultiple == true)}   " +
             $"重复 {Count(ValidationState.DuplicateFile) + Count(ValidationState.DuplicateInvoice)}   " +
             $"失败／失效 {Label("读取或解析失败") + Count(ValidationState.Stale)}   " +
             $"已重命名 {rows.Count(r => r.Move == MoveState.Renamed && r.NameAdvice.Length == 0)}   " +
@@ -218,6 +223,8 @@ public sealed class WorkspaceView : INotifyPropertyChanged
             $"价税合计大写  {f.UpperTotal ?? "未提取"}"
         };
         if (row.NameAdvice.Length > 0) entries.Add($"当前文件名  {row.NameAdvice}");
+        if (row.SourcePages.Length > 0 || row.SourcePageCount > 1)
+            entries.Add($"原件共 {row.SourcePageCount} 页/帧 · 识别 {row.SourceInvoiceCount} 张 · 当前来源页/帧 {row.SourcePages}");
         if (row.Move != MoveState.None) entries.Add($"上次文件操作  {row.FileMessage}");
         if (row.DuplicateContentOf is long first) entries.Add($"文件内容与任务内记录 #{first} 相同。");
         if (row.Export != ExportState.None) entries.Add($"Excel  {row.ExportLabel}");
@@ -226,6 +233,9 @@ public sealed class WorkspaceView : INotifyPropertyChanged
         {
             entries.Add($"\n自动提取  {automatic.Source}  {automatic.Version}");
             entries.AddRange(automatic.Reasons);
+            if (automatic.CloudDiagnostic is { } problem) entries.Add($"云端复核  {problem}");
+            if (automatic.Local?.Native is { } native)
+                entries.Add($"原生解析  {native.State} · {native.Fields.InvoiceNumber} · {Money(native.Fields.TotalAmount)} · {string.Join(" ", native.Reasons)}");
             if (automatic.Local is not null) entries.Add(DescribeLocal(automatic));
             entries.AddRange(automatic.Evidence.Select(e =>
                 $"{e.Field}  {e.Raw}  （第 {e.Page} 页，{e.Left:F1}, {e.Bottom:F1} 至 {e.Right:F1}, {e.Top:F1}）"));

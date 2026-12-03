@@ -75,23 +75,28 @@
                 <RowDefinition Height="Auto"/><RowDefinition Height="*" MinHeight="72"/>
                 <RowDefinition Height="6"/><RowDefinition Height="1.15*" MinHeight="100"/>
             </Grid.RowDefinitions>
-            <WrapPanel Margin="0,0,0,4">
-                <TextBlock Text="搜索" VerticalAlignment="Center" Margin="0,0,7,4"/>
-                <TextBox x:Name="Search" Width="140" Margin="0,0,7,4" AutomationProperties.Name="搜索文件名、号码或税号"/>
-                <ComboBox x:Name="Filter" Width="143" Margin="0,0,12,4" AutomationProperties.Name="处理状态筛选"/>
-                <ComboBox x:Name="CategoryFilter" Width="110" Margin="0,0,12,4" AutomationProperties.Name="消费分类筛选"/>
-                <StackPanel Orientation="Horizontal" IsEnabled="{Binding Idle}">
+            <StackPanel Margin="0,0,0,4">
+                <WrapPanel>
+                    <TextBlock Text="搜索" VerticalAlignment="Center" Margin="0,0,7,4"/>
+                    <TextBox x:Name="Search" Width="140" Margin="0,0,7,4" AutomationProperties.Name="搜索文件名、号码或税号"/>
+                    <ComboBox x:Name="Filter" Width="143" Margin="0,0,12,4" AutomationProperties.Name="处理状态筛选"/>
+                    <ComboBox x:Name="CategoryFilter" Width="110" Margin="0,0,12,4" AutomationProperties.Name="消费分类筛选"/>
+                </WrapPanel>
+                <WrapPanel IsEnabled="{Binding Idle}">
                     <Button x:Name="RetryOcr" Content="重跑本地 OCR" IsEnabled="{Binding HasSelection}"/>
+                    <Button x:Name="RetryCloud" Content="重跑选中项云端" IsEnabled="{Binding HasSelection}"/>
+                    <Button x:Name="RetryCloudFile" Content="云端复核原件" IsEnabled="{Binding HasSelection}"/>
+                    <Button x:Name="RetryCloudPending" Content="云端复核剩余异常" IsEnabled="{Binding Finished}"/>
                     <Button x:Name="RotateOcr" Content="旋转后重跑…" IsEnabled="{Binding HasSelection}"/>
                     <Button x:Name="Review" Content="人工复核" IsEnabled="{Binding HasSelection}"/>
                     <Button x:Name="Classification" Content="发票分类…" IsEnabled="{Binding HasJob}"/>
                     <Button x:Name="Export" Content="导出 Excel" IsEnabled="{Binding Finished}"/>
                     <Button x:Name="Rename" Content="预览重命名" IsEnabled="{Binding Finished}"/>
                     <Button x:Name="Undo" Content="撤销重命名…" IsEnabled="{Binding HasJob}"/>
-                </StackPanel>
-            </WrapPanel>
+                </WrapPanel>
+            </StackPanel>
             <DataGrid x:Name="Results" Grid.Row="1" FontSize="13" RowHeight="31" ColumnHeaderHeight="35"
-                ItemsSource="{Binding Rows}" SelectedItem="{Binding Selected}" AutomationProperties.Name="发票处理结果">
+                ItemsSource="{Binding Rows}" SelectedItem="{Binding Selected}" SelectionMode="Extended" AutomationProperties.Name="发票处理结果">
                 <DataGrid.Columns>
                     <DataGridTextColumn Header="原文件名" Binding="{Binding Name}" Width="2*" MinWidth="125"/>
                     <DataGridTextColumn Header="发票号码" Binding="{Binding Fields.InvoiceNumber}" Width="162"/>

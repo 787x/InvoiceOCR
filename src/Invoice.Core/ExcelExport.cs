@@ -41,15 +41,15 @@ public sealed class ExcelExport(Store store)
                     .ToDictionary(name => name, name => book.AddWorksheet(name));
                 foreach (var sheet in exceptions.Values)
                 {
-                    Headers(sheet, ["文件名", "当前路径", "发票号码", "实际购买方税号", "目标购买方税号", "状态", "原因", "开票日期", "价税合计"],
-                        [29, 55, 25, 23, 23, 22, 70, 16, 18]);
+                    Headers(sheet, ["文件名", "当前路径", "发票号码", "实际购买方税号", "目标购买方税号", "状态", "原因", "开票日期", "价税合计", "来源页/帧"],
+                        [29, 55, 25, 23, 23, 22, 70, 16, 18, 17]);
                     sheet.Column(8).Style.DateFormat.Format = "yyyy-mm-dd";
                     sheet.Column(9).Style.NumberFormat.Format = "0.00";
                 }
                 var counts = exceptions.Keys.ToDictionary(x => x, _ => 1);
                 var log = book.AddWorksheet("处理日志");
-                Headers(log, ["时间", "文件名或记录类型", "原路径或导出路径", "当前路径", "识别来源", "处理状态", "文件操作", "说明"],
-                    [24, 30, 55, 55, 20, 22, 18, 70]);
+                Headers(log, ["时间", "文件名或记录类型", "原路径或导出路径", "当前路径", "识别来源", "处理状态", "文件操作", "说明", "发票号码", "来源页/帧"],
+                    [24, 30, 55, 55, 20, 22, 18, 70, 25, 17]);
                 int logRow = 1;
                 foreach (var row in rows)
                 {
@@ -70,9 +70,10 @@ public sealed class ExcelExport(Store store)
                             sheet.Cell(line, 8).Value = date.ToDateTime(TimeOnly.MinValue);
                         if (row.HasConfirmed(ConfirmedFields.Amount) && row.Fields.TotalAmount is { } amount)
                             sheet.Cell(line, 9).Value = amount;
+                        sheet.Cell(line, 10).Value = row.SourcePages;
                     }
                     Write(log, ++logRow, (row.Review?.Time ?? row.ReadAt ?? job.Created).ToString("O"), row.Name, row.OriginalPath, row.CurrentPath,
-                        row.Source, row.Status, row.MoveLabel, Reason(row));
+                        row.Source, row.Status, row.MoveLabel, Reason(row), row.Fields.InvoiceNumber, row.SourcePages);
                 }
                 var byId = rows.ToDictionary(row => row.Id);
                 foreach (var operation in store.JobMoves(job.Id))
@@ -83,8 +84,8 @@ public sealed class ExcelExport(Store store)
                 }
                 foreach (var previous in store.Exports(job.Id).Where(x => x.State != "开始导出"))
                     Write(log, ++logRow, previous.Time.ToString("O"), previous.State, previous.Path, "", "", "", "", previous.Message);
-                foreach (var (name, sheet) in exceptions) Filter(sheet, counts[name], 9);
-                Filter(log, logRow, 8);
+                foreach (var (name, sheet) in exceptions) Filter(sheet, counts[name], 10);
+                Filter(log, logRow, 10);
                 using var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None);
                 created = true;
                 book.SaveAs(stream, new SaveOptions { EvaluateFormulasBeforeSaving = true });
@@ -166,7 +167,7 @@ public sealed class ExcelExport(Store store)
     }
 
     private static string Reason(InvoiceRow row) =>
-        string.Join(" ", new[] { row.RecoveryProtected ? "此路径涉及尚待恢复的文件操作。" : row.Message, row.NameAdvice, row.FileMessage,
+        string.Join(" ", new[] { row.RecoveryProtected ? "此路径涉及尚待恢复的文件操作。" : row.Message, row.NameAdvice, row.FileMessage, row.Automatic?.CloudDiagnostic,
             row.DuplicateContentOf is long first ? $"文件内容与任务内记录 #{first} 相同。" : "" }
             .Where(s => !string.IsNullOrWhiteSpace(s)));
 

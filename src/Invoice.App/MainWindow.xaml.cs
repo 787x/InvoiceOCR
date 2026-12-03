@@ -96,7 +96,7 @@ public partial class MainWindow : Window
         if (!Path.IsPathFullyQualified(folder)) { Notice("请选择有效文件夹。"); return; }
         if (tax is null) { Notice(Normalize.TargetTaxIdHint); return; }
         var settings = new JobSettings(tax, IncludeChildren.IsChecked == true, preferences.AutoRename, preferences.OutputDirectory,
-            preferences.Classification ?? ClassificationSettings.Defaults);
+            preferences.Classification ?? ClassificationSettings.Defaults, preferences.RecognitionMode, preferences.MultiInvoice);
         await RunBatch(null, folder, settings);
     }
 
@@ -154,7 +154,35 @@ public partial class MainWindow : Window
             Path.Combine(AppContext.BaseDirectory, "Ocr", "paddle_worker.py"));
     }
 
-    private async Task RunBatch(Job? job, string folder, JobSettings settings, long? forceOcrRow = null, int? rotation = null)
+    private CloudInvoiceRecognition? OpenCloud() => preferences.Cloud is { } cloud
+        ? new CloudInvoiceRecognition(cloud, new OcrImageReader(pdf, 0)) : null;
+
+    private async void OnRetryCloud(object sender, RoutedEventArgs e)
+    {
+        await RetryCloud(ResultGrid.SelectedItems.OfType<InvoiceRow>().Select(row => row.Id));
+    }
+
+    private async void OnRetryCloudFile(object sender, RoutedEventArgs e)
+    {
+        var sources = ResultGrid.SelectedItems.OfType<InvoiceRow>().Select(row => row.SourceId).ToHashSet();
+        await RetryCloud(view.Rows.Where(row => sources.Contains(row.SourceId)).Select(row => row.Id), wholeSource: true);
+    }
+
+    private async void OnRetryCloudPending(object sender, RoutedEventArgs e) => await RetryCloud(view.Rows
+        .Where(row => row.Hash is not null && (row.Validation is ValidationState.Pending or ValidationState.Conflict || row.HasUnresolvedMultipleRisk))
+        .Select(row => row.Id));
+
+    private async Task RetryCloud(IEnumerable<long> ids, bool wholeSource = false)
+    {
+        if (!view.Idle || view.Job is not { } job) return;
+        if (OpenCloud()?.Available != true) { Notice("请先在软件设置中配置云端模型。"); return; }
+        var selected = ids.ToHashSet();
+        if (selected.Count == 0) { Notice("当前没有待云端复核的发票。"); return; }
+        await RunBatch(job, job.Folder, job.Settings, cloudRows: selected, wholeSource: wholeSource);
+    }
+
+    private async Task RunBatch(Job? job, string folder, JobSettings settings, long? forceOcrRow = null, int? rotation = null,
+        IReadOnlySet<long>? cloudRows = null, bool wholeSource = false)
     {
         using var cancellation = new CancellationTokenSource();
         batchCancellation = cancellation;
@@ -168,13 +196,13 @@ public partial class MainWindow : Window
             view.Load(job is null ? null : job with { Finished = false }, []);
             var outcome = await WithStore(store =>
             {
-                var renaming = new Renaming(store);
+                var renaming = new Renaming(store, new InvoiceSplitter(pdf));
                 renaming.Recover();
                 var active = job ?? store.AddJob(folder, settings);
                 id = active.Id;
                 using var ocr = OpenOcr();
-                var batch = new Batch(store, new NativeRecognizer(pdf), ocr);
-                var result = batch.Run(active, new ProgressAdapter(update =>
+                var batch = new Batch(store, new NativeRecognizer(pdf), ocr, OpenCloud());
+                var updates = new ProgressAdapter(update =>
                 {
                     var ticks = clock.ElapsedMilliseconds;
                     if (update.Processed == update.Total || ticks - last >= 100)
@@ -182,8 +210,10 @@ public partial class MainWindow : Window
                         last = ticks;
                         progress.Report(update);
                     }
-                }), cancellation.Token, forceOcrRow, rotation);
-                if (forceOcrRow is null && result.Job.Finished && active.Settings.AutoRename && !cancellation.IsCancellationRequested)
+                });
+                var result = cloudRows is null ? batch.Run(active, updates, cancellation.Token, forceOcrRow, rotation)
+                    : batch.RetryCloud(active, cloudRows, updates, cancellation.Token, wholeSource);
+                if (cloudRows is null && forceOcrRow is null && result.Job.Finished && active.Settings.AutoRename && !cancellation.IsCancellationRequested)
                 {
                     progress.Report(new(0, 0, "正在执行设定的自动重命名…"));
                     batch.CheckCurrent(result.Job);
@@ -255,7 +285,7 @@ public partial class MainWindow : Window
                 1 => row.IsQualified,
                 2 => row.Validation == ValidationState.TaxMismatch,
                 3 => row.Review is null && row.Automatic?.State is RecognitionState.NeedsOcr or RecognitionState.OcrUnavailable,
-                4 => row.HasUnresolvedMultipleRisk && WorkspaceView.CanReview(row) || row.Review is null && row.Automatic?.State is RecognitionState.Review or RecognitionState.OcrFailed or RecognitionState.LocalDisputed,
+                4 => row.HasUnresolvedMultipleRisk || WorkspaceView.NeedsReview(row),
                 5 => row.Validation is ValidationState.Conflict or ValidationState.DuplicateFile or ValidationState.DuplicateInvoice,
                 6 => row.Status == "读取或解析失败",
                 7 => row.Validation == ValidationState.Stale,
@@ -292,7 +322,7 @@ public partial class MainWindow : Window
         new PreviewWindow(view, row, Preview, preferences.LocalOcr?.MaxEdge is > 0 and int edge ? edge : new LocalOcrSettings().MaxEdge)
         { Owner = owner }.ShowDialog();
         previewCancellation?.Cancel();
-        if (classicActive) _ = Preview(row, 0);
+        if (classicActive) _ = Preview(row, FirstSourcePage(row));
         else view.ShowPage(null, "", 0, 0);
     }
 
@@ -316,6 +346,8 @@ public partial class MainWindow : Window
         }
         finally { if (previewCancellation == request) previewCancellation = null; }
     }
+
+    private static int FirstSourcePage(InvoiceRow row) => row.Locations is { Length: > 0 } pages ? pages.Min(p => p.Page) - 1 : 0;
 
     private async void OnReview(object sender, RoutedEventArgs e)
     {
@@ -413,7 +445,7 @@ public partial class MainWindow : Window
                 using var ocr = settingsOnly ? null : OpenOcr();
                 try
                 {
-                    return new ClassificationWorkflow(store, new NativeRecognizer(pdf), ocr)
+                    return new ClassificationWorkflow(store, new NativeRecognizer(pdf), ocr, OpenCloud())
                         .Reclassify(job, onlyRow, dialog.OverwriteManual, settings, progress, cancellation.Token);
                 }
                 catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { return null; }
@@ -471,7 +503,7 @@ public partial class MainWindow : Window
             {
                 using var ocr = OpenOcr();
                 new Batch(store, new NativeRecognizer(pdf), ocr).CheckCurrent(job);
-                new Renaming(store).Execute(job, plan);
+                new Renaming(store, new InvoiceSplitter(pdf)).Execute(job, plan);
                 return true;
             });
             await Reload(job.Id);
@@ -481,7 +513,7 @@ public partial class MainWindow : Window
 
     private async void OnUndo(object sender, RoutedEventArgs e)
     {
-        if (view.Job is not { } job || MessageBox.Show(this, "撤销此任务中仍可撤销的重命名？", Title,
+        if (view.Job is not { } job || MessageBox.Show(this, "撤销此任务的改名，并移除内容未变的独立发票副本？", Title,
             MessageBoxButton.OKCancel, MessageBoxImage.Question) != MessageBoxResult.OK) return;
         await Operation("正在撤销重命名…", async () =>
         {
@@ -574,6 +606,9 @@ public partial class MainWindow : Window
             classic.Classification.Click += OnClassification;
             classic.ReviewQueue.Click += OnReviewPending;
             classic.RetryOcr.Click += OnRetryOcr;
+            classic.RetryCloud.Click += OnRetryCloud;
+            classic.RetryCloudFile.Click += OnRetryCloudFile;
+            classic.RetryCloudPending.Click += OnRetryCloudPending;
             classic.RotateOcr.Click += OnRotateOcr;
             classic.Export.Click += OnExport;
             classic.Rename.Click += OnRename;
@@ -585,7 +620,7 @@ public partial class MainWindow : Window
             classic.Results.SelectionChanged += async (_, _) =>
             {
                 if (!classicActive) return;
-                if (classic.Results.SelectedItem is InvoiceRow row) await Preview(row, 0);
+                if (classic.Results.SelectedItem is InvoiceRow row) await Preview(row, FirstSourcePage(row));
                 else
                 {
                     previewCancellation?.Cancel();
@@ -609,7 +644,7 @@ public partial class MainWindow : Window
         JobPicker.ItemsSource = jobs;
         JobPicker.SelectedItem = view.Job;
         ResultGrid.SelectedItem = selected;
-        if (useClassic && selected is not null) _ = Preview(selected, 0);
+        if (useClassic && selected is not null) _ = Preview(selected, FirstSourcePage(selected));
         else view.ShowPage(null, "选择文件以查看预览", 0, 0);
     }
 

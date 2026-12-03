@@ -5,7 +5,7 @@ using System.Text.RegularExpressions;
 
 namespace Invoice.Core;
 
-public enum RecognitionState { Native, NeedsOcr, Review, Error, LocalConsensus, LocalDisputed, OcrUnavailable, OcrFailed }
+public enum RecognitionState { Native, NeedsOcr, Review, Error, LocalConsensus, LocalDisputed, OcrUnavailable, OcrFailed, Cloud, CloudFailed, NoInvoice }
 public enum ValidationState { Pending, Qualified, TaxMismatch, DuplicateFile, DuplicateInvoice, Conflict, Stale, AwaitingScan }
 public enum MoveState { None, Pending, Renamed, Failed, Undone }
 public enum ExportState { None, Exported, Outdated }
@@ -64,15 +64,15 @@ public record DuplicateEvidence(Fields Fields, ConfirmedFields Confirmed, bool B
 public record Recognition(RecognitionState State, string Source, string Version, Cardinality Cardinality,
     Fields Fields, Evidence[] Evidence, string[] Reasons, ConfirmedFields? Confirmed = null, LocalOcrDetails? Local = null, bool ForcedOcr = false, bool ModelMultipleRisk = false, string? OcrRulesVersion = null, bool StoredConflictOnly = false, DuplicateEvidence? RetainedDuplicateEvidence = null,
     ConfirmedFields RetainedNativeConflicts = ConfirmedFields.None, bool RetainedDefiniteMultipleRisk = false,
-    CategoryEvidence? ClassificationEvidence = null, int? OcrRotation = null)
+    CategoryEvidence? ClassificationEvidence = null, int? OcrRotation = null, string? CloudDiagnostic = null)
 {
-    [JsonIgnore] public bool IsTrusted => State == RecognitionState.Native ||
+    [JsonIgnore] public bool IsTrusted => State is RecognitionState.Native or RecognitionState.Cloud ||
         State == RecognitionState.LocalConsensus && Cardinality == Cardinality.Single &&
         HasConfirmed(ConfirmedFields.Identity | ConfirmedFields.Date | ConfirmedFields.Amount | ConfirmedFields.BuyerTaxId);
-    [JsonIgnore] public bool HasModelMultipleRisk => ModelMultipleRisk ||
-        Local?.Xiaomi?.Cardinality == Cardinality.Multiple || Local?.Paddle?.Cardinality == Cardinality.Multiple;
-    [JsonIgnore] public bool IsDefiniteMultiple => RetainedDefiniteMultipleRisk || Local?.Native?.Cardinality == Cardinality.Multiple ||
-        Cardinality == Cardinality.Multiple && !HasModelMultipleRisk;
+    [JsonIgnore] public bool HasModelMultipleRisk => State is not (RecognitionState.Cloud or RecognitionState.CloudFailed or RecognitionState.NoInvoice) && (ModelMultipleRisk ||
+        Local?.Xiaomi?.Cardinality == Cardinality.Multiple || Local?.Paddle?.Cardinality == Cardinality.Multiple);
+    [JsonIgnore] public bool IsDefiniteMultiple => State is not (RecognitionState.Cloud or RecognitionState.CloudFailed or RecognitionState.NoInvoice) &&
+        (RetainedDefiniteMultipleRisk || Local?.Native?.Cardinality == Cardinality.Multiple || Cardinality == Cardinality.Multiple && !HasModelMultipleRisk);
     [JsonIgnore] internal bool CanReuseLocalCache =>
         OcrRulesVersion == LocalInvoiceOcr.RulesVersion && !StoredConflictOnly &&
         RetainedDuplicateEvidence is null && RetainedNativeConflicts == ConfirmedFields.None && !RetainedDefiniteMultipleRisk &&
@@ -92,10 +92,12 @@ public interface IInvoiceRecognizer
     Recognition Recognize(ReadOnlyMemory<byte> document, CancellationToken cancellationToken);
 }
 
-public record JobSettings(string BuyerTaxId, bool Recursive, bool AutoRename, string OutputDirectory, ClassificationSettings? Classification = null);
+public record JobSettings(string BuyerTaxId, bool Recursive, bool AutoRename, string OutputDirectory, ClassificationSettings? Classification = null,
+    RecognitionMode RecognitionMode = RecognitionMode.Smart, MultiInvoiceHandling MultiInvoice = MultiInvoiceHandling.Split);
 public record Preferences(string BuyerTaxId = "", bool Recursive = false, bool AutoRename = false,
     bool SoftwareRendering = false, string OutputDirectory = "", bool ClassicLayout = false, LocalOcrSettings? LocalOcr = null,
-    string SavedBuyerTaxIds = "", ClassificationSettings? Classification = null);
+    string SavedBuyerTaxIds = "", ClassificationSettings? Classification = null, CloudSettings? Cloud = null,
+    RecognitionMode RecognitionMode = RecognitionMode.Smart, MultiInvoiceHandling MultiInvoice = MultiInvoiceHandling.Split);
 public record Job(long Id, string Folder, JobSettings Settings, DateTimeOffset Created, bool Finished,
     string[]? RecoveryDeferredPaths = null)
 {
@@ -104,8 +106,13 @@ public record Job(long Id, string Folder, JobSettings Settings, DateTimeOffset C
 public record InvoiceRow(long Id, long JobId, string OriginalPath, string CurrentPath, string? Hash,
     Recognition? Automatic, ManualReview? Review, ValidationState Validation, string Message,
     MoveState Move, ExportState Export, string FileMessage, long? DuplicateContentOf = null, DateTimeOffset? ReadAt = null,
-    ClassificationResult? Classification = null)
+    ClassificationResult? Classification = null, long? ParentSourceId = null, InvoiceLocation[]? Locations = null,
+    int SourceInvoiceCount = 1, int SourcePageCount = 1, bool Superseded = false, CloudClassification? SuggestedClassification = null,
+    bool SourceIncomplete = false)
 {
+    [JsonIgnore] public long SourceId => ParentSourceId ?? Id;
+    [JsonIgnore] public string SourcePages => Locations is { Length: > 0 }
+        ? string.Join(", ", Locations.Select(x => x.Page).Distinct().Order()) : "";
     [JsonIgnore] public ClassificationResult? CurrentClassification
     {
         get
@@ -130,6 +137,7 @@ public record InvoiceRow(long Id, long JobId, string OriginalPath, string Curren
                 ClassificationSource.Xiaomi when value.Support == ClassificationSupport.IndependentText => "Xiaomi-OCR · 引用已有独立原文支持",
                 ClassificationSource.Xiaomi => "Xiaomi 图像判断 · 引用尚未独立核实",
                 ClassificationSource.Manual => "人工",
+                ClassificationSource.Cloud => "云端",
                 _ => "未分类"
             };
             string? quote = value?.ItemEvidence is { Length: > 0 } items ? string.Join("；", items) : value?.Evidence;
@@ -163,7 +171,7 @@ public record InvoiceRow(long Id, long JobId, string OriginalPath, string Curren
             if (Automatic is not { } automatic) return false;
             if (HasUnresolvedMultipleRisk) return true;
             if (automatic.Local is not { } local) return false;
-            if (Review is not null ||
+            if (Review is not null || automatic.State is RecognitionState.Cloud or RecognitionState.CloudFailed or RecognitionState.NoInvoice ||
                 automatic.State is not (RecognitionState.LocalDisputed or RecognitionState.LocalConsensus) && !automatic.StoredConflictOnly)
                 return false;
             if (automatic.RetainedNativeConflicts != ConfirmedFields.None || automatic.RetainedDuplicateEvidence is not null ||
@@ -180,7 +188,7 @@ public record InvoiceRow(long Id, long JobId, string OriginalPath, string Curren
         (automatic.StoredConflictOnly || automatic.OcrRulesVersion != LocalInvoiceOcr.RulesVersion) &&
         HasOcrConflictEvidence;
     [JsonIgnore] internal bool UsesLocalEvidenceForOutput => HasCurrentSource && Review is null && !HasUnresolvedMultipleRisk &&
-        Automatic is { } automatic &&
+        Automatic is { State: not (RecognitionState.Cloud or RecognitionState.CloudFailed or RecognitionState.NoInvoice) } automatic &&
         (automatic.State == RecognitionState.LocalConsensus || HasOcrConflictEvidence ||
             (automatic.Local is not null ||
                 automatic.State is RecognitionState.LocalDisputed or RecognitionState.OcrFailed or RecognitionState.OcrUnavailable) &&
@@ -192,11 +200,11 @@ public record InvoiceRow(long Id, long JobId, string OriginalPath, string Curren
         HasCurrentSource && !HasUnresolvedMultipleRisk && (Review is not null || Automatic?.HasConfirmed(field) == true);
     [JsonIgnore] public string Name => Path.GetFileName(OriginalPath);
     [JsonIgnore] public string Status => RecoveryProtected ? "文件操作待恢复" :
-        Automatic?.IsDefiniteMultiple == true ? "多页或多票，须拆分" :
+        Automatic?.IsDefiniteMultiple == true ? "多页或多票，待识别" :
         HasUnresolvedMultipleRisk ? "疑似多票，待核实" : Validation switch
     {
         ValidationState.Qualified => Review is not null ? "人工复核通过" :
-            Automatic?.State == RecognitionState.LocalConsensus ? "本地双模型一致" : "原生解析通过",
+            Automatic?.State switch { RecognitionState.Cloud => "云端识别通过", RecognitionState.LocalConsensus => "本地双模型一致", _ => "原生解析通过" },
         ValidationState.TaxMismatch => "购买方税号不匹配",
         ValidationState.DuplicateFile => "文件内容重复",
         ValidationState.DuplicateInvoice => "重复发票",
@@ -210,6 +218,8 @@ public record InvoiceRow(long Id, long JobId, string OriginalPath, string Curren
             RecognitionState.OcrFailed when Review is null => "OCR 推理失败，待复核",
             RecognitionState.LocalDisputed when Review is null => "本地 OCR 有争议，待复核",
             RecognitionState.Error when Review is null => "读取或解析失败",
+            RecognitionState.CloudFailed when Review is null => "云端未确认，待复核",
+            RecognitionState.NoInvoice when Review is null => "云端未发现发票",
             null => "待处理",
             _ => "待人工复核"
         }
@@ -217,7 +227,8 @@ public record InvoiceRow(long Id, long JobId, string OriginalPath, string Curren
     [JsonIgnore] public string Source => Review is not null ? "人工复核" : Automatic?.Source ?? "";
     [JsonIgnore] public string MoveLabel => RecoveryProtected ? "待恢复" : NameAdvice.Length > 0 && Move != MoveState.Pending ? NameAdvice : Move switch
     {
-        MoveState.Pending => "待恢复", MoveState.Renamed => "已重命名",
+        MoveState.Pending => "待恢复", MoveState.Renamed when SourceInvoiceCount > 1 || SourceIncomplete => "已生成独立发票",
+        MoveState.Renamed => "已重命名",
         MoveState.Failed => "操作失败", MoveState.Undone => "已撤销", _ => ""
     };
     [JsonIgnore] public string ExportLabel => Export switch
@@ -319,15 +330,16 @@ public static class InvoiceRules
     public static IReadOnlyList<InvoiceRow> Validate(IReadOnlyList<InvoiceRow> rows, string target)
     {
         var targets = Normalize.TargetTaxIds(target)?.ToHashSet(StringComparer.Ordinal);
-        var seen = new Dictionary<string, long>(StringComparer.Ordinal);
+        var seen = new Dictionary<(string Hash, string? Identity), long>();
         var result = rows.Select(row =>
         {
             long? first = null;
             if (row is { RecoveryProtected: false, Hash: { } hash, Validation: not (ValidationState.Stale or ValidationState.AwaitingScan) } &&
                 row.Move != MoveState.Pending)
             {
-                if (seen.TryGetValue(hash, out var id)) first = id;
-                else seen.Add(hash, row.Id);
+                var key = (hash, row.SourceInvoiceCount > 1 || row.SourceIncomplete ? Identity(row.Fields) : null);
+                if (seen.TryGetValue(key, out var id)) first = id;
+                else seen.Add(key, row.Id);
             }
             return Check(row with { DuplicateContentOf = first }, target, targets);
         }).ToArray();
@@ -335,7 +347,8 @@ public static class InvoiceRules
         var conflictingIdentities = new HashSet<string>(StringComparer.Ordinal);
         foreach (var group in identified.GroupBy(x => result[x.Index].Hash, StringComparer.Ordinal))
         {
-            if (group.Select(x => x.Identity).Distinct(StringComparer.Ordinal).Skip(1).Any())
+            if (!group.Any(x => result[x.Index].SourceInvoiceCount > 1 || result[x.Index].SourceIncomplete) &&
+                group.Select(x => x.Identity).Distinct(StringComparer.Ordinal).Skip(1).Any())
                 foreach (var item in group) conflictingIdentities.Add(item.Identity);
         }
         foreach (var group in identified.GroupBy(x => x.Identity, StringComparer.Ordinal))
@@ -430,23 +443,28 @@ public static class InvoiceRules
         var fields = row.Fields;
         if (row.HasUnresolvedMultipleRisk)
             return row with { Validation = ValidationState.Pending, Message = automatic!.IsDefiniteMultiple
-                ? "文件确认含多页或多张发票，请先拆分。"
+                ? "文件含多页或多张发票，仍需确认每张票的字段和来源。"
                 : "识别引擎报告可能含多张发票，请核对整个原件的单票条件。" };
         if (row.Review is null && automatic?.IsTrusted != true || row.Hash is null)
             return row with { Validation = ValidationState.Pending, Message = automatic is null ? "尚未处理。" : string.Join(" ", automatic.Reasons) };
-        if (Identity(fields) is null || Normalize.Number(fields.InvoiceNumber) != fields.InvoiceNumber ||
-            fields.InvoiceDate is not { Year: >= 1900 } || fields.TotalAmount is not decimal total ||
-            Math.Abs(total) > 9_999_999_999_999.99m || decimal.Round(total, 2) != total ||
-            fields.BuyerTaxId is null || Normalize.TaxId(fields.BuyerTaxId) != fields.BuyerTaxId)
-            return row with { Validation = ValidationState.Pending, Message = "发票号码、开票日期、金额或购买方税号无法确认，传统票还需要发票代码。" };
-        if (AmountProblem(fields) is { } reason)
+        if (FieldProblem(fields) is { } reason)
             return row with { Validation = ValidationState.Pending, Message = reason };
         if (targets is null)
             return row with { Validation = ValidationState.Pending, Message = Normalize.TargetTaxIdHint };
         if (targets.Count == 0)
             return row with { Validation = ValidationState.Qualified, Message = "可执行的金额校验通过。任务未设置目标购买方税号。" };
-        return targets.Contains(fields.BuyerTaxId)
+        return targets.Contains(fields.BuyerTaxId!)
             ? row with { Validation = ValidationState.Qualified, Message = "购买方税号及可执行的金额校验通过。" }
             : row with { Validation = ValidationState.TaxMismatch, Message = $"实际税号 {fields.BuyerTaxId}，目标税号 {target}。" };
+    }
+
+    internal static string? FieldProblem(Fields fields)
+    {
+        if (Identity(fields) is null || Normalize.Number(fields.InvoiceNumber) != fields.InvoiceNumber ||
+            fields.InvoiceDate is not { Year: >= 1900 } || fields.TotalAmount is not decimal total ||
+            Math.Abs(total) > 9_999_999_999_999.99m || decimal.Round(total, 2) != total ||
+            fields.BuyerTaxId is null || Normalize.TaxId(fields.BuyerTaxId) != fields.BuyerTaxId)
+            return "发票号码、开票日期、金额或购买方税号无法确认，传统票还需要发票代码。";
+        return AmountProblem(fields);
     }
 }

@@ -396,7 +396,7 @@ public sealed class LocalInvoiceOcr(LocalOcrSettings settings, IOcrImageReader r
             pages.Add(new(page.Page, ReadAndOrient(page, null, clock.ElapsedMilliseconds, retain: false)));
         }
         var container = Blocked(RecognitionState.LocalDisputed, Cardinality.Multiple,
-            $"已分别识别 {pages.Count} 页/帧。请按来源页查看结果，原文件应先拆分再进行导出或改名。", native);
+            $"已分别识别 {pages.Count} 页/帧，保留来源页证据供逐票整理和复核。", native);
         return container with { Local = container.Local! with { Pages = [.. pages] } };
 
         Recognition ReadAndOrient(OcrPage page, Recognition? nativePage, long preparation, bool retain)

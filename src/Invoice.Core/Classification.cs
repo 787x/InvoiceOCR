@@ -7,7 +7,7 @@ using System.Text.Json.Serialization;
 namespace Invoice.Core;
 
 public enum ClassificationMode { RulesFirst, XiaomiOnly }
-public enum ClassificationSource { Unclassified, Rule, Xiaomi, Manual }
+public enum ClassificationSource { Unclassified, Rule, Xiaomi, Manual, Cloud }
 
 public record InvoiceCategory(string Name, string Description = "", string Keywords = "", bool? IsFallback = null,
     string ExcludedItems = "")

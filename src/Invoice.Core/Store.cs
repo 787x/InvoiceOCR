@@ -20,7 +20,7 @@ public sealed class Store : IDisposable
         Execute("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;");
         using var version = Command("PRAGMA user_version;");
         var schema = (long)version.ExecuteScalar()!;
-        if (schema > 4) throw new InvalidOperationException("本地数据库来自较新的软件版本。");
+        if (schema > 5) throw new InvalidOperationException("本地数据库来自较新的软件版本。");
         if (schema == 0)
         {
             Atomic(() => Execute("""
@@ -56,6 +56,14 @@ public sealed class Store : IDisposable
                 );
                 PRAGMA user_version=4;
                 """, InvoiceClassification.Version));
+        if (schema < 5)
+            Atomic(() => Execute("""
+                CREATE TABLE IF NOT EXISTS cloud_cache(
+                    hash TEXT NOT NULL, version TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(hash, version));
+                CREATE TABLE IF NOT EXISTS derived_files(
+                    path TEXT PRIMARY KEY COLLATE NOCASE, hash TEXT NOT NULL, data TEXT NOT NULL);
+                PRAGMA user_version=5;
+                """));
     }
 
     public void Dispose() => db.Dispose();
@@ -68,11 +76,19 @@ public sealed class Store : IDisposable
         finally { transaction = null; }
     }
 
-    public Preferences ReadPreferences() =>
-        Query<Preferences>("SELECT data FROM settings WHERE id=1;").SingleOrDefault() ?? new();
+    public Preferences ReadPreferences() => WithCloudSecrets(
+        Query<Preferences>("SELECT data FROM settings WHERE id=1;").SingleOrDefault() ?? new(), WindowsCredentials.Unprotect);
     public void SavePreferences(Preferences settings) =>
         Execute("INSERT OR REPLACE INTO settings(id,data) VALUES(1,$a);",
-            Pack(settings with { Classification = settings.Classification?.Validate() }));
+            Pack(WithCloudSecrets(settings with { Classification = settings.Classification?.Validate() }, WindowsCredentials.Protect)));
+
+    private static Preferences WithCloudSecrets(Preferences settings, Func<string, string> transform)
+    {
+        return settings.Cloud is { } cloud
+            ? settings with { Cloud = cloud with { Primary = Apply(cloud.Primary), Backup = Apply(cloud.Backup) } } : settings;
+
+        CloudModel? Apply(CloudModel? model) => model is null ? null : model with { ApiKey = transform(model.ApiKey) };
+    }
     public IReadOnlyList<Job> Jobs() => Query<Job>("SELECT data FROM jobs ORDER BY id DESC;");
     public Job GetJob(long id) => Query<Job>("SELECT data FROM jobs WHERE id=$a;", id).Single();
     public Job AddJob(string folder, JobSettings settings)
@@ -100,7 +116,7 @@ public sealed class Store : IDisposable
     });
     public IReadOnlyList<InvoiceRow> Rows(long job)
     {
-        var rows = Query<InvoiceRow>("SELECT data FROM rows WHERE job_id=$a ORDER BY id;", job);
+        var rows = Query<InvoiceRow>("SELECT data FROM rows WHERE job_id=$a AND COALESCE(json_extract(data,'$.Superseded'),0)=0 ORDER BY id;", job);
         var protectedPaths = PendingFilePaths();
         return protectedPaths.Count == 0 ? rows : rows.Select(row =>
             row with { RecoveryProtected = IsProtectedPath(protectedPaths, row.CurrentPath) }).ToArray();
@@ -124,6 +140,21 @@ public sealed class Store : IDisposable
         Query<Recognition>("SELECT data FROM cache WHERE hash=$a AND version=$b;", hash, version).SingleOrDefault();
     public void SaveCache(string hash, Recognition value) =>
         Execute("INSERT OR REPLACE INTO cache(hash,version,data) VALUES($a,$b,$c);", hash, value.Version, Pack(value));
+
+    internal CloudDocument? CachedCloud(string hash, string version) => Query<CloudDocument>(
+        "SELECT data FROM cloud_cache WHERE hash=$a AND version=$b;", hash, version).SingleOrDefault();
+    internal void SaveCloud(string hash, string version, CloudDocument value) => Execute(
+        "INSERT OR REPLACE INTO cloud_cache(hash,version,data) VALUES($a,$b,$c);", hash, version, Pack(value));
+
+    internal IReadOnlyList<InvoiceRow> SourceChildren(long jobId, long sourceId) => Query<InvoiceRow>("""
+        SELECT data FROM rows WHERE job_id=$a AND json_extract(data,'$.ParentSourceId')=$b ORDER BY id;
+        """, jobId, sourceId);
+
+    internal IReadOnlyList<DerivedInvoiceFile> DerivedFiles() => Query<DerivedInvoiceFile>("SELECT data FROM derived_files;");
+    internal void SaveDerived(DerivedInvoiceFile file) => Execute(
+        "INSERT INTO derived_files(path,hash,data) VALUES($a,$b,$c) ON CONFLICT(path) DO UPDATE SET hash=$b,data=$c;",
+        file.Path, file.Hash, Pack(file));
+    internal void RemoveDerived(string path) => Execute("DELETE FROM derived_files WHERE path=$a;", path);
 
     internal ClassificationResult? CachedClassification(string hash, string version) =>
         Query<ClassificationResult>("SELECT data FROM classification_cache WHERE hash=$a AND version=$b;", hash, version).SingleOrDefault();

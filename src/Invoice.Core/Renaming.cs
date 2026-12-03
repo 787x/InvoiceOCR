@@ -6,16 +6,26 @@ using Microsoft.Win32.SafeHandles;
 
 namespace Invoice.Core;
 
-public record RenamePlan(long Id, string Source, string Target, string Hash, string Notice)
+public record RenamePlan(long Id, string Source, string Target, string Hash, string Notice, bool Derived = false)
 {
     public bool ChangesPath => !StringComparer.OrdinalIgnoreCase.Equals(Source, Target);
 }
 
-public sealed class Renaming(Store store)
+public record DerivedInvoiceFile(long JobId, long RowId, string SourcePath, string SourceHash, string Identity,
+    string Path, string Hash, InvoiceLocation[] Locations);
+
+public interface IInvoiceSplitter
+{
+    void Write(byte[] snapshot, bool pdf, bool fullPdfPages, InvoiceLocation[] locations, int? rotation,
+        Stream output, CancellationToken token);
+}
+
+public sealed class Renaming(Store store, IInvoiceSplitter? splitter = null)
 {
     public IReadOnlyList<RenamePlan> Plan(Job job, bool includePreviouslyRenamed = true)
     {
-        if (!store.GetJob(job.Id).Finished) return [];
+        job = store.GetJob(job.Id);
+        if (!job.Finished) return [];
         var rows = store.Rows(job.Id);
         Batch.RequireCurrentOcrRules(rows);
         var result = new List<RenamePlan>();
@@ -23,13 +33,33 @@ public sealed class Renaming(Store store)
         var reserved = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var occupied = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
         var nextSuffix = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        var sources = rows.ToLookup(r => r.SourceId);
+        var generated = store.DerivedFiles().ToLookup(f => (f.SourcePath, f.SourceHash, f.Identity));
         foreach (var row in rows.Where(row => row.IsQualified && (includePreviouslyRenamed || !row.IsAtRenamedPath)))
         {
             string source = row.CurrentPath;
             string folder = Path.GetDirectoryName(source)!;
             string extension = Path.GetExtension(source);
             string stem = Normalize.Money(row.Fields.TotalAmount!.Value);
-            if (Normalize.HasAmountName(source, row.Fields.TotalAmount.Value))
+            bool derive = row.SourceInvoiceCount > 1 || row.SourceIncomplete;
+            if (derive)
+            {
+                if (job.Settings.MultiInvoice == MultiInvoiceHandling.ExportOnly) continue;
+                if (!CanSplit(row, sources[row.SourceId]))
+                {
+                    result.Add(new(row.Id, source, source, row.Hash!, "已保留原件，部分页面缺少可用的独立区域。", true));
+                    continue;
+                }
+                var existing = generated[(source, row.Hash!, InvoiceRules.Identity(row.Fields)!)].FirstOrDefault(file =>
+                    Normalize.HasAmountName(file.Path, row.Fields.TotalAmount.Value) && IsCurrent(file));
+                if (existing is not null)
+                {
+                    result.Add(new(row.Id, existing.Path, existing.Path, row.Hash!, "独立发票已生成", true));
+                    continue;
+                }
+                extension = FullPdfPages(row, sources[row.SourceId]) ? ".pdf" : row.Locations!.Length > 1 ? ".tiff" : ".png";
+            }
+            if (!derive && Normalize.HasAmountName(source, row.Fields.TotalAmount.Value))
             {
                 result.Add(new(row.Id, source, source, row.Hash!, "已使用正确名称"));
                 continue;
@@ -46,7 +76,7 @@ public sealed class Renaming(Store store)
                 target = Path.Combine(folder, $"{stem}_{suffix.ToString(System.Globalization.CultureInfo.InvariantCulture)}{extension}");
             nextSuffix[basis] = suffix;
             reserved.Add(target);
-            result.Add(new(row.Id, source, target, row.Hash!, "将重命名"));
+            result.Add(new(row.Id, source, target, row.Hash!, derive ? "生成独立发票，保留原件" : "将重命名", derive));
         }
         return result;
     }
@@ -67,12 +97,34 @@ public sealed class Renaming(Store store)
                 Failure(row, "文件、业务结果或目标路径已变化，请重新预览计划。");
                 continue;
             }
-            Apply(row, item.Target, item.Hash, false);
+            if (item.Derived) CreateDerived(row, item.Target, cancellationToken);
+            else Apply(row, item.Target, item.Hash, false);
         }
     }
 
     public void Undo(Job job, long? onlyRow = null)
     {
+        foreach (var file in store.DerivedFiles().Where(f => f.JobId == job.Id && (onlyRow is null || f.RowId == onlyRow)))
+        {
+            var row = store.GetRow(file.RowId);
+            try
+            {
+                if (File.Exists(file.Path))
+                {
+                    using var locked = LockedFile.Open(file.Path, rename: true);
+                    if (locked.Hash() != file.Hash) throw new IOException("派生发票内容已变化，无法撤销生成。");
+                    locked.Delete();
+                }
+                store.Atomic(() =>
+                {
+                    store.RemoveDerived(file.Path);
+                    store.SaveRow(row with { Move = MoveState.Undone, FileMessage = "已撤销生成独立发票。" });
+                    store.SaveExport(new(job.Id, file.Path, DateTimeOffset.Now, "撤销生成独立发票", file.SourcePath));
+                    store.InvalidateExport(job.Id);
+                });
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or Win32Exception) { Failure(row, ex.Message); }
+        }
         foreach (var row in store.Rows(job.Id).Where(r => !r.RecoveryProtected && r.Move != MoveState.Pending &&
             (onlyRow is null || r.Id == onlyRow)))
         {
@@ -84,6 +136,68 @@ public sealed class Renaming(Store store)
             }
             if (history.TryPeek(out var last) && SamePath(last.To, row.CurrentPath))
                 Apply(row, last.From, last.Hash, true, last.Identity);
+        }
+    }
+
+    private static bool FullPdfPages(InvoiceRow row, IEnumerable<InvoiceRow> siblings) =>
+        Path.GetExtension(row.CurrentPath).Equals(".pdf", StringComparison.OrdinalIgnoreCase) &&
+        row.Locations!.All(location => !SharedPage(row, location.Page, siblings));
+
+    private static bool CanSplit(InvoiceRow row, IEnumerable<InvoiceRow> siblings)
+    {
+        if (row.Locations is not { Length: > 0 } locations) return false;
+        foreach (var location in locations)
+        {
+            if (!SharedPage(row, location.Page, siblings)) continue;
+            if (!location.HasRegion || location.Box!.SequenceEqual(new double[] { 0, 0, 1, 1 })) return false;
+            bool sameRegion = siblings.Where(other => other.Id != row.Id).SelectMany(other => other.Locations ?? [])
+                .Any(other => other.Page == location.Page && other.HasRegion && location.Box.SequenceEqual(other.Box!));
+            if (sameRegion) return false;
+        }
+        return true;
+    }
+
+    private static bool SharedPage(InvoiceRow row, int page, IEnumerable<InvoiceRow> siblings) => siblings.Any(other => other.Id != row.Id &&
+        (other.Locations is not { Length: > 0 } || other.Locations.Any(l => l.Page == page)));
+
+    private static bool IsCurrent(DerivedInvoiceFile file)
+    {
+        try { return Batch.HashFile(file.Path) == file.Hash; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return false; }
+    }
+
+    private void CreateDerived(InvoiceRow row, string target, CancellationToken token)
+    {
+        if (splitter is null) { Failure(row, "当前环境无法生成独立发票。"); return; }
+        string temporary = Path.Combine(Path.GetDirectoryName(target)!, $".invoice-{Guid.NewGuid():N}.tmp");
+        try
+        {
+            var snapshot = Batch.ReadSnapshot(row.CurrentPath, token);
+            if (Convert.ToHexString(SHA256.HashData(snapshot)) != row.Hash) throw new IOException("原件内容已变化，请重新读取。");
+            using (var output = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                splitter.Write(snapshot, Path.GetExtension(row.CurrentPath).Equals(".pdf", StringComparison.OrdinalIgnoreCase),
+                    Path.GetExtension(target).Equals(".pdf", StringComparison.OrdinalIgnoreCase), row.Locations!, row.Automatic?.OcrRotation, output, token);
+                output.Flush(flushToDisk: true);
+            }
+            string hash = Batch.HashFile(temporary, token);
+            if (Batch.HashFile(row.CurrentPath, token) != row.Hash) throw new IOException("原件内容已变化，请重新读取。");
+            var file = new DerivedInvoiceFile(row.JobId, row.Id, row.CurrentPath, row.Hash!, InvoiceRules.Identity(row.Fields)!, target, hash, row.Locations!);
+            // Persist provenance before publishing so an interrupted run can still exclude its matching output.
+            store.SaveDerived(file);
+            File.Move(temporary, target, overwrite: false);
+            store.Atomic(() =>
+            {
+                store.SaveRow(row with { Move = MoveState.Renamed, FileMessage = $"已生成独立发票：{target}" });
+                store.SaveExport(new(row.JobId, target, DateTimeOffset.Now, "生成独立发票", $"{row.Fields.InvoiceNumber} · {row.CurrentPath} · 页/帧 {row.SourcePages}"));
+                store.InvalidateExport(row.JobId);
+            });
+        }
+        catch (Exception ex) when (CloudInvoiceRecognition.ImageFailure(ex) || ex is Win32Exception) { Failure(row, ex.Message); }
+        finally
+        {
+            try { File.Delete(temporary); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
         }
     }
 
@@ -247,6 +361,13 @@ internal sealed class LockedFile : IDisposable
         BitConverter.GetBytes(target.Length).CopyTo(info, 16);
         target.CopyTo(info, 20);
         if (!SetFileInformationByHandle(stream.SafeFileHandle, 3, info, (uint)info.Length))
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+    }
+
+    public void Delete()
+    {
+        // FILE_DISPOSITION_INFO marks this verified handle for deletion on close.
+        if (!SetFileInformationByHandle(stream.SafeFileHandle, 4, [1], 1))
             throw new Win32Exception(Marshal.GetLastWin32Error());
     }
 

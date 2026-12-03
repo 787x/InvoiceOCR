@@ -260,7 +260,8 @@ internal sealed class ReviewDialog : FormDialog
             var token = loading.Token;
             try
             {
-                var source = await Task.Run(() => new PreviewReader(pdf).Read(row.CurrentPath, 0, token,
+                int page = row.Locations is { Length: > 0 } locations ? locations.Min(location => location.Page) - 1 : 0;
+                var source = await Task.Run(() => new PreviewReader(pdf).Read(row.CurrentPath, page, token,
                     maxEdge: 2400, reviewRotation: row.Automatic?.Local?.Image?.ExtraRotation ?? 0), token);
                 if (token.IsCancellationRequested) return;
                 document.Source = source.Image;

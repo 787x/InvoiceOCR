@@ -2,7 +2,8 @@ namespace Invoice.Core;
 
 public record ReclassificationResult(int Updated, int UnverifiedFiles);
 
-public sealed class ClassificationWorkflow(Store store, IInvoiceRecognizer recognizer, IInvoiceCategoryModel? model = null)
+public sealed class ClassificationWorkflow(Store store, IInvoiceRecognizer recognizer, IInvoiceCategoryModel? model = null,
+    CloudInvoiceRecognition? cloud = null)
 {
     internal InvoiceRow DuringScan(Job job, InvoiceRow row, Recognition? previous, byte[] snapshot, bool pdf, Action onModel, CancellationToken token)
     {
@@ -15,7 +16,7 @@ public sealed class ClassificationWorkflow(Store store, IInvoiceRecognizer recog
             return existing?.Source is ClassificationSource.Rule or ClassificationSource.Xiaomi
                 ? RevalidateStored(row, settings, ReadEvidence(row.Automatic, previous)) : row;
         bool ranModel = false;
-        var classification = Predict(row, snapshot, pdf, settings, () => { ranModel = true; onModel(); }, token, previous: previous);
+        var classification = PredictWithCloud(job, row, snapshot, pdf, settings, () => { ranModel = true; onModel(); }, token, previous: previous);
         if (ranModel)
         {
             try
@@ -59,6 +60,7 @@ public sealed class ClassificationWorkflow(Store store, IInvoiceRecognizer recog
         IProgress<BatchProgress>? progress, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
+        cloud?.BeginOperation();
         if (newSettings is not null)
         {
             var applied = newSettings.Validate();
@@ -83,8 +85,8 @@ public sealed class ClassificationWorkflow(Store store, IInvoiceRecognizer recog
                     unverified++;
                     continue;
                 }
-                result = Predict(row, snapshot, string.Equals(Path.GetExtension(row.CurrentPath), ".pdf", StringComparison.OrdinalIgnoreCase), settings,
-                    () => progress?.Report(new(processed - 1, rows.Length, $"Xiaomi-OCR 分类中 · {row.Name}")), token,
+                result = PredictWithCloud(job, row, snapshot, string.Equals(Path.GetExtension(row.CurrentPath), ".pdf", StringComparison.OrdinalIgnoreCase), settings,
+                    () => progress?.Report(new(processed - 1, rows.Length, $"自动分类中 · {row.Name}")), token,
                     refreshModel: newSettings is null);
                 if (Batch.HashFile(row.CurrentPath, token) != row.Hash)
                 {
@@ -142,6 +144,9 @@ public sealed class ClassificationWorkflow(Store store, IInvoiceRecognizer recog
 
     internal static InvoiceRow RevalidateStored(InvoiceRow row, ClassificationSettings settings, CategoryEvidence? evidence = null)
     {
+        if (row.CurrentClassification is { Source: ClassificationSource.Cloud } cloudResult)
+            return cloudResult.Configuration != settings.Fingerprint || row.HasUnresolvedMultipleRisk
+                ? row with { Classification = Unassign(cloudResult, "分类条件或发票记录已变化，可重新分类。") } : row;
         if (row.CurrentClassification is not { Source: ClassificationSource.Rule or ClassificationSource.Xiaomi } saved)
             return row;
         if (saved.Configuration != settings.Fingerprint)
@@ -186,6 +191,42 @@ public sealed class ClassificationWorkflow(Store store, IInvoiceRecognizer recog
         });
     }
 
+    private ClassificationResult PredictWithCloud(Job job, InvoiceRow row, byte[] snapshot, bool pdf, ClassificationSettings settings,
+        Action onModel, CancellationToken token, bool refreshModel = false, Recognition? previous = null)
+    {
+        if (!refreshModel && row.CurrentClassification is { Source: ClassificationSource.Cloud, NeedsSelection: false, Category: not null } cached &&
+            cached.Configuration == settings.Fingerprint && !row.HasUnresolvedMultipleRisk) return cached;
+        var result = Predict(row, snapshot, pdf, settings, onModel, token, refreshModel, previous);
+        if (!settings.Enabled && !refreshModel || result.Category is not null && !result.NeedsSelection ||
+            job.Settings.RecognitionMode == RecognitionMode.LocalOnly || row.HasUnresolvedMultipleRisk ||
+            InvoiceRules.FieldProblem(row.Fields) is not null) return result;
+        if (!refreshModel && row.SuggestedClassification is { } suggested && Accept(suggested) is { } inline) return inline;
+        if (cloud?.Available != true) return result;
+        var evidence = result.Observation ?? new([]);
+        string key = InvoiceClassification.Digest(new { cloud.Version, settings.Fingerprint, row.Fields.InvoiceNumber,
+            row.Fields.Code, row.SourcePages, row.Automatic?.OcrRotation, evidence.Items });
+        if (!refreshModel && store.CachedClassification(row.Hash!, key) is { } stored) return stored;
+        onModel();
+        var (reply, failure) = cloud.ClassifyAsync(snapshot, pdf, row, evidence, settings with { Enabled = true }, token).GetAwaiter().GetResult();
+        var classified = reply is null ? null : Accept(reply);
+        if (classified is null) return result with { Failure = string.Join(" ", new[] { result.Failure, failure ?? "云端未找到符合当前排除规则的分类。" }.OfType<string>()) };
+        store.CacheClassification(key, classified);
+        return classified;
+
+        ClassificationResult? Accept(CloudClassification prediction)
+        {
+            if (prediction.Configuration != settings.Fingerprint || prediction.Category is null) return null;
+            var category = settings.Categories.FirstOrDefault(c => c.Name == prediction.Category);
+            if (category is null) return null;
+            var terms = ClassificationSettings.Terms(category.ExcludedItems);
+            var items = prediction.Items.Concat(result.Observation?.Items ?? []).ToArray();
+            if (items.Any(item => terms.Any(term => Normalize.Compact(item).Contains(term, StringComparison.OrdinalIgnoreCase)))) return null;
+            return result with { Category = category.Name, Source = ClassificationSource.Cloud, ModelVersion = prediction.ModelVersion,
+                Evidence = string.Join("；", prediction.Items), ItemEvidence = prediction.Items,
+                NeedsSelection = false, Failure = null, Support = ClassificationSupport.ImageOnly };
+        }
+    }
+
     private ClassificationResult Predict(InvoiceRow row, byte[] snapshot, bool pdf, ClassificationSettings settings,
         Action onModel, CancellationToken token, bool refreshModel = false, Recognition? previous = null)
     {
@@ -200,11 +241,13 @@ public sealed class ClassificationWorkflow(Store store, IInvoiceRecognizer recog
         {
             // Replay only PDF text extraction for legacy OCR snapshots lacking the classification evidence.
             var original = automatic?.State == RecognitionState.Native ? automatic : automatic?.Local?.Native;
-            if (native?.LayoutVersion != CategoryLayout.Version && pdf && original?.State == RecognitionState.Native)
+            if (native?.LayoutVersion != CategoryLayout.Version && pdf && original?.State == RecognitionState.Native &&
+                (automatic?.State != RecognitionState.Cloud || InvoiceRules.Identity(original.Fields) == InvoiceRules.Identity(row.Fields)))
                 native = recognizer.Recognize(snapshot, token).ClassificationEvidence ?? native;
         }
         catch (Exception ex) when (IsClassificationFailure(ex)) { }
-        var evidence = ReadEvidence(automatic, previous, native);
+        var evidence = automatic?.State == RecognitionState.Cloud && row.SourceInvoiceCount > 1
+            ? new CategoryEvidence([]) : ReadEvidence(automatic, previous, native);
         string evidenceVersion = InvoiceClassification.Digest(evidence);
         var baseResult = new ClassificationResult(null, null, ClassificationSource.Unclassified, hash, config,
             InvoiceClassification.Version, evidenceVersion, Observation: evidence);
@@ -226,7 +269,9 @@ public sealed class ClassificationWorkflow(Store store, IInvoiceRecognizer recog
 
         try
         {
-            string? version = model?.ClassificationVersion(token);
+            // The local classifier reads an entire file. Individual invoices from a sequence use their own cloud evidence.
+            string? version = row.SourceInvoiceCount > 1 || row.SourcePageCount > 1 || row.SuggestedClassification?.Category is not null
+                ? null : model?.ClassificationVersion(token);
             if (version is null)
                 return baseResult with { Failure = "Xiaomi-OCR 分类不可用，请检查本地 OCR 设置。" };
             int? rotation = row.Automatic?.OcrRotation ?? row.Automatic?.Local?.ContentRotation;
@@ -260,8 +305,13 @@ public sealed class ClassificationWorkflow(Store store, IInvoiceRecognizer recog
         }
     }
 
-    private static CategoryEvidence? NativeEvidence(Recognition? automatic) => automatic?.State == RecognitionState.Native
-        ? automatic.ClassificationEvidence : automatic?.Local?.Native?.ClassificationEvidence;
+    private static CategoryEvidence? NativeEvidence(Recognition? automatic)
+    {
+        if (automatic?.State == RecognitionState.Native) return automatic.ClassificationEvidence;
+        var native = automatic?.Local?.Native;
+        return automatic?.State != RecognitionState.Cloud || native is not null && InvoiceRules.Identity(native.Fields) == InvoiceRules.Identity(automatic.Fields)
+            ? native?.ClassificationEvidence : null;
+    }
 
     internal static CategoryEvidence ReadEvidence(Recognition? automatic, Recognition? previous = null, CategoryEvidence? native = null)
     {

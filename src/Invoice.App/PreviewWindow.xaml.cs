@@ -25,7 +25,8 @@ public partial class PreviewWindow : Window
         DataContext = view;
     }
 
-    private async void OnLoaded(object sender, RoutedEventArgs e) => await load(row, 0);
+    private async void OnLoaded(object sender, RoutedEventArgs e) => await load(row,
+        row.Locations is { Length: > 0 } pages ? pages.Min(page => page.Page) - 1 : 0);
     private async void OnPreviousPage(object sender, RoutedEventArgs e) => await load(row, view.PageIndex - 1);
     private async void OnNextPage(object sender, RoutedEventArgs e) => await load(row, view.PageIndex + 1);
 

@@ -63,6 +63,23 @@ public sealed class WpfWorkflowTests
                     Click(window, "设置");
                     await saveTaxes;
                     await WaitFor(() => vm.Idle);
+                    var configureCloud = InDialog(app, "软件设置", async settings =>
+                    {
+                        var editor = InDialog(app, "云端模型", dialog =>
+                        {
+                            Children<ComboBox>(dialog).Single(box =>
+                                System.Windows.Automation.AutomationProperties.GetName(box) == "填入模型预设").SelectedIndex = 2;
+                            Assert.Contains(Children<TextBox>(dialog), box => box.Text == "deepseek-flash");
+                            Assert.Contains(Children<Button>(dialog), button => Equals(button.Content, "测试图片识别…"));
+                            Click(dialog, "保存模型");
+                        });
+                        Click(settings, "设置云端模型…");
+                        await editor;
+                        settings.Close();
+                    });
+                    Click(window, "设置");
+                    await configureCloud;
+                    await WaitFor(() => vm.Idle);
                     var saveCategories = InDialog(app, "软件设置", async settings =>
                     {
                         var editor = InDialog(app, "发票分类设置", dialog =>
@@ -357,7 +374,8 @@ public sealed class WpfWorkflowTests
                         {
                             Assert.Equal(PdfFixture.Seller, Children<TextBox>(dialog).Single(input =>
                                 System.Windows.Automation.AutomationProperties.GetName(input) == "默认购买方税号").Text);
-                            var picker = Children<ComboBox>(dialog).Single();
+                            var picker = Children<ComboBox>(dialog).Single(box =>
+                                System.Windows.Automation.AutomationProperties.GetName(box) == "界面样式");
                             picker.SelectedIndex = index;
                             Click(dialog, "保存设置");
                         });

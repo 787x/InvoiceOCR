@@ -22,6 +22,7 @@ public record PageImage(int Width, int Height, int PageCount, byte[] Bgra, PageB
 public interface IPdfPageRenderer
 {
     PageImage Render(ReadOnlyMemory<byte> document, int pageIndex, int maxEdge = 1600);
+    int PageCount(ReadOnlyMemory<byte> document, CancellationToken token) => Render(document, 0, 1, token).PageCount;
     PageImage Render(ReadOnlyMemory<byte> document, int pageIndex, int maxEdge, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
@@ -43,6 +44,47 @@ public sealed class Pdfium : IPdfPageRenderer
         {
             lock (Gate) Native.FPDF_DestroyLibrary();
         };
+    }
+
+    public void CopyPages(ReadOnlyMemory<byte> document, IReadOnlyList<int> pages, Stream output, CancellationToken token)
+    {
+        lock (Gate)
+        {
+            token.ThrowIfCancellationRequested();
+            using var source = new Document(document);
+            using var target = new Resource(Native.FPDF_CreateNewDocument(), Native.FPDF_CloseDocument, "无法创建拆分 PDF。");
+            var indices = pages.Select(page => page - 1).ToArray();
+            if (indices.Any(index => index < 0 || index >= Native.FPDF_GetPageCount(source.Handle)) ||
+                Native.FPDF_ImportPagesByIndex(target.Handle, source.Handle, indices, (uint)indices.Length, 0) == 0)
+                throw new InvalidDataException("无法复制发票对应的 PDF 页面。");
+            Exception? failure = null;
+            Native.WriteBlock callback = (_, data, size) =>
+            {
+                try
+                {
+                    token.ThrowIfCancellationRequested();
+                    unsafe { output.Write(new ReadOnlySpan<byte>((void*)data, checked((int)size))); }
+                    return 1;
+                }
+                catch (Exception ex) { failure = ex; return 0; }
+            };
+            var writer = new Native.FileWriter { Version = 1, Write = Marshal.GetFunctionPointerForDelegate(callback) };
+            int saved = Native.FPDF_SaveAsCopy(target.Handle, ref writer, 0);
+            GC.KeepAlive(callback);
+            if (failure is not null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(failure);
+            if (saved == 0) throw new IOException("无法保存拆分 PDF。");
+        }
+    }
+
+    public int PageCount(ReadOnlyMemory<byte> document, CancellationToken token)
+    {
+        lock (Gate)
+        {
+            token.ThrowIfCancellationRequested();
+            using var pdf = new Document(document);
+            int count = Native.FPDF_GetPageCount(pdf.Handle);
+            return count > 0 ? count : throw new InvalidDataException("PDF 中没有可读取的页面。");
+        }
     }
 
     public (int Count, PdfPage FirstPage) Read(ReadOnlyMemory<byte> document, CancellationToken token)
@@ -226,6 +268,13 @@ public sealed class Pdfium : IPdfPageRenderer
         [DllImport(Dll)] internal static extern nint FPDF_LoadMemDocument64(nint data, nuint size, nint password);
         [DllImport(Dll)] internal static extern uint FPDF_GetLastError();
         [DllImport(Dll)] internal static extern void FPDF_CloseDocument(nint doc);
+        [DllImport(Dll)] internal static extern nint FPDF_CreateNewDocument();
+        [DllImport(Dll)] internal static extern int FPDF_ImportPagesByIndex(nint destination, nint source, int[] indices, uint length, int index);
+        [DllImport(Dll)] internal static extern int FPDF_SaveAsCopy(nint document, ref FileWriter writer, uint flags);
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        internal delegate int WriteBlock(nint self, nint data, uint size);
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct FileWriter { public int Version; public nint Write; }
         [DllImport(Dll)] internal static extern int FPDF_GetPageCount(nint doc);
         [DllImport(Dll)] internal static extern nint FPDF_LoadPage(nint doc, int page);
         [DllImport(Dll)] internal static extern void FPDF_ClosePage(nint page);

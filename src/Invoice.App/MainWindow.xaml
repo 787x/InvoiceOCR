@@ -98,7 +98,7 @@
                         <TextBlock Text="{Binding Summary}" ToolTip="{Binding RecoveryDetails}" TextWrapping="Wrap" Margin="0,3,0,0"/>
                     </StackPanel>
                 </Expander>
-                <DataGrid x:Name="Results" Grid.Row="2" ItemsSource="{Binding Rows}" SelectedItem="{Binding Selected}"
+                <DataGrid x:Name="Results" Grid.Row="2" ItemsSource="{Binding Rows}" SelectedItem="{Binding Selected}" SelectionMode="Extended"
                           Visibility="{Binding HasRows, Converter={StaticResource ShowWhenTrue}}"
                           MouseDoubleClick="OnRowDoubleClick" AutomationProperties.Name="发票处理结果">
                     <DataGrid.Columns>
@@ -118,6 +118,9 @@
                            Visibility="{Binding HasJob, Converter={StaticResource ShowWhenTrue}}">
                     <Button Content="查看原件和详情" Click="OnViewInvoice" IsEnabled="{Binding HasSelection}"/>
                     <Button Content="重跑本地 OCR" Click="OnRetryOcr" IsEnabled="{Binding HasSelection}"/>
+                    <Button Content="重跑选中项云端" Click="OnRetryCloud" IsEnabled="{Binding HasSelection}"/>
+                    <Button Content="云端复核原件" Click="OnRetryCloudFile" IsEnabled="{Binding HasSelection}"/>
+                    <Button Content="云端复核剩余异常" Click="OnRetryCloudPending" IsEnabled="{Binding Finished}"/>
                     <Button Content="旋转后重跑…" Click="OnRotateOcr" IsEnabled="{Binding HasSelection}"/>
                     <Button Content="人工复核…" Click="OnReview" IsEnabled="{Binding HasSelection}"/>
                     <Button Content="发票分类…" Click="OnClassification"/>

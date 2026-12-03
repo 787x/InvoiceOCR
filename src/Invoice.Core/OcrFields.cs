@@ -23,6 +23,7 @@ public record OcrPageResult(int Page, Recognition Result);
 public interface IOcrImageReader
 {
     OcrPage Read(byte[] snapshot, bool pdf, int maxEdge, CancellationToken token);
+    int PageCount(byte[] snapshot, bool pdf, CancellationToken token) => ReadPage(snapshot, pdf, 1, 0, token).PageCount;
     IOcrImageReader WithRotation(int degrees) => throw new NotSupportedException("此图像读取器无法调整旋转。");
     OcrPage ReadPage(byte[] snapshot, bool pdf, int maxEdge, int index, CancellationToken token) =>
         index == 0 ? Read(snapshot, pdf, maxEdge, token) : throw new MultipleOcrPagesException();

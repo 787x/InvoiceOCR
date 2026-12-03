@@ -106,6 +106,25 @@ internal sealed class SettingsDialog : FormDialog
             if (dialog.ShowDialog() == true) local = dialog.Value;
         };
         Form.Children.Add(ocr);
+        var mode = new ComboBox { ItemsSource = new[] { "智能自动", "云端优先", "仅本地" }, SelectedIndex = (int)settings.RecognitionMode };
+        Form.Children.Add(new Label { Content = "新任务识别模式" });
+        Form.Children.Add(mode);
+        var multi = new ComboBox { ItemsSource = new[] { "多票仅出表，保留原件", "生成按金额命名的独立文件，保留原件" }, SelectedIndex = (int)settings.MultiInvoice };
+        Form.Children.Add(new Label { Content = "按金额整理多票文件" });
+        Form.Children.Add(multi);
+        var cloud = settings.Cloud ?? new CloudSettings();
+        var cloudButtons = new WrapPanel();
+        Form.Children.Add(cloudButtons);
+        var primary = new Button();
+        var backup = new Button();
+        cloudButtons.Children.Add(primary);
+        cloudButtons.Children.Add(backup);
+        RefreshCloud();
+        primary.Click += (_, _) => ConfigureModel(false);
+        backup.Click += (_, _) => ConfigureModel(true);
+        var cloudOptions = new StackPanel();
+        Form.Children.Add(new Expander { Header = "云端批量参数", Content = cloudOptions });
+        var concurrency = Field("并发请求数", cloud.Concurrency.ToString(System.Globalization.CultureInfo.InvariantCulture), parent: cloudOptions);
         var categories = settings.Classification ?? ClassificationSettings.Defaults;
         var classification = new Button { Content = "发票分类设置…", HorizontalAlignment = HorizontalAlignment.Left };
         classification.Click += (_, _) =>
@@ -119,10 +138,26 @@ internal sealed class SettingsDialog : FormDialog
             var normalized = Normalize.OptionalTargetTaxIds(tax.Text);
             var saved = Normalize.OptionalTargetTaxIds(commonTax.Text);
             if (normalized is null || saved is null) { Error(Normalize.TargetTaxIdHint); return; }
+            if (!int.TryParse(concurrency.Text, out int concurrent) || concurrent < 1) { Error("云端并发请求数应为正整数。"); return; }
             Value = new(normalized, recursive.IsChecked == true, auto.IsChecked == true,
-                software.IsChecked == true, output.Text, layout.SelectedIndex == 1, local, saved, categories);
+                software.IsChecked == true, output.Text, layout.SelectedIndex == 1, local, saved, categories,
+                cloud with { Concurrency = concurrent }, (RecognitionMode)mode.SelectedIndex, (MultiInvoiceHandling)multi.SelectedIndex);
             DialogResult = true;
         });
+
+        void RefreshCloud()
+        {
+            primary.Content = cloud.Primary is { } p ? $"云端模型 · {p.Model}…" : "设置云端模型…";
+            backup.Content = cloud.Backup is { } b ? $"备用模型 · {b.Model}…" : "备用模型（选填）…";
+        }
+
+        void ConfigureModel(bool secondary)
+        {
+            var dialog = new CloudSettingsDialog(secondary ? cloud.Backup : cloud.Primary, pdf, secondary ? "备用云端模型" : "云端模型") { Owner = this };
+            if (dialog.ShowDialog() != true) return;
+            cloud = secondary ? cloud with { Backup = dialog.Value } : cloud with { Primary = dialog.Value };
+            RefreshCloud();
+        }
     }
 }
 

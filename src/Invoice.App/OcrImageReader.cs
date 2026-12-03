@@ -10,6 +10,14 @@ internal sealed class OcrImageReader(IPdfPageRenderer pdf, int rotate) : IOcrIma
 {
     public IOcrImageReader WithRotation(int degrees) => new OcrImageReader(pdf, degrees);
 
+    public int PageCount(byte[] snapshot, bool isPdf, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        if (isPdf) return pdf.PageCount(snapshot, token);
+        if (Animated(snapshot)) throw new MultipleOcrPagesException();
+        return ImageFileInfo.Load(snapshot).Frames.Count;
+    }
+
     public OcrPage Read(byte[] snapshot, bool isPdf, int maxEdge, CancellationToken token)
     {
         var page = ReadPage(snapshot, isPdf, maxEdge, 0, token);
