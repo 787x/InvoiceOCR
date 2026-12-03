@@ -169,6 +169,13 @@ public sealed class ClassificationTests
         batch.Run(job, null, default, forceOcrRow: row.Id);
         classifier.Reclassify(job, null, false, null, null, default);
         Assert.Equal("住宿", store.GetRow(row.Id).Category);
+        using (File.Open(file, FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            batch.Run(job, null, default);
+            Assert.Equal(ClassificationSettings.Pending, store.GetRow(row.Id).Category);
+        }
+        batch.Run(job, null, default);
+        Assert.Equal("住宿", store.GetRow(row.Id).Category);
         Assert.Equal(2, model.Classifications);
         var reduced = config with { Categories = [new("餐饮")] };
         store.SavePreferences(new(Classification: reduced));

@@ -186,7 +186,7 @@ public sealed class Batch(Store store, IInvoiceRecognizer recognizer, ILocalInvo
             var recognized = row with
             {
                 Hash = hash, Automatic = result, Review = review, Validation = ValidationState.Pending,
-                Classification = same ? row.Classification : null
+                Classification = row.Classification?.Hash == hash ? row.Classification : null
             };
             return classification.DuringScan(job, recognized, same ? row.Automatic : null, bytes, pdf,
                 () => report("Xiaomi-OCR 分类中"), token);
