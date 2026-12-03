@@ -59,10 +59,6 @@ internal sealed class ReviewDialog : FormDialog
         root.Children.Add(top);
 
         var footer = new StackPanel { Margin = new Thickness(0, 10, 0, 0) };
-        var verified = new CheckBox { Content = "我已核对原件，并确认整个文件只对应这一张发票。", Margin = new Thickness(0, 0, 0, 6) };
-        if (row.HasUnresolvedMultipleRisk)
-            verified.Content = "我已查看整个原件，确认文件只含一张发票。";
-        footer.Children.Add(verified);
         var actions = new WrapPanel { HorizontalAlignment = HorizontalAlignment.Right };
         footer.Children.Add(actions);
         DockPanel.SetDock(footer, Dock.Bottom);
@@ -176,12 +172,16 @@ internal sealed class ReviewDialog : FormDialog
         var confirmCategory = Toggle("将所选分类保存为人工分类", false);
         category.SelectionChanged += (_, _) => confirmCategory.IsChecked = true;
         var note = Field("复核说明", "");
-        var save = new Button { Content = "保存并重新校验", IsDefault = true, Style = (Style)FindResource("Primary") };
+        var save = new Button
+        {
+            Content = row.HasUnresolvedMultipleRisk ? "按单张发票保存并重新校验" : "保存并重新校验",
+            IsDefault = true, Style = (Style)FindResource("Primary")
+        };
         save.Click += (_, _) =>
         {
-            if (!singlePageLoaded || verified.IsChecked != true)
+            if (!singlePageLoaded)
             {
-                Error("请在原件加载后核对内容，并确认文件只对应一张发票。");
+                Error("请等待原件加载。多页文件须先拆分再复核。");
                 return;
             }
             string Input(string key) => edits[key].Text;
