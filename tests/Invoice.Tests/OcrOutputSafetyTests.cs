@@ -398,6 +398,107 @@ public sealed class OcrOutputSafetyTests
         Assert.True(store.GetRow(id).IsQualified);
     }
 
+    [Theory]
+    [InlineData("amount")]
+    [InlineData("date")]
+    [InlineData("buyer-tax")]
+    [InlineData("buyer-name")]
+    public void AllTrustedDuplicateFieldsSurviveRuntimeFailure(string field)
+    {
+        using var folder = new TestFolder();
+        using var store = new Store(folder.Database);
+        folder.Write("01-native.pdf", PdfFixture.Invoice(total: "100.00", net: "90.00", tax: "10.00"));
+        var imagePath = folder.Write("02-image.png", [1, 2, 3]);
+        var native = new NativeRecognizer(new Pdfium());
+        var probe = new Batch(store, native);
+        var job = probe.Run(store.AddJob(folder.Files, new("", false, false, "")), null, default).Job;
+        var original = store.Rows(job.Id)[0].Fields;
+        var matching = Expected with { BuyerName = original.BuyerName };
+        var different = field switch
+        {
+            "amount" => matching with { TotalAmount = 200m },
+            "date" => matching with { InvoiceDate = new(2026, 12, 2) },
+            "buyer-tax" => matching with { BuyerTaxId = PdfFixture.Seller },
+            _ => matching with { BuyerName = "另一购买单位" }
+        };
+        var batch = new Batch(store, native, new TestOcr(different));
+        job = batch.Run(job, null, default).Job;
+        var id = store.Rows(job.Id)[1].Id;
+        Assert.Equal(RecognitionState.LocalConsensus, store.GetRow(id).Automatic!.State);
+        Assert.All(store.Rows(job.Id), item => Assert.Equal(ValidationState.Conflict, item.Validation));
+
+        var failure = new TestOcr(different) { FailureState = RecognitionState.OcrFailed };
+        var retry = new Batch(store, native, failure);
+        job = retry.Run(job, null, default, forceOcrRow: id).Job;
+        Assert.Equal(1, failure.Calls);
+        retry.CheckCurrent(job);
+        Assert.All(store.Rows(job.Id), item => Assert.Equal(ValidationState.Conflict, item.Validation));
+        var failed = store.GetRow(id);
+        Assert.Equal(new Fields(), failed.Fields);
+        Assert.False(failed.HasConfirmed(ConfirmedFields.Identity));
+        Assert.Contains("本轮模拟故障", failed.Message, StringComparison.Ordinal);
+        Assert.Equal(different, failed.Automatic!.Local!.Paddle!.Fields);
+        Assert.Empty(new Renaming(store).Plan(job));
+        string report = Path.Combine(folder.Root, "conflicts.xlsx");
+        new ExcelExport(store).Save(job, report, () => retry.CheckCurrent(job));
+        using (var book = new XLWorkbook(report)) Assert.Single(book.Worksheet("合格发票").RowsUsed());
+
+        if (field == "amount" || field == "buyer-name")
+        {
+            var working = new TestOcr(matching) { Profile = "recovered-runtime" };
+            job = new Batch(store, native, working).Run(job, null, default, forceOcrRow: id).Job;
+            Assert.Equal(1, working.Calls);
+            Assert.Equal(ValidationState.DuplicateInvoice, store.GetRow(id).Validation);
+        }
+        else if (field == "date")
+        {
+            var unavailable = new TestOcr(different) { FailureState = RecognitionState.OcrUnavailable };
+            retry = new Batch(store, native, unavailable);
+            job = retry.Run(job, null, default).Job;
+            Assert.Equal(1, unavailable.Calls);
+            Assert.All(store.Rows(job.Id), item => Assert.Equal(ValidationState.Conflict, item.Validation));
+            retry.CompleteReview(job, id, matching, "已核对原件");
+            Assert.Equal(ValidationState.DuplicateInvoice, store.GetRow(id).Validation);
+        }
+        else
+        {
+            File.WriteAllBytes(imagePath, [4, 5, 6]);
+            Assert.Throws<InvalidOperationException>(() => retry.CheckCurrent(job));
+            job = retry.Run(job, null, default).Job;
+            Assert.False(store.GetRow(id).Automatic!.StoredConflictOnly);
+            Assert.Equal(ValidationState.Pending, store.GetRow(id).Validation);
+        }
+        Assert.Equal(ValidationState.Qualified, store.Rows(job.Id)[0].Validation);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void OnlyPreviouslyConfirmedFieldsInAPartialResultProtectDuplicates(bool dateConfirmed)
+    {
+        using var folder = new TestFolder();
+        using var store = new Store(folder.Database);
+        folder.Write("01-native.pdf", PdfFixture.Invoice(total: "100.00", net: "90.00", tax: "10.00"));
+        folder.Write("02-image.png", [1, 2, 3]);
+        var native = new NativeRecognizer(new Pdfium());
+        var weak = Expected with { InvoiceDate = new(2026, 12, 2), BuyerName = "另一购买单位" };
+        var engine = new TestOcr(weak)
+        {
+            OtherReading = Reading(weak with { InvoiceDate = dateConfirmed ? weak.InvoiceDate : null, TotalAmount = 101m })
+        };
+        var batch = new Batch(store, native, engine);
+        var job = batch.Run(store.AddJob(folder.Files, new("", false, false, "")), null, default).Job;
+        var rows = store.Rows(job.Id);
+        var expected = dateConfirmed ? ValidationState.Conflict : ValidationState.Qualified;
+        Assert.Equal(expected, rows[0].Validation);
+        Assert.Equal(dateConfirmed, rows[1].HasConfirmed(ConfirmedFields.Date));
+        Assert.False(rows[1].HasConfirmed(ConfirmedFields.Amount));
+        var retry = new Batch(store, native, new TestOcr(weak) { FailureState = RecognitionState.OcrFailed });
+        retry.Run(job, null, default, forceOcrRow: rows[1].Id);
+        Assert.Equal(expected, store.Rows(job.Id)[0].Validation);
+        Assert.Equal(dateConfirmed ? ValidationState.Conflict : ValidationState.Pending, store.GetRow(rows[1].Id).Validation);
+    }
+
     private static (string A, string B) WritePair(TestFolder folder, bool identityConflict) =>
         (folder.Write("01-native.pdf", PdfFixture.Invoice(total: "100.00", net: "90.00", tax: "10.00")),
          folder.Write("02-disputed.pdf", identityConflict

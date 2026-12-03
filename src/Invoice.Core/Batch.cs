@@ -198,6 +198,7 @@ public sealed class Batch(Store store, IInvoiceRecognizer recognizer, ILocalInvo
         {
             State = attemptState == RecognitionState.Error ? RecognitionState.OcrFailed : attemptState ?? stored.State,
             Fields = new(), Confirmed = ConfirmedFields.None, ForcedOcr = forced,
+            RetainedDuplicateEvidence = stored.RetainedDuplicateEvidence ?? stored.ConfirmedDuplicateEvidence(),
             OcrRulesVersion = LocalInvoiceOcr.RulesVersion, StoredConflictOnly = true,
             Reasons = [.. (diagnostics ?? stored.Reasons)
                 .Append("保留内容未变化的文件已有冲突或多票证据，供查重保护和人工复核。").Distinct(StringComparer.Ordinal)]

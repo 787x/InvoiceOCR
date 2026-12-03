@@ -334,12 +334,11 @@ public static partial class OcrFields
         native.HasConfirmed(ConfirmedFields.Amount) && native.Fields.TotalAmount is decimal nativeAmount &&
         AgreedDuplicateAmount(local) is { } observed && observed.Identity == nativeIdentity && observed.Amount != nativeAmount;
 
-    internal static (string Identity, decimal Amount)? DuplicateAmountWithoutNativeAmount(
-        LocalOcrDetails local, string? nativeIdentity) =>
+    internal static DuplicateEvidence? DuplicateEvidenceFromAgreedAmount(LocalOcrDetails local, string? nativeIdentity) =>
         AgreedDuplicateAmount(local) is { } agreed &&
         (nativeIdentity is null ||
             agreed.Identity == nativeIdentity && local.Native?.HasConfirmed(ConfirmedFields.Amount) != true)
-            ? agreed : null;
+            ? new(local.Xiaomi!.Fields, ConfirmedFields.Identity | ConfirmedFields.Amount) : null;
 
     public static Recognition Compare(string version, OcrPage page, Recognition? native, OcrReading xiaomi, OcrReading paddle)
     {
