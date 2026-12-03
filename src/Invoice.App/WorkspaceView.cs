@@ -190,6 +190,7 @@ public sealed class WorkspaceView : INotifyPropertyChanged
             $"{row.Status} · {row.Message}", $"原始路径  {row.OriginalPath}", $"当前路径  {row.CurrentPath}",
             $"发票号码  {f.InvoiceNumber ?? "未确认"}", $"开票日期  {f.InvoiceDate?.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) ?? "未确认"}",
             $"价税合计  {Money(f.TotalAmount)}", $"购买方税号  {f.BuyerTaxId ?? "未确认"}",
+            $"消费分类  {row.CategoryDetail}",
             $"购买方名称  {f.BuyerName ?? "未提取"}", $"销售方税号  {f.SellerTaxId ?? "未提取"}",
             $"发票类型  {f.Type ?? "未提取"}", $"发票代码  {f.Code ?? "未提取"}",
             $"不含税金额  {Money(f.NetAmount)}    税额  {Money(f.TaxAmount)}",

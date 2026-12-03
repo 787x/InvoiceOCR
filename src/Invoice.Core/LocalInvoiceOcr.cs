@@ -37,7 +37,8 @@ public record LocalOcrSettings(
     internal static string Real(double value) => value.ToString("R", CultureInfo.InvariantCulture);
 }
 
-public sealed class LocalInvoiceOcr(LocalOcrSettings settings, IOcrImageReader reader, string worker) : ILocalInvoiceOcr, IDisposable
+public sealed class LocalInvoiceOcr(LocalOcrSettings settings, IOcrImageReader reader, string worker)
+    : ILocalInvoiceOcr, IInvoiceCategoryModel, IDisposable
 {
     internal const string RulesVersion = "local-ocr-5";
     private LlamaOcr? llama;
@@ -45,8 +46,13 @@ public sealed class LocalInvoiceOcr(LocalOcrSettings settings, IOcrImageReader r
     private string? version;
     private bool versionRead;
     private string? prompt;
-    private string? gpuIssue, cpuIssue;
+    private string? gpuIssue, cpuIssue, kieIssue, classificationVersion;
+    private byte[]? gpuHash;
+    private bool gpuVersionRead;
     private int gpuFailures, cpuFailures;
+    private int classificationFailures;
+    private WeakReference<byte[]>? preparedSnapshot;
+    private OcrPage? preparedPage;
     private readonly List<FileStream> componentSnapshots = [];
 
     public string? Version(CancellationToken token)
@@ -61,19 +67,16 @@ public sealed class LocalInvoiceOcr(LocalOcrSettings settings, IOcrImageReader r
             return null;
         }
 
-        byte[]? gpuHash = Fingerprint(() =>
+        ClassificationVersion(token);
+        try
         {
-            var runtime = Path.GetDirectoryName(settings.Server);
-            if (string.IsNullOrEmpty(runtime)) throw new FileNotFoundException("尚未配置 llama-server.exe。");
-            var files = new List<string> { settings.Server, settings.Model, settings.Projector };
-            files.AddRange(Directory.EnumerateFiles(runtime, "*.dll").Order(StringComparer.OrdinalIgnoreCase));
-            string driver = Path.Combine(Environment.SystemDirectory, "nvcuda.dll");
-            if (File.Exists(driver)) files.Add(driver);
-            if (settings.TemplateFile.Length > 0) files.Add(settings.TemplateFile);
             using var embedded = Assembly.GetExecutingAssembly().GetManifestResourceStream("Invoice.Core.Ocr.invoice-kie.txt")!;
             prompt = settings.PromptFile.Length == 0 ? new StreamReader(embedded).ReadToEnd() : ReadPrompt(settings.PromptFile);
-            return files;
-        }, out gpuIssue);
+        }
+        catch (Exception e) when (e is IOException or InvalidDataException or UnauthorizedAccessException or ArgumentException)
+        {
+            kieIssue = e.Message;
+        }
         byte[]? cpuHash = Fingerprint(() =>
         {
             var files = new List<string> { settings.Python, worker };
@@ -87,8 +90,8 @@ public sealed class LocalInvoiceOcr(LocalOcrSettings settings, IOcrImageReader r
             }
             files.AddRange(PythonRuntimeFiles(settings.Python));
             return files;
-        }, out cpuIssue);
-        if (gpuHash is not null && cpuHash is not null)
+        }, token, out cpuIssue);
+        if (gpuHash is not null && cpuHash is not null && kieIssue is null)
         {
             using var fingerprint = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
             fingerprint.AppendData(JsonSerializer.SerializeToUtf8Bytes(settings));
@@ -99,50 +102,84 @@ public sealed class LocalInvoiceOcr(LocalOcrSettings settings, IOcrImageReader r
         }
         versionRead = true;
         return version;
+    }
 
-        byte[]? Fingerprint(Func<List<string>> components, out string? issue)
+    public string? ClassificationVersion(CancellationToken token)
+    {
+        if (gpuVersionRead) return classificationVersion;
+        if (!settings.Enabled) return null;
+        try { settings.Validate(); }
+        catch (InvalidDataException e)
         {
-            issue = null;
-            var opened = new List<FileStream>();
-            try
+            gpuIssue = e.Message;
+            return null;
+        }
+        gpuHash = Fingerprint(() =>
+        {
+            var runtime = Path.GetDirectoryName(settings.Server);
+            if (string.IsNullOrEmpty(runtime)) throw new FileNotFoundException("尚未配置 llama-server.exe。");
+            var files = new List<string> { settings.Server, settings.Model, settings.Projector };
+            files.AddRange(Directory.EnumerateFiles(runtime, "*.dll").Order(StringComparer.OrdinalIgnoreCase));
+            string driver = Path.Combine(Environment.SystemDirectory, "nvcuda.dll");
+            if (File.Exists(driver)) files.Add(driver);
+            if (settings.TemplateFile.Length > 0) files.Add(settings.TemplateFile);
+            return files;
+        }, token, out gpuIssue);
+        if (gpuHash is not null)
+            classificationVersion = InvoiceClassification.Digest(new
             {
-                using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-                var buffer = new byte[128 * 1024];
-                foreach (var path in components().Distinct(StringComparer.OrdinalIgnoreCase).Order(StringComparer.OrdinalIgnoreCase))
+                Components = Convert.ToHexString(gpuHash), InvoiceClassification.PromptVersion,
+                settings.Gpu, settings.GpuLayers, settings.ProjectorOnGpu, settings.GpuMemoryMiB,
+                settings.Context, settings.Batch, settings.UBatch, settings.ImageTokens, settings.MaxEdge,
+                settings.Temperature, settings.TopP, settings.TopK, settings.CpuThreads,
+                settings.Rotate, settings.RetryOom, settings.TimeoutSeconds
+            });
+        gpuVersionRead = true;
+        return classificationVersion;
+    }
+
+    private byte[]? Fingerprint(Func<List<string>> components, CancellationToken token, out string? issue)
+    {
+        issue = null;
+        var opened = new List<FileStream>();
+        try
+        {
+            using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            var buffer = new byte[128 * 1024];
+            foreach (var path in components().Distinct(StringComparer.OrdinalIgnoreCase).Order(StringComparer.OrdinalIgnoreCase))
+            {
+                token.ThrowIfCancellationRequested();
+                if (!File.Exists(path)) throw new FileNotFoundException("缺少 OCR 组件：" + path, path);
+                var stream = File.OpenRead(path);
+                bool keepOpen = Path.GetExtension(path).ToLowerInvariant() is ".gguf" or ".onnx" or ".onnx_data" or ".dll" or ".pyd" or ".exe";
+                if (keepOpen) opened.Add(stream);
+                try
                 {
-                    token.ThrowIfCancellationRequested();
-                    if (!File.Exists(path)) throw new FileNotFoundException("缺少 OCR 组件：" + path, path);
-                    var stream = File.OpenRead(path);
-                    bool keepOpen = Path.GetExtension(path).ToLowerInvariant() is ".gguf" or ".onnx" or ".onnx_data" or ".dll" or ".pyd" or ".exe";
-                    if (keepOpen) opened.Add(stream);
-                    try
+                    using var fileHash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+                    int read;
+                    while ((read = stream.Read(buffer)) != 0)
                     {
-                        using var fileHash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-                        int read;
-                        while ((read = stream.Read(buffer)) != 0)
-                        {
-                            token.ThrowIfCancellationRequested();
-                            fileHash.AppendData(buffer, 0, read);
-                        }
-                        hash.AppendData(Encoding.UTF8.GetBytes(path));
-                        hash.AppendData([0]);
-                        hash.AppendData(fileHash.GetHashAndReset());
+                        token.ThrowIfCancellationRequested();
+                        fileHash.AppendData(buffer, 0, read);
                     }
-                    finally { if (!keepOpen) stream.Dispose(); }
+                    hash.AppendData(Encoding.UTF8.GetBytes(path));
+                    hash.AppendData([0]);
+                    hash.AppendData(fileHash.GetHashAndReset());
                 }
-                componentSnapshots.AddRange(opened);
-                opened.Clear();
-                return hash.GetHashAndReset();
+                finally { if (!keepOpen) stream.Dispose(); }
             }
-            catch (Exception e) when (e is IOException or InvalidDataException or UnauthorizedAccessException or ArgumentException)
-            {
-                issue = e.Message;
-                return null;
-            }
-            finally
-            {
-                foreach (var stream in opened) stream.Dispose();
-            }
+            componentSnapshots.AddRange(opened);
+            opened.Clear();
+            return hash.GetHashAndReset();
+        }
+        catch (Exception e) when (e is IOException or InvalidDataException or UnauthorizedAccessException or ArgumentException)
+        {
+            issue = e.Message;
+            return null;
+        }
+        finally
+        {
+            foreach (var stream in opened) stream.Dispose();
         }
     }
 
@@ -189,8 +226,15 @@ public sealed class LocalInvoiceOcr(LocalOcrSettings settings, IOcrImageReader r
 
     public Recognition Recognize(byte[] snapshot, bool pdf, Recognition? native, string version, CancellationToken token)
     {
+        preparedPage = null;
+        preparedSnapshot = null;
         OcrPage page;
-        try { page = reader.Read(snapshot, pdf, Math.Clamp(settings.MaxEdge, 1600, 4096), token); }
+        try
+        {
+            page = reader.Read(snapshot, pdf, Math.Clamp(settings.MaxEdge, 1600, 4096), token);
+            preparedSnapshot = new(snapshot);
+            preparedPage = page;
+        }
         catch (MultipleOcrPagesException e) { return Blocked(RecognitionState.LocalDisputed, Cardinality.Multiple, e.Message); }
         catch (Exception e) when (e is IOException or InvalidDataException or ArgumentException or NotSupportedException or
             FormatException or InvalidOperationException or System.Runtime.InteropServices.COMException)
@@ -201,13 +245,14 @@ public sealed class LocalInvoiceOcr(LocalOcrSettings settings, IOcrImageReader r
             return Blocked(RecognitionState.NeedsOcr, native?.Cardinality ?? Cardinality.Unknown, "本地 OCR 已关闭。");
 
         Version(token);
-        if (gpuIssue is not null && cpuIssue is not null)
+        string? primaryIssue = gpuIssue ?? kieIssue;
+        if (primaryIssue is not null && cpuIssue is not null)
             return Blocked(RecognitionState.OcrUnavailable, native?.Cardinality ?? Cardinality.Unknown,
-                $"Xiaomi-OCR-0：{gpuIssue} PP-OCRv6：{cpuIssue}");
+                $"Xiaomi-OCR-0：{primaryIssue} PP-OCRv6：{cpuIssue}");
         // Both receive only the same prepared image. Native evidence enters after both finish.
-        var gpu = gpuIssue is not null || gpuFailures >= 2
-            ? Task.FromResult(OcrProcess.Failed("Xiaomi-OCR-0", "CUDA 未运行", gpuIssue ?? "本批次连续两次运行失败，请检查后重试。"))
-            : Timed(() => (llama ??= new(settings, prompt!)).Read(page, token));
+        var gpu = primaryIssue is not null || gpuFailures >= 2
+            ? Task.FromResult(OcrProcess.Failed("Xiaomi-OCR-0", "CUDA 未运行", primaryIssue ?? "本批次连续两次运行失败，请检查后重试。"))
+            : Timed(() => (llama ??= new(settings)).Read(page, prompt!, token));
         var cpu = cpuIssue is not null || cpuFailures >= 2
             ? Task.FromResult(OcrProcess.Failed("PP-OCRv6", "CPU 未运行", cpuIssue ?? "本批次连续两次运行失败，请检查后重试。"))
             : Timed(() => (paddle ??= new(settings, worker)).Read(page, token));
@@ -217,7 +262,7 @@ public sealed class LocalInvoiceOcr(LocalOcrSettings settings, IOcrImageReader r
         gpuFailures = gpu.Result.Failed ? gpuFailures + 1 : 0;
         cpuFailures = cpu.Result.Failed ? cpuFailures + 1 : 0;
         var result = OcrFields.Compare(version, page, native, gpu.Result, cpu.Result);
-        return gpuIssue is not null || cpuIssue is not null ? result with { State = RecognitionState.OcrUnavailable } : result;
+        return primaryIssue is not null || cpuIssue is not null ? result with { State = RecognitionState.OcrUnavailable } : result;
 
         Recognition Blocked(RecognitionState state, Cardinality cardinality, string issue) =>
             new(state, "本地 OCR", version, cardinality, native?.Fields ?? new(), native?.Evidence ?? [], [issue],
@@ -226,6 +271,36 @@ public sealed class LocalInvoiceOcr(LocalOcrSettings settings, IOcrImageReader r
                         ? ConfirmedFields.Identity | ConfirmedFields.Date | ConfirmedFields.Amount | ConfirmedFields.BuyerTaxId
                         : ConfirmedFields.None),
                 new(null, null, null, [issue], native));
+    }
+
+    public CategoryPrediction Classify(byte[] snapshot, bool pdf, ClassificationSettings categories,
+        CategoryEvidence evidence, CancellationToken token)
+    {
+        if (ClassificationVersion(token) is null)
+            return new(null, null, gpuIssue ?? "本地 Xiaomi-OCR 已关闭或不可用。");
+        if (classificationFailures >= 2)
+            return new(null, null, "本批次 Xiaomi 分类连续两次失败，可单独重新分类。");
+        var clock = Stopwatch.StartNew();
+        try
+        {
+            var page = preparedSnapshot?.TryGetTarget(out var original) == true && ReferenceEquals(original, snapshot)
+                ? preparedPage! : reader.Read(snapshot, pdf, settings.MaxEdge, token);
+            var prediction = (llama ??= new(settings)).Classify(page, categories, evidence, token).GetAwaiter().GetResult();
+            // Invalid model JSON is per-invoice. Suspend only after repeated process or transport failures.
+            classificationFailures = prediction.RuntimeFailure ? classificationFailures + 1 : 0;
+            return prediction with { ElapsedMs = clock.ElapsedMilliseconds };
+        }
+        catch (Exception e) when (e is IOException or InvalidDataException or ArgumentException or NotSupportedException or
+            FormatException or InvalidOperationException or System.Runtime.InteropServices.COMException)
+        {
+            return new(null, null, "无法准备分类输入：" + e.Message, clock.ElapsedMilliseconds);
+        }
+        finally
+        {
+            preparedPage = null;
+            preparedSnapshot = null;
+            if (!settings.ReuseWorkers) ReleaseWorkers();
+        }
     }
 
     private static string ReadPrompt(string path)

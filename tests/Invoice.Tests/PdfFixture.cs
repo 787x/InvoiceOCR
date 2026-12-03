@@ -16,7 +16,8 @@ internal static class PdfFixture
         bool reversed = true, bool badTransfer = false, string date = "2026年12月1日",
         int numberSpaces = 0, int totalSpaces = 0, int dateSpaces = 0, string? unrelatedBuyerText = null,
         string numberSuffix = "", string? cropBox = null, bool neighboringAmount = false, bool separateNumberSuffix = false,
-        string upperAmount = "", string? printedNumber = null)
+        string upperAmount = "", string? printedNumber = null, string[]? items = null,
+        string buyerName = "测试购买方", string sellerName = "测试销售方", string? remark = null)
     {
         var text = new List<string>();
         Add(190, 365, "电子发票（普通发票）", 15);
@@ -27,11 +28,23 @@ internal static class PdfFixture
         Add(15, 294, "买");
         Add(320, 306, "销");
         Add(320, 294, "售");
-        Add(30, 300, "名称：测试购买方");
-        Add(335, 300, "名称：测试销售方");
+        Add(30, 300, "名称：" + buyerName);
+        Add(335, 300, "名称：" + sellerName);
         Add(30, 263, "统一社会信用代码/纳税人识别号：" + buyer, 8);
         if (unrelatedBuyerText is not null) Add(185, 263, unrelatedBuyerText, 7);
         Add(335, 263, "统一社会信用代码/纳税人识别号：" + seller, 8);
+        if (items is not null)
+        {
+            Add(55, 235, "项目名称");
+            Add(270, 235, "规格型号");
+            Add(405, 235, "金额");
+            Add(520, 235, "税额");
+            for (int i = 0; i < items.Length; i++)
+            {
+                Add(55, 210 - i * 20, items[i]);
+                Add(405, 210 - i * 20, net);
+            }
+        }
         Add(55, 112, "合计");
         Add(405, 112, "￥" + net);
         Add(520, 112, "￥" + tax);
@@ -39,6 +52,7 @@ internal static class PdfFixture
         Add(385, 85, "（小写）" + new string(' ', totalSpaces) + "￥" + (badTransfer ? total + "X" : total));
         if (neighboringAmount) Add(580, 85, "123.45");
         Add(60, 48, "订单号：" + Number(number + 1) + " 2020年1月2日");
+        if (remark is not null) Add(60, 32, "备注：" + remark);
         if (ambiguous) Add(386, 311, "开票日期：2024年1月2日");
         if (hidden) Add(386, 25, "不可见内容", mode: 3);
         if (reversed) text.Reverse();

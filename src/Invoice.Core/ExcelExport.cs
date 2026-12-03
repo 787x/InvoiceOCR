@@ -22,8 +22,9 @@ public sealed class ExcelExport(Store store)
             using (var book = new XLWorkbook())
             {
                 var qualified = book.AddWorksheet("合格发票");
-                Headers(qualified, ["发票号码", "开票日期", "价税合计"], [25, 16, 18]);
+                Headers(qualified, ["发票号码", "开票日期", "价税合计", "分类"], [25, 16, 18, 28]);
                 int current = 1;
+                var choices = job.Categories.Choices.ToArray();
                 foreach (var row in rows.Where(r => r.IsQualified).OrderBy(r => r.Fields.InvoiceDate).ThenBy(r => r.Id))
                 {
                     var f = row.Fields;
@@ -31,10 +32,11 @@ public sealed class ExcelExport(Store store)
                     qualified.Cell(current, 1).Value = f.InvoiceNumber!;
                     qualified.Cell(current, 2).Value = f.InvoiceDate!.Value.ToDateTime(TimeOnly.MinValue);
                     qualified.Cell(current, 3).Value = f.TotalAmount!.Value;
+                    qualified.Cell(current, 4).Value = choices.Contains(row.Category, StringComparer.Ordinal) ? row.Category : ClassificationSettings.Pending;
                 }
                 qualified.Column(2).Style.DateFormat.Format = "yyyy-mm-dd";
                 qualified.Column(3).Style.NumberFormat.Format = "0.00";
-                Filter(qualified, current, 3);
+                AddCategorySummary(book, qualified, current, choices);
                 var exceptions = new[] { "税号异常", "待 OCR", "识别异常", "重复发票" }
                     .ToDictionary(name => name, name => book.AddWorksheet(name));
                 foreach (var sheet in exceptions.Values)
@@ -85,16 +87,20 @@ public sealed class ExcelExport(Store store)
                 Filter(log, logRow, 8);
                 using var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None);
                 created = true;
-                book.SaveAs(stream);
+                book.SaveAs(stream, new SaveOptions { EvaluateFormulasBeforeSaving = true });
                 stream.Flush(flushToDisk: true);
             }
             beforePublish?.Invoke();
             store.Atomic(() =>
             {
                 var currentJob = store.GetJob(job.Id);
-                if (!currentJob.Finished || currentJob.Settings != job.Settings)
+                if (!currentJob.Finished || Store.Pack(currentJob.Settings) != Store.Pack(job.Settings))
                     throw new IOException("任务设置或核对状态已变化，请完成核对后重新导出。");
-                Batch.RequireCurrentOcrRules(store.Rows(job.Id));
+                var currentRows = store.Rows(job.Id);
+                Batch.RequireCurrentOcrRules(currentRows);
+                if (currentRows.Count != rows.Count || !currentRows.Zip(rows).All(pair =>
+                    pair.First.RecoveryProtected == pair.Second.RecoveryProtected && Store.Pack(pair.First) == Store.Pack(pair.Second)))
+                    throw new IOException("发票明细或分类已变化，请重新导出。");
                 var protectedPaths = store.PendingFilePaths();
                 if (rows.Any(row => row.IsQualified && Store.IsProtectedPath(protectedPaths, row.CurrentPath)))
                     throw new IOException("汇总中有文件刚进入待恢复状态，请重新导出。");
@@ -114,6 +120,49 @@ public sealed class ExcelExport(Store store)
             try { if (created) File.Delete(temporary); }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
         }
+    }
+
+    private static void AddCategorySummary(IXLWorkbook book, IXLWorksheet qualified, int last, string[] choices)
+    {
+        const string tableName = "QualifiedInvoices";
+        // Reserve an empty table row even in an empty export so Excel can accept new entries.
+        var table = qualified.Range(1, 1, Math.Max(last, 2), 4).CreateTable(tableName);
+        table.ShowTotalsRow = true;
+        table.Field(0).TotalsRowLabel = "总金额";
+        table.Field(2).TotalsRowFormulaA1 = $"ROUND(SUMIF({tableName}[发票号码],\"<>\",{tableName}[价税合计]),2)";
+
+        // ClosedXML 0.105 resolves cross-sheet structured references against the formula sheet.
+        // The totals-row anchor moves with table inserts and keeps the dynamic ranges on the detail sheet.
+        int totalsRow = table.TotalsRow().RowNumber();
+        string numbers = DataColumn("A"), amounts = DataColumn("C"), categories = DataColumn("D");
+        string DataColumn(string column) => $"INDEX('合格发票'!${column}:${column},2):" +
+            $"INDEX('合格发票'!${column}:${column},ROW('合格发票'!$A${totalsRow})-1)";
+
+        var summary = book.AddWorksheet("分类汇总");
+        Headers(summary, ["分类", "发票数量", "总金额（元）"], [28, 16, 20]);
+        summary.Column(3).Style.NumberFormat.Format = "0.00";
+        for (int i = 0; i < choices.Length; i++) summary.Cell(i + 2, 1).Value = choices[i];
+        int pending = choices.Length + 1, total = pending + 1;
+        for (int line = 2; line < pending; line++)
+        {
+            // Direct text equality treats wildcard and comparison characters as literal text.
+            summary.Cell(line, 2).FormulaA1 = $"SUMPRODUCT(({categories}=A{line})*({numbers}<>\"\"))";
+            summary.Cell(line, 3).FormulaA1 = $"ROUND(SUMPRODUCT(({categories}=A{line})*({numbers}<>\"\")*{amounts}),2)";
+        }
+        summary.Cell(total, 1).Value = "总计";
+        summary.Cell(total, 2).FormulaA1 = $"SUMPRODUCT(--({numbers}<>\"\"))";
+        summary.Cell(total, 3).FormulaA1 = $"ROUND(SUMIF({numbers},\"<>\",{amounts}),2)";
+        // Blank and pasted values outside the allowed list also count as pending.
+        summary.Cell(pending, 2).FormulaA1 = $"B{total}-SUM(B2:B{pending - 1})";
+        summary.Cell(pending, 3).FormulaA1 = $"ROUND(C{total}-SUM(C2:C{pending - 1}),2)";
+        summary.Range(total, 1, total, 3).Style.Font.Bold = true;
+        book.DefinedNames.Add("InvoiceCategories", summary.Range(2, 1, pending, 1));
+        var validation = table.DataRange.Column(4).CreateDataValidation();
+        validation.List("=InvoiceCategories", inCellDropdown: true);
+        validation.IgnoreBlanks = true;
+        validation.ShowErrorMessage = true;
+        validation.ErrorTitle = "分类无效";
+        validation.ErrorMessage = "请从当前工作簿的分类列表中选择。";
     }
 
     private static string Reason(InvoiceRow row) =>

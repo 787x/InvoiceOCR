@@ -30,6 +30,7 @@ public partial class MainWindow : Window
     private ComboBox JobPicker => classicActive ? classic!.History : History;
     private TextBox SearchBox => classicActive ? classic!.Search : Search;
     private ComboBox StatusPicker => classicActive ? classic!.Filter : Filter;
+    private ComboBox CategoryPicker => classicActive ? classic!.CategoryFilter : CategoryFilter;
     private DataGrid ResultGrid => classicActive ? classic!.Results : Results;
 
     public MainWindow(string database)
@@ -94,7 +95,8 @@ public partial class MainWindow : Window
         string? tax = Normalize.OptionalTargetTaxIds(TaxBox.Text);
         if (!Path.IsPathFullyQualified(folder)) { Notice("请选择有效文件夹。"); return; }
         if (tax is null) { Notice(Normalize.TargetTaxIdHint); return; }
-        var settings = new JobSettings(tax, IncludeChildren.IsChecked == true, preferences.AutoRename, preferences.OutputDirectory);
+        var settings = new JobSettings(tax, IncludeChildren.IsChecked == true, preferences.AutoRename, preferences.OutputDirectory,
+            preferences.Classification ?? ClassificationSettings.Defaults);
         await RunBatch(null, folder, settings);
     }
 
@@ -217,7 +219,9 @@ public partial class MainWindow : Window
         if (collection is null) return;
         string query = SearchBox?.Text.Trim() ?? "";
         int category = StatusPicker?.SelectedIndex ?? 0;
+        string? consumerCategory = CategoryPicker?.SelectedIndex > 0 ? CategoryPicker.SelectedItem as string : null;
         collection.Filter = item => item is InvoiceRow row &&
+            (consumerCategory is null || row.Category == consumerCategory) &&
             (query.Length == 0 || row.Name.Contains(query, StringComparison.OrdinalIgnoreCase) ||
              row.CurrentPath.Contains(query, StringComparison.OrdinalIgnoreCase) ||
              row.Fields.InvoiceNumber?.Contains(query, StringComparison.OrdinalIgnoreCase) == true ||
@@ -296,7 +300,7 @@ public partial class MainWindow : Window
             Notice("当前文件不可确认。请检查文件状态，多张发票须先分开再重新扫描。");
             return;
         }
-        var dialog = new ReviewDialog(row, pdf) { Owner = this };
+        var dialog = new ReviewDialog(row, pdf, categories: job.Categories) { Owner = this };
         if (dialog.ShowDialog() == true) await SaveReview(job, row.Id, dialog);
     }
 
@@ -311,7 +315,7 @@ public partial class MainWindow : Window
         for (int i = 0; i < pending.Length && !closeRequested; i++)
         {
             if (!rows.TryGetValue(pending[i], out var row) || !WorkspaceView.NeedsReview(row)) continue;
-            var dialog = new ReviewDialog(row, pdf, i + 1, pending.Length) { Owner = this };
+            var dialog = new ReviewDialog(row, pdf, i + 1, pending.Length, job.Categories) { Owner = this };
             if (dialog.ShowDialog() == true)
             {
                 if (!await SaveReview(job, row.Id, dialog)) break;
@@ -328,7 +332,8 @@ public partial class MainWindow : Window
         {
             await WithStore(store =>
             {
-                new Batch(store, new NativeRecognizer(pdf)).CompleteReview(job, rowId, dialog.Reviewed!, dialog.Note, confirmedWholeDocument: dialog.ConfirmedWholeDocument);
+                new Batch(store, new NativeRecognizer(pdf)).CompleteReview(job, rowId, dialog.Reviewed!, dialog.Note,
+                    confirmedWholeDocument: dialog.ConfirmedWholeDocument, categoryChoice: dialog.CategoryChoice);
                 return true;
             });
             await Reload(job.Id);
@@ -336,6 +341,63 @@ public partial class MainWindow : Window
             saved = true;
         });
         return saved;
+    }
+
+    private async void OnClassification(object sender, RoutedEventArgs e)
+    {
+        if (!view.Idle || view.Job is not { } job) return;
+        var row = view.Selected;
+        var dialog = new InvoiceClassificationDialog(job, row) { Owner = this };
+        if (dialog.ShowDialog() != true) return;
+        if (dialog.Action == ClassificationAction.Manual)
+        {
+            if (row is null || dialog.Choice is null) return;
+            await Operation("正在保存分类…", async () =>
+            {
+                await WithStore(store =>
+                {
+                    new ClassificationWorkflow(store, new NativeRecognizer(pdf)).SetManual(job, row.Id, dialog.Choice, row.Hash);
+                    return true;
+                });
+                await Reload(job.Id);
+                view.Status("人工分类已保存。可在 Excel 中重新导出更新。");
+            });
+            return;
+        }
+
+        long? onlyRow = dialog.Action == ClassificationAction.Selected ? row?.Id : null;
+        var settings = dialog.Action == ClassificationAction.ApplyDefaults
+            ? preferences.Classification ?? ClassificationSettings.Defaults : null;
+        using var cancellation = new CancellationTokenSource();
+        batchCancellation = cancellation;
+        IProgress<BatchProgress> displayProgress = new Progress<BatchProgress>(view.Report);
+        var clock = Stopwatch.StartNew();
+        long last = -100;
+        var progress = new ProgressAdapter(update =>
+        {
+            long now = clock.ElapsedMilliseconds;
+            if (update.Processed != update.Total && now - last < 100) return;
+            last = now;
+            displayProgress.Report(update);
+        });
+        await Operation("正在准备重新分类…", async () =>
+        {
+            var outcome = await WithStore(store =>
+            {
+                using var ocr = OpenOcr();
+                try
+                {
+                    return new ClassificationWorkflow(store, new NativeRecognizer(pdf), ocr)
+                        .Reclassify(job, onlyRow, dialog.OverwriteManual, settings, progress, cancellation.Token);
+                }
+                catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { return null; }
+            });
+            await Reload(job.Id);
+            view.Status(outcome is null ? "分类已停止，已完成的修改已保存。"
+                : $"分类处理结束，更新了 {outcome.Updated} 条记录。" +
+                    (outcome.UnverifiedFiles > 0 ? $" {outcome.UnverifiedFiles} 个文件无法核对，请重新扫描。" : ""));
+        }, canPause: true);
+        batchCancellation = null;
     }
 
     private async void OnExport(object sender, RoutedEventArgs e)
@@ -431,6 +493,8 @@ public partial class MainWindow : Window
 
     private async Task Reload(long? id, bool useLatest = false, bool loadSettings = false)
     {
+        long? previousJob = view.Job?.Id;
+        string? selectedCategory = CategoryPicker.SelectedIndex > 0 ? CategoryPicker.SelectedItem as string : null;
         var saved = await WithStore(store =>
         {
             var jobs = store.Jobs();
@@ -444,6 +508,7 @@ public partial class MainWindow : Window
             JobPicker.ItemsSource = saved.jobs;
             JobPicker.SelectedItem = saved.job;
             view.Load(saved.job, saved.rows);
+            RefreshCategoryChoices(saved.job, saved.job?.Id == previousJob ? selectedCategory : null);
             OnFilter(this, new RoutedEventArgs());
             ResultGrid.SelectedItem = saved.rows.FirstOrDefault(r => r.Id == selected) ?? ResultGrid.Items.OfType<InvoiceRow>().FirstOrDefault();
             if (loadSettings)
@@ -463,6 +528,7 @@ public partial class MainWindow : Window
         string folder = FolderBox.Text, tax = TaxBox.Text, query = SearchBox.Text;
         bool? recursive = IncludeChildren.IsChecked;
         int filter = StatusPicker.SelectedIndex;
+        string? selectedCategory = CategoryPicker.SelectedIndex > 0 ? CategoryPicker.SelectedItem as string : null;
         var jobs = JobPicker.ItemsSource;
         var selected = view.Selected;
         previewCancellation?.Cancel();
@@ -478,6 +544,7 @@ public partial class MainWindow : Window
             classic.Revalidate.Click += OnTax;
             classic.TaxId.TextChanged += OnTaxInputChanged;
             classic.Review.Click += OnReview;
+            classic.Classification.Click += OnClassification;
             classic.ReviewQueue.Click += OnReviewPending;
             classic.RetryOcr.Click += OnRetryOcr;
             classic.Export.Click += OnExport;
@@ -486,6 +553,7 @@ public partial class MainWindow : Window
             classic.History.SelectionChanged += OnHistory;
             classic.Search.TextChanged += OnFilter;
             classic.Filter.SelectionChanged += OnFilter;
+            classic.CategoryFilter.SelectionChanged += OnFilter;
             classic.Results.SelectionChanged += async (_, _) =>
             {
                 if (!classicActive) return;
@@ -509,11 +577,19 @@ public partial class MainWindow : Window
         IncludeChildren.IsChecked = recursive;
         SearchBox.Text = query;
         StatusPicker.SelectedIndex = Math.Max(filter, 0);
+        RefreshCategoryChoices(view.Job, selectedCategory);
         JobPicker.ItemsSource = jobs;
         JobPicker.SelectedItem = view.Job;
         ResultGrid.SelectedItem = selected;
         if (useClassic && selected is not null) _ = Preview(selected, 0);
         else view.ShowPage(null, "选择文件以查看预览", 0, 0);
+    }
+
+    private void RefreshCategoryChoices(Job? job, string? selected)
+    {
+        string[] categories = job?.Categories.Choices.ToArray() ?? [];
+        CategoryPicker.ItemsSource = new[] { "全部分类" }.Concat(categories).ToArray();
+        CategoryPicker.SelectedIndex = selected is null ? 0 : Array.IndexOf(categories, selected) + 1;
     }
 
     private void RefreshTaxChoices()

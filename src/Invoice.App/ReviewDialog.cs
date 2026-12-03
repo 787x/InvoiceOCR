@@ -22,6 +22,7 @@ internal sealed class ReviewDialog : FormDialog
     public string Note { get; private set; } = "";
     public bool ConfirmedWholeDocument { get; private set; }
     public bool Skipped { get; private set; }
+    public string? CategoryChoice { get; private set; }
 
     private record ReviewField(string Key, string Label, Func<Fields, string?> Format, bool Required = false);
     private record Choice(string? Value, string? Raw);
@@ -40,7 +41,8 @@ internal sealed class ReviewDialog : FormDialog
         new("UpperTotal", "价税合计大写", f => f.UpperTotal)
     ];
 
-    public ReviewDialog(InvoiceRow row, IPdfPageRenderer pdf, int position = 0, int count = 0) : base("人工复核", 1210, 800)
+    public ReviewDialog(InvoiceRow row, IPdfPageRenderer pdf, int position = 0, int count = 0,
+        ClassificationSettings? categories = null) : base("人工复核", 1210, 800)
     {
         Width = Math.Min(Width, SystemParameters.WorkArea.Width);
         Height = Math.Min(Height, SystemParameters.WorkArea.Height);
@@ -163,6 +165,14 @@ internal sealed class ReviewDialog : FormDialog
         }
         if (optional.Children.Count > 0)
             Form.Children.Add(new Expander { Header = "其他发票字段", Content = optional });
+        var category = new ComboBox
+        {
+            ItemsSource = (categories ?? ClassificationSettings.Legacy).Choices.ToArray(),
+            SelectedItem = row.Category, Margin = new Thickness(0, 0, 0, 8)
+        };
+        AutomationName(category, "消费分类");
+        Form.Children.Add(new TextBlock { Text = "消费分类 · " + row.CategoryDetail, TextWrapping = TextWrapping.Wrap });
+        Form.Children.Add(category);
         var note = Field("复核说明", "");
         var save = new Button { Content = "保存并重新校验", IsDefault = true, Style = (Style)FindResource("Primary") };
         save.Click += (_, _) =>
@@ -198,6 +208,7 @@ internal sealed class ReviewDialog : FormDialog
                     UpperTotal = BlankToNull(Normalize.Compact(Input("UpperTotal")))
                 };
                 Note = note.Text.Trim();
+                if (category.SelectedItem is string selected && selected != row.Category) CategoryChoice = selected;
                 ConfirmedWholeDocument = true;
                 DialogResult = true;
             }

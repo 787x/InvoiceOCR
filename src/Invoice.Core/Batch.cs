@@ -9,6 +9,7 @@ public sealed class Batch(Store store, IInvoiceRecognizer recognizer, ILocalInvo
 {
     private static readonly HashSet<string> Extensions = new(StringComparer.OrdinalIgnoreCase)
         { ".pdf", ".jpg", ".jpeg", ".png", ".tif", ".tiff", ".webp" };
+    private readonly ClassificationWorkflow classification = new(store, recognizer, ocr as IInvoiceCategoryModel);
     public const long MaxFileBytes = 128 * 1024 * 1024;
 
     public BatchResult Run(Job job, IProgress<BatchProgress>? progress, CancellationToken token, long? forceOcrRow = null)
@@ -48,8 +49,8 @@ public sealed class Batch(Store store, IInvoiceRecognizer recognizer, ILocalInvo
                     progress?.Report(new(++processed, paths.Count, row.Name));
                     continue;
                 }
-                var processedRow = Process(row, row.Id == forceOcrRow, () =>
-                    progress?.Report(new(processed, paths.Count, $"本地 OCR 识别中 · {row.Name}")), token);
+                var processedRow = Process(job, row, row.Id == forceOcrRow, message =>
+                    progress?.Report(new(processed, paths.Count, $"{message} · {row.Name}")), token);
                 store.SaveRow(processedRow with { ReadAt = DateTimeOffset.Now });
                 progress?.Report(new(++processed, paths.Count, row.Name));
             }
@@ -119,7 +120,7 @@ public sealed class Batch(Store store, IInvoiceRecognizer recognizer, ILocalInvo
         }
     }
 
-    private InvoiceRow Process(InvoiceRow row, bool force, Action onOcr, CancellationToken token)
+    private InvoiceRow Process(Job job, InvoiceRow row, bool force, Action<string> report, CancellationToken token)
     {
         try
         {
@@ -158,7 +159,7 @@ public sealed class Batch(Store store, IInvoiceRecognizer recognizer, ILocalInvo
                             ? row.Automatic : store.Cache(hash, local) is { CanReuseLocalCache: true } stored ? stored : null;
                     if (cached is null)
                     {
-                        onOcr();
+                        report("本地 OCR 识别中");
                         result = ocr.Recognize(bytes, pdf, pdf ? native : null, local ?? unavailable, token);
                     }
                     else result = cached;
@@ -182,7 +183,13 @@ public sealed class Batch(Store store, IInvoiceRecognizer recognizer, ILocalInvo
             else if (previousConflict is not null && !native.IsDefiniteMultiple)
                 result = RetainConflictEvidence(previousConflict, forced, RecognitionState.NeedsOcr, ["本轮未运行 OCR。"]);
             var review = same ? row.Review : row.Automatic is null ? null : store.ReviewFor(row.Id, hash);
-            return row with { Hash = hash, Automatic = result, Review = review, Validation = ValidationState.Pending };
+            var recognized = row with
+            {
+                Hash = hash, Automatic = result, Review = review, Validation = ValidationState.Pending,
+                Classification = same ? row.Classification : null
+            };
+            return classification.DuringScan(job, recognized, same ? row.Automatic : null, bytes, pdf,
+                () => report("Xiaomi-OCR 分类中"), token);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -274,7 +281,7 @@ public sealed class Batch(Store store, IInvoiceRecognizer recognizer, ILocalInvo
         return updated;
     }
 
-    public void CompleteReview(Job job, long id, Fields fields, string note, bool confirmedWholeDocument = false)
+    public void CompleteReview(Job job, long id, Fields fields, string note, bool confirmedWholeDocument = false, string? categoryChoice = null)
     {
         job = store.GetJob(job.Id);
         var row = store.GetRow(id);
@@ -302,6 +309,8 @@ public sealed class Batch(Store store, IInvoiceRecognizer recognizer, ILocalInvo
             store.SaveReview(id, correction);
             store.InvalidateExport(job.Id);
             store.SaveRow(store.GetRow(id) with { Review = correction });
+            if (categoryChoice is not null)
+                new ClassificationWorkflow(store, recognizer).SetManual(job, id, categoryChoice, row.Hash);
             Validate(job);
         });
     }

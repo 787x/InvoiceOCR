@@ -36,7 +36,7 @@ public sealed class RealOcrTests(ITestOutputHelper output)
         folder.Write("02.pdf", ScannedPdf(raster));
         using var store = new Store(folder.Database);
         var batch = new Batch(store, new NativeRecognizer(pdf), ocr);
-        var job = store.AddJob(folder.Files, new(PdfFixture.Buyer, false, false, ""));
+        var job = store.AddJob(folder.Files, new(PdfFixture.Buyer, false, false, "", ClassificationSettings.Defaults with { Enabled = false }));
         job = batch.Run(job, null, default).Job;
         var rows = store.Rows(job.Id);
         foreach (var row in rows)
@@ -58,7 +58,7 @@ public sealed class RealOcrTests(ITestOutputHelper output)
         using (var book = new XLWorkbook(workbook))
         {
             var sheet = book.Worksheet("合格发票");
-            Assert.Single(sheet.RowsUsed().Skip(1));
+            Assert.Single(sheet.Table("QualifiedInvoices").DataRange.RowsUsed());
             Assert.Equal(XLDataType.Text, sheet.Cell("A2").DataType);
             Assert.Equal(ExpectedNumber, sheet.Cell("A2").GetString());
             Assert.Equal(XLDataType.DateTime, sheet.Cell("B2").DataType);
@@ -142,6 +142,47 @@ public sealed class RealOcrTests(ITestOutputHelper output)
             encoder.Save(bytes);
             return bytes.ToArray();
         }
+    }
+
+    [InstalledOcrFact]
+    [Trait("Category", "RealClassification")]
+    public void XiaomiClassifiesInvoiceImagesWithTheInstalledGrammar()
+    {
+        var settings = InstalledSettings(Environment.GetEnvironmentVariable("INVOICE_DESK_OCR_TEST_CONFIG")!);
+        var pdf = new Pdfium();
+        var reader = new OcrImageReader(pdf, settings.Rotate);
+        using var ocr = new LocalInvoiceOcr(settings, reader, Path.Combine(InstallDirectory, "Ocr", "paddle_worker.py"));
+        using var folder = new TestFolder();
+        using var store = new Store(folder.Database);
+        var config = ClassificationSettings.Defaults with { Mode = ClassificationMode.XiaomiOnly };
+        var custom = config with { Categories = [new("会议\"*?\n物资", "专用于会议的茶歇，提供饮料和小食", ""), new("客房费用", "酒店客房及住宿")] };
+        var samples = new (string Name, string[] Items, string? Expected, ClassificationSettings Config)[]
+        {
+            ("餐饮原生 PDF", ["*餐饮服务*工作餐"], "餐饮", config),
+            ("住宿扫描 PDF", ["*住宿服务*客房费"], "住宿", config),
+            ("交通 PNG", ["*运输服务*出租车客运"], "交通", config),
+            ("自定义", ["*餐饮服务*会议茶歇"], "会议\"*?\n物资", custom),
+            ("证据不足", [], null, config)
+        };
+        var results = new List<(string? Expected, string Actual)>();
+        foreach (var sample in samples)
+        {
+            var original = PdfFixture.Invoice(number: 991 + results.Count, reversed: false, upperAmount: "陆拾捌元玖角整",
+                items: sample.Items, buyerName: "采购方餐饮酒店有限公司");
+            int index = results.Count;
+            var path = Path.Combine(folder.Files, $"batch-{index}");
+            Directory.CreateDirectory(path);
+            var file = index == 2 ? reader.Read(original, true, settings.MaxEdge, default).Png
+                : index == 1 ? ScannedPdf(pdf.Render(original, 0, settings.MaxEdge)) : original;
+            File.WriteAllBytes(Path.Combine(path, index == 2 ? "样本.png" : "样本.pdf"), file);
+            var job = store.AddJob(path, new("", false, false, "", sample.Config));
+            job = new Batch(store, new NativeRecognizer(pdf), ocr).Run(job, null, default).Job;
+            var row = Assert.Single(store.Rows(job.Id));
+            results.Add((sample.Expected, row.Category));
+            output.WriteLine($"CATEGORY {sample.Name} expected={sample.Expected ?? "待分类"} actual={row.CategoryDetail}");
+            output.WriteLine($"CATEGORY-CUDA {JsonSerializer.Serialize(row.CurrentClassification)}");
+        }
+        Assert.All(results, result => Assert.Equal(result.Expected ?? ClassificationSettings.Pending, result.Actual));
     }
 
     private static void AssertNormal(Recognition result, string taxId)

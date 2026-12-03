@@ -37,6 +37,28 @@ Xiaomi 模型使用 Qwen3.5 多模态 GGUF、匹配的视觉投影器和 llama.c
 
 [llama.cpp b10568](https://github.com/ggml-org/llama.cpp/releases/tag/b10568) · [Xiaomi-OCR-0](https://github.com/xiaomi-research/Xiaomi-OCR-0) · [prithivMLmods 权重](https://huggingface.co/prithivMLmods/Xiaomi-OCR-0-GGUF/tree/7bbfa072e0f3d70ac722e26fbccef5b9f64b7121) · [xzl01 F16 投影器](https://github.com/xzl01/Xiaomi-OCR-0-GGUF/releases/tag/v1.0.0) · [richardyoung 量化](https://huggingface.co/richardyoung/Xiaomi-OCR-0-GGUF/tree/a0cb6d2813d1bf778f06d22bb7a78e35bc4287b8) · [PaddleOCR 文档](https://www.paddleocr.ai/latest/en/version3.x/algorithm/PP-OCRv6/PP-OCRv6.html)
 
+## 消费分类
+
+规则只读取能定位到商品或服务栏的文字。可靠原生 PDF 使用 PDFium 字形的相对位置划分购销方、项目表头和合计区域。扫描 PDF 和图片使用已取得的 PP-OCRv6 文字框。只有可用项目都唯一匹配同一个类别时，规则才给出结果。宽泛词、复杂表格、多个类别或不完整的项目会进入模型判断，销售方仅供辅助。已有项目文字时，还可用于核对模型引用。
+
+Xiaomi 分类使用本地单页图像和有限的项目摘录。它复用 KIE 的 llama-server、设备设置、超时、取消和显存保护，以独立请求送入候选名称和说明。分类响应最多生成 256 token，沿用既有上下文和图像参数。候选过长时设置界面提示缩减配置，较小的高级上下文如果无法容纳图像和提示则该票转为待分类。未验证纯文本替代图像的效果。对于规则命中的原生 PDF，无需启动任一 OCR 进程。
+
+分类请求以动态 JSON Schema 约束当前类别和 null。固定的 b10568 版本将 enum（含 null）及 anyOf 转成语法约束，C# 另外检查结束状态、字段、类型、类别和引用。SQLite 单独保存分类缓存，以文件哈希、任务配置、算法及提取证据区分。模型缓存再纳入模型、视觉投影器、运行组件、分类提示词及推理配置的指纹。失败可重试。分类设置的变化可直接应用到历史任务，原有关键字段和 OCR 缓存可继续使用。 [固定版本的 Schema 转换实现](https://github.com/ggml-org/llama.cpp/blob/873e5d8e39feb34a376e0efd01bf3f665dfffeb5/common/json-schema-to-grammar.cpp)
+
+在已配置现有实模验收环境的 Windows 机器上可执行 `dotnet test InvoiceDesk.slnx --filter 'Category=RealClassification' --logger 'console;verbosity=detailed'`。该测试用合成发票覆盖原生 PDF、扫描 PDF、PNG、自定义类别和证据不足，并打印分类结果、耗时和 llama.cpp 记录的 CUDA 缓冲区。整卡峰值需要独立采样，日志缓冲区只反映部分显存使用。
+
+2026-12-03 在 RTX 5070 Laptop（驱动 616.92）上以默认 Q4_K_M、F16 投影器、CUDA 卸载 20 层、CPU 投影和 4096 上下文完成实模分类测试。
+
+| 合成样本 | 结果 | 分类请求耗时 |
+| --- | --- | ---: |
+| 餐饮原生 PDF | 餐饮 | 12.18 秒 |
+| 住宿扫描 PDF | 住宿 | 10.61 秒 |
+| 交通 PNG | 交通 | 10.76 秒 |
+| 会议茶歇原生 PDF | 命中含引号、通配符和换行的自定义名称 | 11.92 秒 |
+| 项目空白的原生 PDF | 待分类，拒绝仅凭销售方得出的分类 | 10.80 秒 |
+
+整组复用同一 llama-server 进程，整卡采样峰值为 778 MiB，llama.cpp 记录的缓冲区约 517 MiB。首个请求包含启动开销，表中时间为分类请求自身。此次使用合成票进行功能验证，未在 MX150 上复测分类峰值。原有双 OCR 实模测试在本机出现价税合计分歧，使用同一配置在未改动的 main 上复现，均进入复核。
+
 ## MX150 和显存
 
 目标为 Pascal Compute Capability 6.1。Windows 驱动应选同时支持实际 MX150 和 CUDA 12.4 的版本。建议使用支持该 GPU 的 551.78 或更高版本作为起点。预编译 DLL 可先用 `cuobjdump --list-elf ggml-cuda.dll` 和 `cuobjdump --list-ptx ggml-cuda.dll` 检查 `sm_61`。若没有可用的核函数，使用 CUDA 12.4 Update 1 和 VS 2022 v143 14.39（MSVC 19.39）的 x64 开发者终端构建。 [NVIDIA CUDA 12.4 Update 1 驱动要求](https://docs.nvidia.com/cuda/archive/12.4.1/cuda-toolkit-release-notes/) · [CUDA 12.4 Windows 编译器支持](https://docs.nvidia.com/cuda/archive/12.4.1/cuda-installation-guide-microsoft-windows/)

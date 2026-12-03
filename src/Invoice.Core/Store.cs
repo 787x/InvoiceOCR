@@ -20,7 +20,7 @@ public sealed class Store : IDisposable
         Execute("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;");
         using var version = Command("PRAGMA user_version;");
         var schema = (long)version.ExecuteScalar()!;
-        if (schema > 1) throw new InvalidOperationException("本地数据库来自较新的软件版本。");
+        if (schema > 2) throw new InvalidOperationException("本地数据库来自较新的软件版本。");
         if (schema == 0)
         {
             Atomic(() => Execute("""
@@ -39,6 +39,12 @@ public sealed class Store : IDisposable
                 PRAGMA user_version=1;
                 """));
         }
+        if (schema < 2)
+            Atomic(() => Execute("""
+                CREATE TABLE IF NOT EXISTS classification_cache(
+                    hash TEXT NOT NULL, version TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(hash, version));
+                PRAGMA user_version=2;
+                """));
     }
 
     public void Dispose() => db.Dispose();
@@ -54,13 +60,14 @@ public sealed class Store : IDisposable
     public Preferences ReadPreferences() =>
         Query<Preferences>("SELECT data FROM settings WHERE id=1;").SingleOrDefault() ?? new();
     public void SavePreferences(Preferences settings) =>
-        Execute("INSERT OR REPLACE INTO settings(id,data) VALUES(1,$a);", Pack(settings));
+        Execute("INSERT OR REPLACE INTO settings(id,data) VALUES(1,$a);",
+            Pack(settings with { Classification = settings.Classification?.Validate() }));
     public IReadOnlyList<Job> Jobs() => Query<Job>("SELECT data FROM jobs ORDER BY id DESC;");
     public Job GetJob(long id) => Query<Job>("SELECT data FROM jobs WHERE id=$a;", id).Single();
     public Job AddJob(string folder, JobSettings settings)
     {
         var target = Normalize.OptionalTargetTaxIds(settings.BuyerTaxId) ?? throw new ArgumentException(Normalize.TargetTaxIdHint);
-        settings = settings with { BuyerTaxId = target };
+        settings = settings with { BuyerTaxId = target, Classification = (settings.Classification ?? ClassificationSettings.Defaults).Validate() };
         Job job = new(0, folder, settings, DateTimeOffset.Now, false);
         Atomic(() =>
         {
@@ -106,6 +113,11 @@ public sealed class Store : IDisposable
         Query<Recognition>("SELECT data FROM cache WHERE hash=$a AND version=$b;", hash, version).SingleOrDefault();
     public void SaveCache(string hash, Recognition value) =>
         Execute("INSERT OR REPLACE INTO cache(hash,version,data) VALUES($a,$b,$c);", hash, value.Version, Pack(value));
+
+    internal ClassificationResult? CachedClassification(string hash, string version) =>
+        Query<ClassificationResult>("SELECT data FROM classification_cache WHERE hash=$a AND version=$b;", hash, version).SingleOrDefault();
+    internal void CacheClassification(string version, ClassificationResult result) =>
+        Execute("INSERT OR REPLACE INTO classification_cache(hash,version,data) VALUES($a,$b,$c);", result.Hash, version, Pack(result));
 
     public MoveJournal PrepareMove(InvoiceRow row, string target, string identity, bool undo, string? expectedHash = null)
     {
@@ -223,7 +235,7 @@ public sealed class Store : IDisposable
         using var command = Command("SELECT last_insert_rowid();");
         return (long)command.ExecuteScalar()!;
     }
-    private static string Pack<T>(T value) => JsonSerializer.Serialize(value);
+    internal static string Pack<T>(T value) => JsonSerializer.Serialize(value);
     private List<T> Query<T>(string sql, params object[] parameters)
     {
         using var command = Command(sql, parameters);

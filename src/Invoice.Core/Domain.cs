@@ -63,7 +63,8 @@ public record DuplicateEvidence(Fields Fields, ConfirmedFields Confirmed, bool B
 }
 public record Recognition(RecognitionState State, string Source, string Version, Cardinality Cardinality,
     Fields Fields, Evidence[] Evidence, string[] Reasons, ConfirmedFields? Confirmed = null, LocalOcrDetails? Local = null, bool ForcedOcr = false, bool ModelMultipleRisk = false, string? OcrRulesVersion = null, bool StoredConflictOnly = false, DuplicateEvidence? RetainedDuplicateEvidence = null,
-    ConfirmedFields RetainedNativeConflicts = ConfirmedFields.None, bool RetainedDefiniteMultipleRisk = false)
+    ConfirmedFields RetainedNativeConflicts = ConfirmedFields.None, bool RetainedDefiniteMultipleRisk = false,
+    CategoryEvidence? ClassificationEvidence = null)
 {
     [JsonIgnore] public bool IsTrusted => State == RecognitionState.Native ||
         State == RecognitionState.LocalConsensus && Cardinality == Cardinality.Single &&
@@ -90,16 +91,39 @@ public interface IInvoiceRecognizer
     Recognition Recognize(ReadOnlyMemory<byte> document, CancellationToken cancellationToken);
 }
 
-public record JobSettings(string BuyerTaxId, bool Recursive, bool AutoRename, string OutputDirectory);
+public record JobSettings(string BuyerTaxId, bool Recursive, bool AutoRename, string OutputDirectory, ClassificationSettings? Classification = null);
 public record Preferences(string BuyerTaxId = "", bool Recursive = false, bool AutoRename = false,
     bool SoftwareRendering = false, string OutputDirectory = "", bool ClassicLayout = false, LocalOcrSettings? LocalOcr = null,
-    string SavedBuyerTaxIds = "");
+    string SavedBuyerTaxIds = "", ClassificationSettings? Classification = null);
 public record Job(long Id, string Folder, JobSettings Settings, DateTimeOffset Created, bool Finished,
-    string[]? RecoveryDeferredPaths = null);
+    string[]? RecoveryDeferredPaths = null)
+{
+    [JsonIgnore] public ClassificationSettings Categories => Settings.Classification ?? ClassificationSettings.Legacy;
+}
 public record InvoiceRow(long Id, long JobId, string OriginalPath, string CurrentPath, string? Hash,
     Recognition? Automatic, ManualReview? Review, ValidationState Validation, string Message,
-    MoveState Move, ExportState Export, string FileMessage, long? DuplicateContentOf = null, DateTimeOffset? ReadAt = null)
+    MoveState Move, ExportState Export, string FileMessage, long? DuplicateContentOf = null, DateTimeOffset? ReadAt = null,
+    ClassificationResult? Classification = null)
 {
+    [JsonIgnore] public ClassificationResult? CurrentClassification => HasCurrentSource && Classification?.Hash == Hash ? Classification : null;
+    [JsonIgnore] public string Category => CurrentClassification is { NeedsSelection: false, Category: { } name }
+        ? name : ClassificationSettings.Pending;
+    [JsonIgnore] public string CategoryDetail
+    {
+        get
+        {
+            var value = CurrentClassification;
+            string source = value?.Source switch
+            {
+                ClassificationSource.Rule => "规则",
+                ClassificationSource.Xiaomi => "Xiaomi-OCR",
+                ClassificationSource.Manual => "人工",
+                _ => "未分类"
+            };
+            return string.Join(" · ", new[] { Category, source, value?.Evidence, value?.Failure }
+                .Where(text => !string.IsNullOrWhiteSpace(text)));
+        }
+    }
     [JsonIgnore] public bool HasUnresolvedMultipleRisk => Automatic is { } automatic &&
         (automatic.IsDefiniteMultiple || automatic.HasModelMultipleRisk &&
             (Review is null || Review.ContentHash != Hash || Review.ResolvedMultipleRiskVersion != automatic.Version));

@@ -90,6 +90,8 @@
                                      AutomationProperties.Name="搜索文件名、号码或税号"/>
                             <ComboBox x:Name="Filter" Width="166" Margin="0,0,11,5" SelectionChanged="OnFilter"
                                       AutomationProperties.Name="处理状态筛选"/>
+                            <ComboBox x:Name="CategoryFilter" Width="147" Margin="0,0,11,5" SelectionChanged="OnFilter"
+                                      AutomationProperties.Name="消费分类筛选"/>
                             <CheckBox Content="显示号码、税号、来源和 Excel 状态" VerticalAlignment="Center"
                                       Checked="OnColumns" Unchecked="OnColumns"/>
                         </WrapPanel>
@@ -104,6 +106,7 @@
                         <DataGridTextColumn x:Name="NumberColumn" Header="发票号码" Binding="{Binding Fields.InvoiceNumber}" ElementStyle="{StaticResource TableText}" Width="213" Visibility="Collapsed"/>
                         <DataGridTextColumn Header="开票日期" Binding="{Binding Fields.InvoiceDate, StringFormat=yyyy-MM-dd}" ElementStyle="{StaticResource TableText}" Width="121"/>
                         <DataGridTextColumn Header="价税合计" Binding="{Binding Fields.TotalAmount, StringFormat=0.00}" ElementStyle="{StaticResource TableText}" Width="110"/>
+                        <DataGridTextColumn Header="分类" Binding="{Binding Category}" ElementStyle="{StaticResource TableText}" Width="107"/>
                         <DataGridTextColumn x:Name="TaxColumn" Header="购买方税号" Binding="{Binding Fields.BuyerTaxId}" ElementStyle="{StaticResource TableText}" Width="198" Visibility="Collapsed"/>
                         <DataGridTextColumn x:Name="SourceColumn" Header="识别来源" Binding="{Binding Source}" ElementStyle="{StaticResource TableText}" Width="145" Visibility="Collapsed"/>
                         <DataGridTextColumn Header="整理结果" Binding="{Binding Status}" ElementStyle="{StaticResource TableText}" Width="174"/>
@@ -116,6 +119,7 @@
                     <Button Content="查看原件和详情" Click="OnViewInvoice" IsEnabled="{Binding HasSelection}"/>
                     <Button Content="重跑本地 OCR" Click="OnRetryOcr" IsEnabled="{Binding HasSelection}"/>
                     <Button Content="人工复核…" Click="OnReview" IsEnabled="{Binding HasSelection}"/>
+                    <Button Content="发票分类…" Click="OnClassification"/>
                     <Button Style="{StaticResource Primary}" Content="导出 Excel…" Click="OnExport" IsEnabled="{Binding Finished}"/>
                     <Button Content="按金额改名…" Click="OnRename" IsEnabled="{Binding Finished}"/>
                 </WrapPanel>
