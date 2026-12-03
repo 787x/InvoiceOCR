@@ -319,6 +319,28 @@ public static partial class OcrFields
             issue.Contains("发票类型", StringComparison.Ordinal) || issue.Contains("价税合计", StringComparison.Ordinal));
     }
 
+    internal static string? ConfirmedNativeIdentity(Recognition? native) =>
+        native is { Cardinality: Cardinality.Single } && native.HasConfirmed(ConfirmedFields.Identity)
+            ? InvoiceRules.Identity(native.Fields) : null;
+
+    internal static bool HasCompetingIdentity(LocalOcrDetails local, string nativeIdentity) =>
+        local.Xiaomi is { Cardinality: Cardinality.Single, Failed: false } xiaomi &&
+        local.Paddle is { Cardinality: Cardinality.Single, Failed: false } paddle &&
+        xiaomi.Fields.Type is { } type && type == paddle.Fields.Type &&
+        InvoiceRules.Identity(xiaomi.Fields) is { } competing &&
+        competing != nativeIdentity && competing == InvoiceRules.Identity(paddle.Fields);
+
+    internal static bool HasCompetingAmount(LocalOcrDetails local, Recognition native, string nativeIdentity) =>
+        native.HasConfirmed(ConfirmedFields.Amount) && native.Fields.TotalAmount is decimal nativeAmount &&
+        AgreedDuplicateAmount(local) is { } observed && observed.Identity == nativeIdentity && observed.Amount != nativeAmount;
+
+    internal static (string Identity, decimal Amount)? DuplicateAmountWithoutNativeAmount(
+        LocalOcrDetails local, string? nativeIdentity) =>
+        AgreedDuplicateAmount(local) is { } agreed &&
+        (nativeIdentity is null ||
+            agreed.Identity == nativeIdentity && local.Native?.HasConfirmed(ConfirmedFields.Amount) != true)
+            ? agreed : null;
+
     public static Recognition Compare(string version, OcrPage page, Recognition? native, OcrReading xiaomi, OcrReading paddle)
     {
         var a = xiaomi.Fields;

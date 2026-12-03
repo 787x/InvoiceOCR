@@ -257,6 +257,147 @@ public sealed class OcrOutputSafetyTests
         Assert.Equal(blocks ? 0 : 1, new Renaming(store).Plan(job).Count);
     }
 
+    [Theory]
+    [InlineData(RecognitionState.OcrFailed)]
+    [InlineData(RecognitionState.OcrUnavailable)]
+    [InlineData(RecognitionState.NeedsOcr)]
+    [InlineData(RecognitionState.Error)]
+    [InlineData(null)]
+    public void CurrentImageConflictSurvivesAnUnsuccessfulReread(RecognitionState? failure)
+    {
+        using var folder = new TestFolder();
+        using var store = new Store(folder.Database);
+        folder.Write("01-native.pdf", PdfFixture.Invoice(total: "100.00", net: "90.00", tax: "10.00"));
+        var image = folder.Write("02-image.png", [1, 2, 3]);
+        var native = new NativeRecognizer(new Pdfium());
+        var prior = Expected with { TotalAmount = 200m };
+        var initial = new TestOcr(prior) { OtherReading = Reading(prior with { InvoiceDate = new(2026, 12, 2) }) };
+        var batch = new Batch(store, native, initial);
+        var job = batch.Run(store.AddJob(folder.Files, new("", false, false, "")), null, default).Job;
+        var rows = store.Rows(job.Id);
+        var id = rows[1].Id;
+        Assert.All(rows, row => Assert.Equal(ValidationState.Conflict, row.Validation));
+        Assert.Equal(RecognitionState.LocalDisputed, rows[1].Automatic!.State);
+        Assert.Equal(LocalInvoiceOcr.RulesVersion, rows[1].Automatic!.OcrRulesVersion);
+        Assert.False(rows[1].Automatic!.StoredConflictOnly);
+
+        var failing = failure is null ? null : new TestOcr(prior) { FailureState = failure };
+        var retry = new Batch(store, native, failing);
+        job = retry.Run(job, null, default, forceOcrRow: id).Job;
+        if (failing is not null) Assert.Equal(1, failing.Calls);
+        rows = store.Rows(job.Id);
+        Assert.All(rows, row => Assert.Equal(ValidationState.Conflict, row.Validation));
+        Assert.Null(rows[1].Fields.TotalAmount);
+        Assert.False(rows[1].HasConfirmed(ConfirmedFields.Identity | ConfirmedFields.Amount));
+        Assert.Equal(200m, rows[1].Automatic!.Local!.Paddle!.Fields.TotalAmount);
+        Assert.Contains(failure is null ? "本轮未运行 OCR" : "本轮模拟故障", rows[1].Message, StringComparison.Ordinal);
+        retry.CheckCurrent(job);
+        var rename = new Renaming(store);
+        Assert.Empty(rename.Plan(job));
+        string path = Path.Combine(folder.Root, "blocked.xlsx");
+        new ExcelExport(store).Save(job, path, () => retry.CheckCurrent(job));
+        using (var book = new XLWorkbook(path)) Assert.Single(book.Worksheet("合格发票").RowsUsed());
+
+        if (failure == RecognitionState.OcrFailed)
+        {
+            // A normal recovery can also retry a failed attempt; it does not need another forced read.
+            var working = new TestOcr(Expected) { Profile = "working-runtime" };
+            var resumed = new Batch(store, native, working);
+            job = resumed.Run(job, null, default).Job;
+            Assert.Equal(1, working.Calls);
+            Assert.Equal(ValidationState.Qualified, store.Rows(job.Id)[0].Validation);
+            Assert.Equal(ValidationState.DuplicateInvoice, store.GetRow(id).Validation);
+        }
+        else if (failure == RecognitionState.OcrUnavailable)
+        {
+            retry.CompleteReview(job, id, Expected, "已核对原件");
+            Assert.Equal(ValidationState.Qualified, store.Rows(job.Id)[0].Validation);
+            Assert.Equal(ValidationState.DuplicateInvoice, store.GetRow(id).Validation);
+        }
+        else
+        {
+            File.WriteAllBytes(image, [4, 5, 6]);
+            Assert.Throws<InvalidOperationException>(() => retry.CheckCurrent(job));
+            job = retry.Run(job, null, default).Job;
+            Assert.Equal(ValidationState.Qualified, store.Rows(job.Id)[0].Validation);
+            Assert.False(store.GetRow(id).Automatic!.StoredConflictOnly);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void PriorLocalConsensusContinuesToProtectDuplicateAmountDuringOutage(bool pdf)
+    {
+        using var folder = new TestFolder();
+        using var store = new Store(folder.Database);
+        folder.Write("01-native.pdf", PdfFixture.Invoice(total: "100.00", net: "90.00", tax: "10.00"));
+        if (pdf) folder.Write("02-scan.pdf", PdfFixture.Invoice(total: "??", net: "190.00", tax: "10.00"));
+        else folder.Write("02-image.png", [1, 2, 3]);
+        var native = new NativeRecognizer(new Pdfium());
+        var prior = Expected with { TotalAmount = 200m };
+        var batch = new Batch(store, native, new TestOcr(prior));
+        var job = batch.Run(store.AddJob(folder.Files, new("", false, false, "")), null, default).Job;
+        var rows = store.Rows(job.Id);
+        Assert.Equal(RecognitionState.LocalConsensus, rows[1].Automatic!.State);
+        Assert.All(rows, item => Assert.Equal(ValidationState.Conflict, item.Validation));
+
+        var failure = new TestOcr(prior) { FailureState = RecognitionState.OcrUnavailable };
+        var retry = new Batch(store, native, failure);
+        job = retry.Run(job, null, default, forceOcrRow: rows[1].Id).Job;
+        Assert.All(store.Rows(job.Id), item => Assert.Equal(ValidationState.Conflict, item.Validation));
+        Assert.False(store.GetRow(rows[1].Id).Automatic!.IsTrusted);
+        retry.CheckCurrent(job);
+    }
+
+    [Fact]
+    public void NativeAndOcrAmountConflictSurvivesRuntimeFailure()
+    {
+        using var folder = new TestFolder();
+        using var store = new Store(folder.Database);
+        WritePair(folder, identityConflict: true);
+        var native = new NativeRecognizer(new Pdfium());
+        var agreeing = Expected with { TotalAmount = 200m };
+        var batch = new Batch(store, native, new TestOcr(agreeing));
+        var job = batch.Run(store.AddJob(folder.Files, new("", false, false, "")), null, default).Job;
+        var id = store.Rows(job.Id)[1].Id;
+        Assert.All(store.Rows(job.Id), row => Assert.Equal(ValidationState.Conflict, row.Validation));
+        var failing = new TestOcr(agreeing) { FailureState = RecognitionState.OcrFailed };
+        var retry = new Batch(store, native, failing);
+        job = retry.Run(job, null, default, forceOcrRow: id).Job;
+        Assert.Equal(1, failing.Calls);
+        Assert.All(store.Rows(job.Id), row => Assert.Equal(ValidationState.Conflict, row.Validation));
+        var disputed = store.GetRow(id);
+        Assert.Equal(100m, disputed.Automatic!.Local!.Native!.Fields.TotalAmount);
+        Assert.Equal(200m, disputed.Automatic.Local.Paddle!.Fields.TotalAmount);
+        Assert.Null(disputed.Fields.TotalAmount);
+        Assert.False(disputed.HasConfirmed(ConfirmedFields.Amount));
+    }
+
+    [Fact]
+    public void ModelMultipleRiskSurvivesFailedRereadOfUnchangedImage()
+    {
+        using var folder = new TestFolder();
+        using var store = new Store(folder.Database);
+        folder.Write("image.png", [1]);
+        var native = new NativeRecognizer(new Pdfium());
+        var engine = new TestOcr(Expected) { OtherReading = Reading(Expected) with { Cardinality = Cardinality.Multiple } };
+        var batch = new Batch(store, native, engine);
+        var job = batch.Run(store.AddJob(folder.Files, new("", false, false, "")), null, default).Job;
+        var id = Assert.Single(store.Rows(job.Id)).Id;
+        Assert.True(store.GetRow(id).HasUnresolvedMultipleRisk);
+        var failure = new TestOcr(Expected) { FailureState = RecognitionState.OcrFailed };
+        var retry = new Batch(store, native, failure);
+        job = retry.Run(job, null, default, forceOcrRow: id).Job;
+        Assert.Equal(1, failure.Calls);
+        var disputed = store.GetRow(id);
+        Assert.True(disputed.HasUnresolvedMultipleRisk);
+        Assert.Equal(Cardinality.Multiple, disputed.Automatic!.Local!.Paddle!.Cardinality);
+        Assert.Throws<InvalidOperationException>(() => retry.CompleteReview(job, id, Expected, ""));
+        retry.CompleteReview(job, id, Expected, "已核对整个原件", confirmedWholeDocument: true);
+        Assert.True(store.GetRow(id).IsQualified);
+    }
+
     private static (string A, string B) WritePair(TestFolder folder, bool identityConflict) =>
         (folder.Write("01-native.pdf", PdfFixture.Invoice(total: "100.00", net: "90.00", tax: "10.00")),
          folder.Write("02-disputed.pdf", identityConflict
@@ -271,11 +412,18 @@ public sealed class OcrOutputSafetyTests
         public int Calls { get; private set; }
         public bool Fails { get; init; }
         public OcrReading? OtherReading { get; init; }
+        public RecognitionState? FailureState { get; init; }
         public string Profile { get; set; } = "test-runtime";
-        public string Version(CancellationToken token) => Profile;
+        public string? Version(CancellationToken token) =>
+            FailureState is RecognitionState.OcrUnavailable or RecognitionState.NeedsOcr ? null : Profile;
         public Recognition Recognize(byte[] snapshot, bool pdf, Recognition? native, string version, CancellationToken token)
         {
             Calls++;
+            if (FailureState == RecognitionState.Error) throw new IOException("本轮模拟故障");
+            if (FailureState is { } failure)
+                return new(failure, "本地 OCR", version, native?.Cardinality ?? Cardinality.Unknown, native?.Fields ?? new(),
+                    native?.Evidence ?? [], ["本轮模拟故障"], native?.Confirmed ?? ConfirmedFields.None,
+                    new(null, null, null, [], native));
             return OcrFields.Compare(version, Page, native, Reading(fields), OtherReading ?? Reading(fields) with { Failed = Fails });
         }
     }

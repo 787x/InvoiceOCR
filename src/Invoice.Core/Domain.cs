@@ -71,13 +71,28 @@ public record InvoiceRow(long Id, long JobId, string OriginalPath, string Curren
     };
     [JsonIgnore] internal bool HasCurrentSource => !FileOperationPending && Hash is not null &&
         Validation is not (ValidationState.AwaitingScan or ValidationState.Stale);
-    [JsonIgnore] internal bool CanReplayImageConflict => Review is null && !HasUnresolvedMultipleRisk &&
+    [JsonIgnore] internal bool HasOcrConflictEvidence
+    {
+        get
+        {
+            if (Automatic is not { Local: { } local } automatic) return false;
+            if (HasUnresolvedMultipleRisk) return true;
+            if (Review is not null ||
+                automatic.State is not (RecognitionState.LocalDisputed or RecognitionState.LocalConsensus) && !automatic.StoredConflictOnly)
+                return false;
+            var identity = OcrFields.ConfirmedNativeIdentity(local.Native);
+            return OcrFields.DuplicateAmountWithoutNativeAmount(local, identity) is not null ||
+                identity is not null && (OcrFields.HasCompetingIdentity(local, identity) ||
+                    OcrFields.HasCompetingAmount(local, local.Native!, identity));
+        }
+    }
+    [JsonIgnore] internal bool CanReplayImageConflict =>
         Automatic is { State: RecognitionState.LocalDisputed, Local.Native: null } automatic &&
         (automatic.StoredConflictOnly || automatic.OcrRulesVersion != LocalInvoiceOcr.RulesVersion) &&
-        OcrFields.AgreedDuplicateAmount(automatic.Local) is not null;
+        HasOcrConflictEvidence;
     [JsonIgnore] internal bool UsesLocalEvidenceForOutput => HasCurrentSource && Review is null && !HasUnresolvedMultipleRisk &&
         Automatic is { } automatic &&
-        (automatic.State == RecognitionState.LocalConsensus || CanReplayImageConflict ||
+        (automatic.State == RecognitionState.LocalConsensus || HasOcrConflictEvidence ||
             (automatic.Local is not null ||
                 automatic.State is RecognitionState.LocalDisputed or RecognitionState.OcrFailed or RecognitionState.OcrUnavailable) &&
             (automatic.Confirmed.GetValueOrDefault() != ConfirmedFields.None ||
@@ -290,21 +305,14 @@ public static class InvoiceRules
         if (!row.HasCurrentSource || row.HasUnresolvedMultipleRisk || row.Review is not null ||
             row.Automatic is not { IsTrusted: false, Local: { } local } automatic)
             yield break;
-        var agreedAmount = OcrFields.AgreedDuplicateAmount(local);
-        if (automatic.StoredConflictOnly && agreedAmount is { } stored)
+        var nativeIdentity = OcrFields.ConfirmedNativeIdentity(local.Native);
+        if (automatic.StoredConflictOnly && OcrFields.DuplicateAmountWithoutNativeAmount(local, nativeIdentity) is { } stored)
             yield return new(index, stored.Identity, ReplayedAmount: stored.Amount);
-        if (local.Native is not { Cardinality: Cardinality.Single } native ||
-            !native.HasConfirmed(ConfirmedFields.Identity) || Identity(native.Fields) is not { } nativeIdentity)
-            yield break;
+        if (nativeIdentity is null) yield break;
         // A competing OCR identity only raises a group-level warning when both engines support it.
         // It never becomes a second identity under which this file participates in duplicate handling.
-        bool unresolvedIdentity = local.Xiaomi is { Cardinality: Cardinality.Single, Failed: false } xiaomi &&
-            local.Paddle is { Cardinality: Cardinality.Single, Failed: false } paddle &&
-            xiaomi.Fields.Type is { } type && type == paddle.Fields.Type &&
-            Identity(xiaomi.Fields) is { } competing && competing != nativeIdentity && competing == Identity(paddle.Fields);
-        bool unresolvedAmount = agreedAmount is { } observed && observed.Identity == nativeIdentity &&
-            native.HasConfirmed(ConfirmedFields.Amount) && native.Fields.TotalAmount is decimal nativeAmount && observed.Amount != nativeAmount;
-        yield return new(index, nativeIdentity, native, unresolvedIdentity, unresolvedAmount);
+        yield return new(index, nativeIdentity, local.Native,
+            OcrFields.HasCompetingIdentity(local, nativeIdentity), OcrFields.HasCompetingAmount(local, local.Native!, nativeIdentity));
     }
 
     private record DuplicateObservation(int Index, string Identity, Recognition? Native = null,
