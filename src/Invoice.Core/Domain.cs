@@ -24,19 +24,58 @@ public record DuplicateEvidence(Fields Fields, ConfirmedFields Confirmed, bool B
 {
     internal const ConfirmedFields AllFields =
         ConfirmedFields.Identity | ConfirmedFields.Date | ConfirmedFields.Amount | ConfirmedFields.BuyerTaxId;
+    private bool HasBuyerName => BuyerNameTrusted && !string.IsNullOrWhiteSpace(Fields.BuyerName);
+
+    // Keep newer confirmed values. Older values can fill only the same identity's unresolved fields.
+    internal static DuplicateEvidence? Combine(DuplicateEvidence? newer, DuplicateEvidence? older)
+    {
+        if (newer is null) return older;
+        older = older?.UnresolvedBy(newer);
+        if (older is null) return newer;
+        return newer with
+        {
+            Fields = newer.Fields with
+            {
+                InvoiceDate = older.Confirmed.HasFlag(ConfirmedFields.Date) ? older.Fields.InvoiceDate : newer.Fields.InvoiceDate,
+                TotalAmount = older.Confirmed.HasFlag(ConfirmedFields.Amount) ? older.Fields.TotalAmount : newer.Fields.TotalAmount,
+                BuyerTaxId = older.Confirmed.HasFlag(ConfirmedFields.BuyerTaxId) ? older.Fields.BuyerTaxId : newer.Fields.BuyerTaxId,
+                BuyerName = older.HasBuyerName ? older.Fields.BuyerName : newer.Fields.BuyerName
+            },
+            Confirmed = newer.Confirmed | older.Confirmed,
+            BuyerNameTrusted = newer.BuyerNameTrusted || older.BuyerNameTrusted
+        };
+    }
+
+    internal DuplicateEvidence? UnresolvedBy(DuplicateEvidence? current)
+    {
+        if (current is null) return this;
+        if (InvoiceRules.Identity(Fields) != InvoiceRules.Identity(current.Fields)) return null;
+        var verified = current.Confirmed;
+        if (current.Fields.InvoiceDate is null) verified &= ~ConfirmedFields.Date;
+        if (current.Fields.TotalAmount is null) verified &= ~ConfirmedFields.Amount;
+        if (current.Fields.BuyerTaxId is null) verified &= ~ConfirmedFields.BuyerTaxId;
+        var remaining = Confirmed & ~verified & ~ConfirmedFields.Identity;
+        bool keepName = HasBuyerName && !current.HasBuyerName;
+        return remaining != ConfirmedFields.None || keepName
+            ? this with { Confirmed = remaining | ConfirmedFields.Identity, BuyerNameTrusted = keepName }
+            : null;
+    }
 }
 public record Recognition(RecognitionState State, string Source, string Version, Cardinality Cardinality,
-    Fields Fields, Evidence[] Evidence, string[] Reasons, ConfirmedFields? Confirmed = null, LocalOcrDetails? Local = null, bool ForcedOcr = false, bool ModelMultipleRisk = false, string? OcrRulesVersion = null, bool StoredConflictOnly = false, DuplicateEvidence? RetainedDuplicateEvidence = null)
+    Fields Fields, Evidence[] Evidence, string[] Reasons, ConfirmedFields? Confirmed = null, LocalOcrDetails? Local = null, bool ForcedOcr = false, bool ModelMultipleRisk = false, string? OcrRulesVersion = null, bool StoredConflictOnly = false, DuplicateEvidence? RetainedDuplicateEvidence = null,
+    ConfirmedFields RetainedNativeConflicts = ConfirmedFields.None, bool RetainedDefiniteMultipleRisk = false)
 {
     [JsonIgnore] public bool IsTrusted => State == RecognitionState.Native ||
         State == RecognitionState.LocalConsensus && Cardinality == Cardinality.Single &&
         HasConfirmed(ConfirmedFields.Identity | ConfirmedFields.Date | ConfirmedFields.Amount | ConfirmedFields.BuyerTaxId);
     [JsonIgnore] public bool HasModelMultipleRisk => ModelMultipleRisk ||
         Local?.Xiaomi?.Cardinality == Cardinality.Multiple || Local?.Paddle?.Cardinality == Cardinality.Multiple;
-    [JsonIgnore] public bool IsDefiniteMultiple => Local?.Native?.Cardinality == Cardinality.Multiple ||
+    [JsonIgnore] public bool IsDefiniteMultiple => RetainedDefiniteMultipleRisk || Local?.Native?.Cardinality == Cardinality.Multiple ||
         Cardinality == Cardinality.Multiple && !HasModelMultipleRisk;
     [JsonIgnore] internal bool CanReuseLocalCache =>
         OcrRulesVersion == LocalInvoiceOcr.RulesVersion && !StoredConflictOnly &&
+        RetainedDuplicateEvidence is null && RetainedNativeConflicts == ConfirmedFields.None && !RetainedDefiniteMultipleRisk &&
+        !(ModelMultipleRisk && Local?.Xiaomi?.Cardinality != Cardinality.Multiple && Local?.Paddle?.Cardinality != Cardinality.Multiple) &&
         State is RecognitionState.LocalConsensus or RecognitionState.LocalDisputed &&
         Local?.Xiaomi?.Failed != true && Local?.Paddle?.Failed != true && Local?.Xiaomi?.Execution?.Reduced != true;
     public bool HasConfirmed(ConfirmedFields field) => Confirmed?.HasFlag(field) ?? State == RecognitionState.Native;
@@ -84,12 +123,14 @@ public record InvoiceRow(long Id, long JobId, string OriginalPath, string Curren
     {
         get
         {
-            if (Automatic is not { Local: { } local } automatic) return false;
+            if (Automatic is not { } automatic) return false;
             if (HasUnresolvedMultipleRisk) return true;
+            if (automatic.Local is not { } local) return false;
             if (Review is not null ||
                 automatic.State is not (RecognitionState.LocalDisputed or RecognitionState.LocalConsensus) && !automatic.StoredConflictOnly)
                 return false;
-            if (automatic.RetainedDuplicateEvidence is not null || automatic.ConfirmedDuplicateEvidence() is not null)
+            if (automatic.RetainedNativeConflicts != ConfirmedFields.None || automatic.RetainedDuplicateEvidence is not null ||
+                automatic.ConfirmedDuplicateEvidence() is not null)
                 return true;
             var identity = OcrFields.ConfirmedNativeIdentity(local.Native);
             return OcrFields.DuplicateEvidenceFromAgreedAmount(local, identity) is not null ||
@@ -312,15 +353,17 @@ public static class InvoiceRules
                 : row.Automatic!.ConfirmedDuplicateEvidence()!;
             yield return new(index, identity, evidence, IsFinal: true);
         }
-        if (row.Review is not null || row.Automatic is not { IsTrusted: false, Local: { } local } automatic)
+        if (row.Review is not null || row.Automatic is not { Local: { } local } automatic)
             yield break;
+
+        var retained = automatic.RetainedDuplicateEvidence;
+        if (retained is not null && Identity(retained.Fields) is { } retainedIdentity)
+            yield return new(index, retainedIdentity, retained);
+        if (automatic.IsTrusted && automatic.RetainedNativeConflicts == ConfirmedFields.None) yield break;
 
         var nativeIdentity = OcrFields.ConfirmedNativeIdentity(local.Native);
         if (automatic.StoredConflictOnly)
         {
-            var retained = automatic.RetainedDuplicateEvidence;
-            if (retained is not null && Identity(retained.Fields) is { } retainedIdentity)
-                yield return new(index, retainedIdentity, retained);
             if (retained?.Confirmed.HasFlag(ConfirmedFields.Amount) != true &&
                 OcrFields.DuplicateEvidenceFromAgreedAmount(local, nativeIdentity) is { } replayed &&
                 Identity(replayed.Fields) is { } replayedIdentity)
@@ -331,9 +374,10 @@ public static class InvoiceRules
             yield break;
         // A competing OCR identity only raises a group-level warning when both engines support it.
         // It never becomes a second identity under which this file participates in duplicate handling.
+        var nativeConflicts = OcrFields.NativeConflictFields(local) | automatic.RetainedNativeConflicts;
         yield return new(index, nativeIdentity, native with { BuyerNameTrusted = false },
-            UnresolvedIdentity: OcrFields.HasCompetingIdentity(local, nativeIdentity),
-            UnresolvedAmount: OcrFields.HasCompetingAmount(local, local.Native, nativeIdentity));
+            UnresolvedIdentity: nativeConflicts.HasFlag(ConfirmedFields.Identity),
+            UnresolvedAmount: nativeConflicts.HasFlag(ConfirmedFields.Amount));
     }
 
     private record DuplicateObservation(int Index, string Identity, DuplicateEvidence Evidence, bool IsFinal = false,

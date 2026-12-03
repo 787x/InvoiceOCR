@@ -499,6 +499,177 @@ public sealed class OcrOutputSafetyTests
         Assert.Equal(dateConfirmed ? ValidationState.Conflict : ValidationState.Pending, store.GetRow(rows[1].Id).Validation);
     }
 
+    [Theory]
+    [InlineData("date")]
+    [InlineData("amount")]
+    [InlineData("buyer-tax")]
+    [InlineData("buyer-name")]
+    public void CompletedInferenceDoesNotResolveAnUnconfirmedDuplicateField(string field)
+    {
+        using var folder = new TestFolder();
+        using var store = new Store(folder.Database);
+        folder.Write("01-native.pdf", PdfFixture.Invoice(total: "100.00", net: "90.00", tax: "10.00"));
+        var image = folder.Write("02-image.png", [1, 2, 3]);
+        var native = new NativeRecognizer(new Pdfium());
+        var job = store.AddJob(folder.Files, new("", false, false, ""));
+        job = new Batch(store, native).Run(job, null, default).Job;
+        var matching = Expected with { BuyerName = store.Rows(job.Id)[0].Fields.BuyerName };
+        var conflicted = field switch
+        {
+            "date" => matching with { InvoiceDate = new(2026, 12, 2) },
+            "amount" => matching with { TotalAmount = 200m },
+            "buyer-tax" => matching with { BuyerTaxId = PdfFixture.Seller },
+            _ => matching with { BuyerName = "另一购买单位" }
+        };
+        var initial = new Batch(store, native, new TestOcr(conflicted));
+        job = initial.Run(job, null, default).Job;
+        var id = store.Rows(job.Id)[1].Id;
+        Assert.Equal(RecognitionState.LocalConsensus, store.GetRow(id).Automatic!.State);
+        Assert.All(store.Rows(job.Id), row => Assert.Equal(ValidationState.Conflict, row.Validation));
+
+        var uncertain = field switch
+        {
+            "date" => matching with { InvoiceDate = null },
+            "amount" => matching with { TotalAmount = null },
+            "buyer-tax" => matching with { BuyerTaxId = null },
+            _ => matching with { BuyerName = null, InvoiceDate = null }
+        };
+        var reread = new TestOcr(matching) { OtherReading = Reading(uncertain) with { Raw = "本轮原始结果" } };
+        var batch = new Batch(store, native, reread);
+        job = batch.Run(job, null, default, forceOcrRow: id).Job;
+        Assert.Equal(1, reread.Calls);
+        var updated = store.GetRow(id);
+        Assert.Equal(RecognitionState.LocalDisputed, updated.Automatic!.State);
+        Assert.Equal("本轮原始结果", updated.Automatic.Local!.Paddle!.Raw);
+        Assert.All(store.Rows(job.Id), row => Assert.Equal(ValidationState.Conflict, row.Validation));
+        Assert.Empty(new Renaming(store).Plan(job));
+        var report = Path.Combine(folder.Root, "unresolved.xlsx");
+        new ExcelExport(store).Save(job, report, () => batch.CheckCurrent(job));
+        using (var book = new XLWorkbook(report)) Assert.Single(book.Worksheet("合格发票").RowsUsed());
+
+        if (field == "date")
+            batch.CompleteReview(job, id, matching, "已核对原件");
+        else if (field == "amount")
+            job = new Batch(store, native, new TestOcr(matching)).Run(job, null, default, forceOcrRow: id).Job;
+        else
+        {
+            File.WriteAllBytes(image, [6, 7, 8]);
+            job = new Batch(store, native).Run(job, null, default).Job;
+            Assert.Null(store.GetRow(id).Automatic!.RetainedDuplicateEvidence);
+        }
+        Assert.Equal(ValidationState.Qualified, store.Rows(job.Id)[0].Validation);
+        Assert.Single(new Renaming(store).Plan(job));
+    }
+
+    [Fact]
+    public void UnknownCardinalityOnCompletedRereadDoesNotClearMultipleRisk()
+    {
+        using var folder = new TestFolder();
+        using var store = new Store(folder.Database);
+        folder.Write("image.png", [1, 2, 3]);
+        var native = new NativeRecognizer(new Pdfium());
+        var initial = new Batch(store, native, new TestOcr(Expected)
+            { OtherReading = Reading(Expected) with { Cardinality = Cardinality.Multiple } });
+        var job = initial.Run(store.AddJob(folder.Files, new("", false, false, "")), null, default).Job;
+        var id = Assert.Single(store.Rows(job.Id)).Id;
+        Assert.True(store.GetRow(id).HasUnresolvedMultipleRisk);
+
+        var incomplete = new TestOcr(Expected) { OtherReading = Reading(Expected) with { Cardinality = Cardinality.Unknown } };
+        var batch = new Batch(store, native, incomplete);
+        job = batch.Run(job, null, default, forceOcrRow: id).Job;
+        Assert.Equal(1, incomplete.Calls);
+        var row = store.GetRow(id);
+        Assert.Equal(RecognitionState.LocalDisputed, row.Automatic!.State);
+        Assert.Equal(Cardinality.Unknown, row.Automatic.Local!.Paddle!.Cardinality);
+        Assert.True(row.HasUnresolvedMultipleRisk);
+        Assert.Throws<InvalidOperationException>(() => batch.CompleteReview(job, id, Expected, ""));
+        Assert.Empty(new Renaming(store).Plan(job));
+
+        var weakTitle = new TestOcr(Expected) { OtherReading = Reading(Expected with { Type = null }) };
+        job = new Batch(store, native, weakTitle).Run(job, null, default, forceOcrRow: id).Job;
+        Assert.True(store.GetRow(id).HasUnresolvedMultipleRisk);
+
+        var complete = new TestOcr(Expected) { Profile = "confirmed-single" };
+        job = new Batch(store, native, complete).Run(job, null, default, forceOcrRow: id).Job;
+        Assert.Equal(1, complete.Calls);
+        Assert.False(store.GetRow(id).HasUnresolvedMultipleRisk);
+        Assert.True(store.GetRow(id).IsQualified);
+    }
+
+    [Fact]
+    public void APartialRereadReplacesOnlyTheConfirmedFieldsOfPriorEvidence()
+    {
+        using var folder = new TestFolder();
+        using var store = new Store(folder.Database);
+        folder.Write("01-native.pdf", PdfFixture.Invoice(total: "100.00", net: "90.00", tax: "10.00"));
+        folder.Write("02-image.png", [1, 2, 3]);
+        var native = new NativeRecognizer(new Pdfium());
+        var initial = new TestOcr(Expected with { TotalAmount = 200m, InvoiceDate = new(2026, 12, 2) });
+        var job = new Batch(store, native, initial).Run(store.AddJob(folder.Files, new("", false, false, "")), null, default).Job;
+        var id = store.Rows(job.Id)[1].Id;
+        var amount = new TestOcr(Expected) { OtherReading = Reading(Expected with { InvoiceDate = null }) };
+        job = new Batch(store, native, amount).Run(job, null, default, forceOcrRow: id).Job;
+        Assert.All(store.Rows(job.Id), row => Assert.Equal(ValidationState.Conflict, row.Validation));
+        var retained = store.GetRow(id).Automatic!.RetainedDuplicateEvidence!;
+        Assert.True(retained.Confirmed.HasFlag(ConfirmedFields.Date));
+        Assert.False(retained.Confirmed.HasFlag(ConfirmedFields.Amount));
+
+        var date = new TestOcr(Expected) { OtherReading = Reading(Expected with { TotalAmount = null }) };
+        job = new Batch(store, native, date).Run(job, null, default, forceOcrRow: id).Job;
+        Assert.Equal(ValidationState.Qualified, store.Rows(job.Id)[0].Validation);
+        Assert.Equal(ValidationState.Pending, store.GetRow(id).Validation);
+        Assert.Single(new Renaming(store).Plan(job));
+    }
+
+    [Fact]
+    public void PartialNativeRereadKeepsCompetingAmountUntilBothEnginesRecheckIt()
+    {
+        using var folder = new TestFolder();
+        using var store = new Store(folder.Database);
+        WritePair(folder, identityConflict: true);
+        var native = new NativeRecognizer(new Pdfium());
+        var initial = new TestOcr(Expected with { TotalAmount = 200m });
+        var job = new Batch(store, native, initial).Run(store.AddJob(folder.Files, new("", false, false, "")), null, default).Job;
+        var id = store.Rows(job.Id)[1].Id;
+        Assert.All(store.Rows(job.Id), row => Assert.Equal(ValidationState.Conflict, row.Validation));
+        var partial = new TestOcr(Expected) { OtherReading = Reading(Expected with { TotalAmount = null }) };
+        job = new Batch(store, native, partial).Run(job, null, default, forceOcrRow: id).Job;
+        Assert.All(store.Rows(job.Id), row => Assert.Equal(ValidationState.Conflict, row.Validation));
+        Assert.True(store.GetRow(id).Automatic!.RetainedNativeConflicts.HasFlag(ConfirmedFields.Amount));
+
+        var failed = new TestOcr(Expected) { FailureState = RecognitionState.OcrFailed };
+        job = new Batch(store, native, failed).Run(job, null, default, forceOcrRow: id).Job;
+        Assert.All(store.Rows(job.Id), row => Assert.Equal(ValidationState.Conflict, row.Validation));
+        job = new Batch(store, native, new TestOcr(Expected)).Run(job, null, default, forceOcrRow: id).Job;
+        Assert.Equal(ValidationState.Qualified, store.Rows(job.Id)[0].Validation);
+        Assert.Equal(ValidationState.DuplicateInvoice, store.GetRow(id).Validation);
+    }
+
+    [Fact]
+    public void PartialRuntimeFailureShowsTheNewReadingWithoutDiscardingConfirmedPriorEvidence()
+    {
+        using var folder = new TestFolder();
+        using var store = new Store(folder.Database);
+        folder.Write("01-native.pdf", PdfFixture.Invoice(total: "100.00", net: "90.00", tax: "10.00"));
+        folder.Write("02-image.png", [1, 2, 3]);
+        var native = new NativeRecognizer(new Pdfium());
+        var initial = new TestOcr(Expected with { TotalAmount = 200m });
+        var job = new Batch(store, native, initial).Run(store.AddJob(folder.Files, new("", false, false, "")), null, default).Job;
+        var id = store.Rows(job.Id)[1].Id;
+        var retry = new TestOcr(Expected)
+        {
+            OtherReading = Reading(new()) with { Failed = true, Issues = ["本轮复核引擎故障"] }
+        };
+        job = new Batch(store, native, retry).Run(job, null, default, forceOcrRow: id).Job;
+        var row = store.GetRow(id);
+        Assert.Equal(RecognitionState.OcrFailed, row.Automatic!.State);
+        Assert.Equal(100m, row.Automatic.Local!.Xiaomi!.Fields.TotalAmount);
+        Assert.Equal(200m, row.Automatic.RetainedDuplicateEvidence!.Fields.TotalAmount);
+        Assert.Contains("本轮复核引擎故障", row.Message, StringComparison.Ordinal);
+        Assert.False(row.HasConfirmed(ConfirmedFields.Amount));
+        Assert.All(store.Rows(job.Id), item => Assert.Equal(ValidationState.Conflict, item.Validation));
+    }
+
     private static (string A, string B) WritePair(TestFolder folder, bool identityConflict) =>
         (folder.Write("01-native.pdf", PdfFixture.Invoice(total: "100.00", net: "90.00", tax: "10.00")),
          folder.Write("02-disputed.pdf", identityConflict

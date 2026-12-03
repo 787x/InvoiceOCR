@@ -172,13 +172,12 @@ public sealed class Batch(Store store, IInvoiceRecognizer recognizer, ILocalInvo
                 token.ThrowIfCancellationRequested();
                 if (HashFile(row.CurrentPath, token) != hash)
                     return row with { Validation = ValidationState.Stale, Message = "OCR 期间文件内容已变化，请重新读取。" };
-                result = previousConflict is not null && !result.HasModelMultipleRisk && !result.IsDefiniteMultiple &&
-                    result.State is RecognitionState.OcrFailed or RecognitionState.OcrUnavailable or RecognitionState.NeedsOcr or RecognitionState.Error
-                    ? RetainConflictEvidence(previousConflict, forced, result.State, result.Reasons)
-                    : result with { ForcedOcr = forced, OcrRulesVersion = LocalInvoiceOcr.RulesVersion };
-                if (cached is null && local is not null && result.Version == local &&
-                    result.CanReuseLocalCache)
+                result = result with { ForcedOcr = forced, OcrRulesVersion = LocalInvoiceOcr.RulesVersion };
+                // Cache the observation itself. Carried evidence belongs to this file's review history.
+                if (cached is null && local is not null && result.Version == local && result.CanReuseLocalCache)
                     store.SaveCache(hash, result);
+                if (previousConflict is not null)
+                    result = ReconcileConflictEvidence(previousConflict, result, row.HasUnresolvedMultipleRisk);
             }
             else if (previousConflict is not null && !native.IsDefiniteMultiple)
                 result = RetainConflictEvidence(previousConflict, forced, RecognitionState.NeedsOcr, ["本轮未运行 OCR。"]);
@@ -198,11 +197,61 @@ public sealed class Batch(Store store, IInvoiceRecognizer recognizer, ILocalInvo
         {
             State = attemptState == RecognitionState.Error ? RecognitionState.OcrFailed : attemptState ?? stored.State,
             Fields = new(), Confirmed = ConfirmedFields.None, ForcedOcr = forced,
-            RetainedDuplicateEvidence = stored.RetainedDuplicateEvidence ?? stored.ConfirmedDuplicateEvidence(),
+            RetainedDuplicateEvidence = PriorDuplicateEvidence(stored),
             OcrRulesVersion = LocalInvoiceOcr.RulesVersion, StoredConflictOnly = true,
             Reasons = [.. (diagnostics ?? stored.Reasons)
                 .Append("保留内容未变化的文件已有冲突或多票证据，供查重保护和人工复核。").Distinct(StringComparer.Ordinal)]
         };
+
+    private static Recognition ReconcileConflictEvidence(Recognition previous, Recognition current, bool unresolvedMultiple)
+    {
+        if (!current.HasModelMultipleRisk && !current.IsDefiniteMultiple &&
+            current.State is RecognitionState.OcrFailed or RecognitionState.OcrUnavailable or RecognitionState.NeedsOcr or RecognitionState.Error)
+        {
+            // Keep the earlier readings when the failed attempt produced no usable model result.
+            if (current.Local is not ({ Xiaomi.Failed: false } or { Paddle.Failed: false }))
+                return RetainConflictEvidence(previous, current.ForcedOcr, current.State, current.Reasons);
+            current = current with
+            {
+                State = current.State == RecognitionState.Error ? RecognitionState.OcrFailed : current.State,
+                Fields = new(), Confirmed = ConfirmedFields.None, StoredConflictOnly = true
+            };
+        }
+        return RetainUnresolvedEvidence(previous, current, unresolvedMultiple);
+    }
+
+    private static Recognition RetainUnresolvedEvidence(Recognition previous, Recognition current, bool unresolvedMultiple)
+    {
+        var retained = PriorDuplicateEvidence(previous)?.UnresolvedBy(current.ConfirmedDuplicateEvidence());
+        var nativeConflicts = previous.RetainedNativeConflicts | OcrFields.NativeConflictFields(previous.Local);
+        if (OcrFields.ConfirmedNativeIdentity(current.Local?.Native) != OcrFields.ConfirmedNativeIdentity(previous.Local?.Native))
+            nativeConflicts = ConfirmedFields.None;
+        nativeConflicts &= ~OcrFields.NativeFieldsRecheckedByOcr(current.Local);
+        bool definiteMultiple = previous.IsDefiniteMultiple && !current.IsDefiniteMultiple;
+        bool modelMultiple = unresolvedMultiple && previous.HasModelMultipleRisk &&
+            !current.IsDefiniteMultiple && !current.HasModelMultipleRisk && OcrFields.ConfirmedSingleIdentityByOcr(current.Local) is null;
+        if (retained is null && nativeConflicts == ConfirmedFields.None && !definiteMultiple && !modelMultiple)
+            return current;
+
+        return current with
+        {
+            RetainedDuplicateEvidence = retained,
+            RetainedNativeConflicts = nativeConflicts,
+            RetainedDefiniteMultipleRisk = definiteMultiple,
+            ModelMultipleRisk = current.ModelMultipleRisk || modelMultiple,
+            Cardinality = definiteMultiple || modelMultiple ? Cardinality.Multiple : current.Cardinality,
+            Reasons = [.. current.Reasons, "本轮结果尚未解决已有争议，保留原可靠冲突或多票证据。"]
+        };
+    }
+
+    private static DuplicateEvidence? PriorDuplicateEvidence(Recognition stored)
+    {
+        var older = stored.RetainedDuplicateEvidence;
+        if (older?.Confirmed.HasFlag(ConfirmedFields.Amount) != true && stored.StoredConflictOnly && stored.Local is { } local)
+            older = DuplicateEvidence.Combine(older,
+                OcrFields.DuplicateEvidenceFromAgreedAmount(local, OcrFields.ConfirmedNativeIdentity(local.Native)));
+        return DuplicateEvidence.Combine(stored.ConfirmedDuplicateEvidence(), older);
+    }
 
     private string? OcrVersion(string sourceVersion, CancellationToken token) =>
         ocr?.Version(token) is { } current ? current + "/" + sourceVersion : null;

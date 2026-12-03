@@ -334,6 +334,35 @@ public static partial class OcrFields
         native.HasConfirmed(ConfirmedFields.Amount) && native.Fields.TotalAmount is decimal nativeAmount &&
         AgreedDuplicateAmount(local) is { } observed && observed.Identity == nativeIdentity && observed.Amount != nativeAmount;
 
+    internal static ConfirmedFields NativeConflictFields(LocalOcrDetails? local)
+    {
+        if (local is null || ConfirmedNativeIdentity(local.Native) is not { } identity) return ConfirmedFields.None;
+        return (HasCompetingIdentity(local, identity) ? ConfirmedFields.Identity : ConfirmedFields.None) |
+            (HasCompetingAmount(local, local.Native!, identity) ? ConfirmedFields.Amount : ConfirmedFields.None);
+    }
+
+    internal static string? ConfirmedSingleIdentityByOcr(LocalOcrDetails? local)
+    {
+        if (local is not
+            { Xiaomi: { Cardinality: Cardinality.Single, Failed: false, Fields: { } a },
+              Paddle: { Cardinality: Cardinality.Single, Failed: false, Fields: { } b } })
+            return null;
+        string title = Normalize.Compact(a.Type);
+        return InvoiceRules.Identity(a) is { } id && id == InvoiceRules.Identity(b) &&
+            title == Normalize.Compact(b.Type) && Regex.IsMatch(title, $@"\A(?:{InvoiceTitle})\z") &&
+            (a.InvoiceNumber?.Length == 20) == title.StartsWith("电子发票(", StringComparison.Ordinal) ? id : null;
+    }
+
+    internal static ConfirmedFields NativeFieldsRecheckedByOcr(LocalOcrDetails? local)
+    {
+        if (local?.Native is not { } native || ConfirmedNativeIdentity(native) is not { } id ||
+            ConfirmedSingleIdentityByOcr(local) != id)
+            return ConfirmedFields.None;
+        return ConfirmedFields.Identity |
+            (native.HasConfirmed(ConfirmedFields.Amount) && AgreedDuplicateAmount(local) is { } agreed &&
+                agreed.Amount == native.Fields.TotalAmount ? ConfirmedFields.Amount : ConfirmedFields.None);
+    }
+
     internal static DuplicateEvidence? DuplicateEvidenceFromAgreedAmount(LocalOcrDetails local, string? nativeIdentity) =>
         AgreedDuplicateAmount(local) is { } agreed &&
         (nativeIdentity is null ||
