@@ -110,27 +110,51 @@ public partial class MainWindow : Window
         view.Status("正在暂停并保存…");
     }
 
-    private async void OnRetryOcr(object sender, RoutedEventArgs e)
+    private async void OnRetryOcr(object sender, RoutedEventArgs e) => await RetryOcr(rotate: false);
+    private async void OnRotateOcr(object sender, RoutedEventArgs e) => await RetryOcr(rotate: true);
+
+    private async Task RetryOcr(bool rotate)
     {
         if (view.Selected is not { } row || view.Job is not { } job) return;
         if (preferences.LocalOcr?.Enabled == false) { Notice("请先在设置中启用本地 OCR。"); return; }
-        if (row.FileOperationPending || row.Automatic?.IsDefiniteMultiple == true ||
-            row.Automatic?.State == RecognitionState.Error)
+        if (row.FileOperationPending || row.Automatic?.State == RecognitionState.Error)
         {
             Notice("当前文件不符合本地 OCR 条件。");
             return;
         }
-        await RunBatch(job, job.Folder, job.Settings, row.Id);
+        int? degrees = null;
+        if (rotate)
+        {
+            var picker = new OcrRotationDialog(row.Automatic?.OcrRotation ?? preferences.LocalOcr?.Rotate ?? 0) { Owner = this };
+            if (picker.ShowDialog() != true) return;
+            degrees = picker.Degrees;
+        }
+        await RunBatch(job, job.Folder, job.Settings, row.Id, degrees);
+    }
+
+    private sealed class OcrRotationDialog : FormDialog
+    {
+        public int Degrees { get; private set; }
+
+        public OcrRotationDialog(int current) : base("旋转后重跑本地 OCR", 420, 260)
+        {
+            var rotation = new ComboBox { ItemsSource = new[] { 0, 90, 180, 270 }, SelectedItem = (current % 360 + 360) % 360 };
+            Form.Children.Add(new TextBlock { Text = "对这份文件应用 EXIF/PDF 方向后，再顺时针旋转。原文件保持原样。",
+                TextWrapping = TextWrapping.Wrap });
+            Form.Children.Add(rotation);
+            Buttons("使用选定角度重跑", () => { Degrees = (int)rotation.SelectedItem; DialogResult = true; });
+        }
     }
 
     private LocalInvoiceOcr OpenOcr()
     {
-        var settings = OcrInstallation.Resolve(preferences.LocalOcr ?? new LocalOcrSettings());
+        var settings = preferences.LocalOcr ?? new LocalOcrSettings();
+        if (settings.Enabled) settings = OcrInstallation.Resolve(settings);
         return new(settings, new OcrImageReader(pdf, settings.Rotate),
             Path.Combine(AppContext.BaseDirectory, "Ocr", "paddle_worker.py"));
     }
 
-    private async Task RunBatch(Job? job, string folder, JobSettings settings, long? forceOcrRow = null)
+    private async Task RunBatch(Job? job, string folder, JobSettings settings, long? forceOcrRow = null, int? rotation = null)
     {
         using var cancellation = new CancellationTokenSource();
         batchCancellation = cancellation;
@@ -158,7 +182,7 @@ public partial class MainWindow : Window
                         last = ticks;
                         progress.Report(update);
                     }
-                }), cancellation.Token, forceOcrRow);
+                }), cancellation.Token, forceOcrRow, rotation);
                 if (forceOcrRow is null && result.Job.Finished && active.Settings.AutoRename && !cancellation.IsCancellationRequested)
                 {
                     progress.Report(new(0, 0, "正在执行设定的自动重命名…"));
@@ -265,7 +289,8 @@ public partial class MainWindow : Window
     private void ShowInvoice(Window owner)
     {
         if (view.Selected is not { } row) return;
-        new PreviewWindow(view, row, Preview) { Owner = owner }.ShowDialog();
+        new PreviewWindow(view, row, Preview, preferences.LocalOcr?.MaxEdge is > 0 and int edge ? edge : new LocalOcrSettings().MaxEdge)
+        { Owner = owner }.ShowDialog();
         previewCancellation?.Cancel();
         if (classicActive) _ = Preview(row, 0);
         else view.ShowPage(null, "", 0, 0);
@@ -280,7 +305,7 @@ public partial class MainWindow : Window
         try
         {
             if (classicActive) await Task.Delay(75, request.Token);
-            var preview = await Task.Run(() => new PreviewReader(pdf).Read(row.CurrentPath, index, request.Token), request.Token);
+            var preview = await Task.Run(() => new PreviewReader(pdf).Read(row.CurrentPath, index, request.Token, reviewRotation: row.Automatic?.OcrRotation), request.Token);
             if (!request.IsCancellationRequested)
                 view.ShowPage(preview.Image, "", Math.Clamp(index, 0, preview.Count - 1), preview.Count);
         }
@@ -549,6 +574,7 @@ public partial class MainWindow : Window
             classic.Classification.Click += OnClassification;
             classic.ReviewQueue.Click += OnReviewPending;
             classic.RetryOcr.Click += OnRetryOcr;
+            classic.RotateOcr.Click += OnRotateOcr;
             classic.Export.Click += OnExport;
             classic.Rename.Click += OnRename;
             classic.Undo.Click += OnUndo;

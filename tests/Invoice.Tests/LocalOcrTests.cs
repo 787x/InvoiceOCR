@@ -241,6 +241,34 @@ public sealed class LocalOcrTests
         Assert.False(Running());
     }
 
+    [Fact]
+    public void FileRotationSurvivesRescanButDoesNotFollowReplacedContent()
+    {
+        using var folder = new TestFolder();
+        string source = folder.Write("one.png", [1, 2, 3]);
+        folder.Write("two.png", [4, 5, 6]);
+        using var store = new Store(folder.Database);
+        var engine = new RecordedEngine();
+        var batch = new Batch(store, new NativeRecognizer(new Pdfium()), engine);
+        var job = store.AddJob(folder.Files, new("", false, false, "", ClassificationSettings.Defaults with { Enabled = false }));
+        job = batch.Run(job, null, default).Job;
+        long selected = store.Rows(job.Id).Single(row => row.CurrentPath == source).Id;
+
+        job = batch.Run(job, null, default, selected, 90).Job;
+        var recorded = store.GetRow(selected).Automatic!;
+        Assert.Equal(90, recorded.OcrRotation);
+        Assert.EndsWith("/rotate-90/forced", recorded.Version);
+        Assert.Null(store.Rows(job.Id).Single(row => row.Id != selected).Automatic!.OcrRotation);
+        job = batch.Run(job, null, default).Job;
+        Assert.Equal(90, store.GetRow(selected).Automatic!.OcrRotation);
+        batch.CheckCurrent(job);
+
+        File.WriteAllBytes(source, [7, 8, 9]);
+        batch.Run(job, null, default);
+        Assert.Null(store.GetRow(selected).Automatic!.OcrRotation);
+        Assert.Equal(new byte[] { 7, 8, 9 }, File.ReadAllBytes(source));
+    }
+
     private static OcrReading Read(string? change = null, string? value = null)
     {
         var values = new Dictionary<string, string?>
@@ -261,6 +289,9 @@ public sealed class LocalOcrTests
         public bool Fail { get; set; }
         public Action? OnRead { get; set; }
         public string Version(CancellationToken token) { VersionReads++; return Profile; }
+
+        public Recognition Recognize(byte[] snapshot, bool pdf, Recognition? native, string version, int? rotation, CancellationToken token) =>
+            Recognize(snapshot, pdf, native, version, token);
 
         public Recognition Recognize(byte[] snapshot, bool pdf, Recognition? native, string version, CancellationToken token)
         {

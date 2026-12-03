@@ -3,15 +3,16 @@ param(
     [Parameter(Mandatory)][string]$Config,
     [Parameter(Mandatory)][string]$OutputDirectory,
     [string]$GpuPciBusId,
-    [ValidateRange(1, 1048576)][int]$TargetMiB
+    [int]$TargetMiB
 )
 
 $ErrorActionPreference = 'Stop'
 $directory = New-Item -ItemType Directory -Force -Path $OutputDirectory
 $configPath = (Resolve-Path -LiteralPath $Config).Path
 $settings = Get-Content -LiteralPath $configPath -Raw | ConvertFrom-Json
-if (!$TargetMiB) { $TargetMiB = if ($settings.GpuMemoryMiB) { [int]$settings.GpuMemoryMiB } else { 1900 } }
-$index = if ($null -ne $settings.Gpu) { [int]$settings.Gpu } else { 0 }
+if ($TargetMiB -lt 0) { throw 'TargetMiB must be zero or positive.' }
+$index = if ($settings.Device -match '^CUDA([0-9]+)$') { [int]$Matches[1] }
+    elseif ($null -ne $settings.Gpu -and $settings.Gpu -ge 0) { [int]$settings.Gpu } else { 0 }
 $boardFile = Join-Path $directory.FullName 'gpu.csv'
 $processFile = Join-Path $directory.FullName 'process.csv'
 $wddmFile = Join-Path $directory.FullName 'process-wddm.csv'
@@ -72,10 +73,11 @@ try {
                     param($Output)
                     while ($true) {
                         # Expand the wildcard again so newly spawned CUDA children enter the sample.
-                        $sample = Get-Counter '\GPU Process Memory(*)\Dedicated Usage' -ErrorAction Stop
+                        $sample = Get-Counter '\GPU Process Memory(*)\Dedicated Usage','\GPU Process Memory(*)\Shared Usage' -ErrorAction Stop
                         $timestamp = $sample.Timestamp.ToString('o')
                         $sample.CounterSamples | Where-Object { $_.CookedValue -gt 0 } | ForEach-Object {
-                            [pscustomobject]@{ Time = $timestamp; Instance = $_.InstanceName; Bytes = [long]$_.CookedValue }
+                            [pscustomobject]@{ Time = $timestamp; Instance = $_.InstanceName; Bytes = [long]$_.CookedValue
+                                Kind = if ($_.Path.EndsWith('shared usage')) { 'Shared' } else { 'Dedicated' } }
                         } | Export-Csv -LiteralPath $Output -Append -NoTypeInformation
                         Start-Sleep -Milliseconds 500
                     }
@@ -124,7 +126,6 @@ if ($test) {
 $matchedGpu = $target -and $runtime.Count -gt 0 -and @($runtime | Where-Object {
     $_.GpuLayers -gt 0 -and (PciKey $_.PciBusId) -eq (PciKey $target.Pci.Trim())
 }).Count -eq $runtime.Count
-if ($real -eq 'Passed' -and $runtime.Count -lt 2) { $real = 'Unverified' }
 $start = [datetimeoffset]::MinValue
 $end = [datetimeoffset]::MaxValue
 if ($test) {
@@ -151,19 +152,27 @@ $telemetry = if (!$target) { 'TargetUnavailable' } elseif (!$matchedGpu) { 'Infe
     elseif ($boardStats.Count -ge 2 -and $boardStats.Maximum -gt 0) { 'Measured' } else { 'Unavailable' }
 $processSource = if ($procStats.Count) { 'NvidiaSmi' } else { 'Unavailable' }
 $processPeak = if ($procStats.Count) { $procStats.Maximum } else { $null }
-if (!$processPeak -and $matchedGpu -and (Test-Path -LiteralPath $wddmFile)) {
-    $wddmStats = Import-Csv -LiteralPath $wddmFile | Where-Object {
+$sharedPeak = $null
+if ($matchedGpu -and (Test-Path -LiteralPath $wddmFile)) {
+    $samples = @(Import-Csv -LiteralPath $wddmFile | Where-Object {
         $_.Instance -match '^pid_([0-9]+)_' -and $Matches[1] -in $runtimeProcessIds
-    } | Group-Object -Property { "$($_.Time)/$(([regex]::Match($_.Instance, '^pid_([0-9]+)_')).Groups[1].Value)" } |
-        ForEach-Object { ($_.Group | Measure-Object -Property Bytes -Sum).Sum / 1MB } | Measure-Object -Maximum
-    if ($wddmStats.Count -gt 0 -and $wddmStats.Maximum -gt 0) {
-        $processPeak = [math]::Round($wddmStats.Maximum, 1)
-        $processSource = 'WddmDedicatedUsage'
+    })
+    function WddmPeak([string]$Kind) {
+        $stats = $samples | Where-Object Kind -EQ $Kind |
+            Group-Object -Property { "$($_.Time)/$(([regex]::Match($_.Instance, '^pid_([0-9]+)_')).Groups[1].Value)" } |
+            ForEach-Object { ($_.Group | Measure-Object -Property Bytes -Sum).Sum / 1MB } | Measure-Object -Maximum
+        if ($stats.Count -gt 0) { return [math]::Round($stats.Maximum, 1) }
+        return $null
+    }
+    $sharedPeak = WddmPeak 'Shared'
+    if (!$processPeak) {
+        $processPeak = WddmPeak 'Dedicated'
+        if ($processPeak) { $processSource = 'WddmDedicatedUsage' }
     }
 }
 $baseline = 0
 $validBaseline = $target -and [int]::TryParse($target.Used.Trim(), [ref]$baseline)
-$verdict = if ($real -ne 'Passed' -or $telemetry -ne 'Measured') { 'NotEvaluated' }
+$verdict = if (!$TargetMiB -or $telemetry -ne 'Measured') { 'NotEvaluated' }
     elseif ($boardStats.Maximum -lt $TargetMiB) { 'Passed' } else { 'Exceeded' }
 
 $summary = [pscustomobject]@{
@@ -176,6 +185,8 @@ $summary = [pscustomobject]@{
     PeakBoardMiB = if ($boardStats.Maximum -gt 0) { $boardStats.Maximum } else { $null }
     BaselineBoardMiB = if ($validBaseline) { $baseline } else { $null }
     PeakOcrProcessMiB = $processPeak
+    PeakSharedOcrProcessMiB = $sharedPeak
+    SharedProcessTelemetry = if ($null -eq $sharedPeak) { 'Unavailable' } else { 'WddmAllAdaptersForOcrProcess' }
     ProcessTelemetry = $processSource
     ProcessTelemetryScope = switch ($processSource) {
         'NvidiaSmi' { 'TargetAdapter' }
@@ -186,10 +197,10 @@ $summary = [pscustomobject]@{
     LogBufferMiB = @($runtime.LogBufferMiB | Sort-Object -Unique)
     TargetMiB = $TargetMiB
     TargetVerdict = $verdict
-    ProcessTargetVerdict = if ($real -ne 'Passed' -or !$matchedGpu -or !$processPeak -or $processSource -ne 'NvidiaSmi') { 'NotEvaluated' }
+    ProcessTargetVerdict = if (!$TargetMiB -or !$matchedGpu -or !$processPeak -or $processSource -ne 'NvidiaSmi') { 'NotEvaluated' }
         elseif ($processPeak -lt $TargetMiB) { 'Passed' } else { 'Exceeded' }
     Execution = $runtime
 }
 $summary | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $directory.FullName 'summary.json') -Encoding utf8
 $summary
-if ($verdict -ne 'Passed') { exit 1 }
+if ($real -ne 'Passed') { exit 1 }

@@ -8,16 +8,25 @@ namespace Invoice.App;
 
 internal sealed class OcrImageReader(IPdfPageRenderer pdf, int rotate) : IOcrImageReader
 {
+    public IOcrImageReader WithRotation(int degrees) => new OcrImageReader(pdf, degrees);
+
     public OcrPage Read(byte[] snapshot, bool isPdf, int maxEdge, CancellationToken token)
+    {
+        var page = ReadPage(snapshot, isPdf, maxEdge, 0, token);
+        return page.PageCount == 1 ? page : throw new MultipleOcrPagesException();
+    }
+
+    public OcrPage ReadPage(byte[] snapshot, bool isPdf, int maxEdge, int index, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
         BitmapSource image;
-        int width, height, orientation, pdfRotation = 0;
+        int extraRotation = (rotate % 360 + 360) % 360;
+        int width, height, orientation, pdfRotation = 0, pageCount;
         PageBounds? pdfBounds = null;
         if (isPdf)
         {
-            var page = pdf.Render(snapshot, 0, maxEdge);
-            if (page.PageCount != 1) throw new MultipleOcrPagesException();
+            var page = pdf.Render(snapshot, index, maxEdge, token);
+            pageCount = page.PageCount;
             pdfBounds = page.Bounds;
             pdfRotation = page.Rotation;
             width = page.Width;
@@ -28,33 +37,70 @@ internal sealed class OcrImageReader(IPdfPageRenderer pdf, int rotate) : IOcrIma
         else
         {
             var info = ImageFileInfo.Load(snapshot);
-            if (info.Frames.Count > 1 || Animated(snapshot)) throw new MultipleOcrPagesException();
-            if (info.Frames.Count != 1) throw new InvalidDataException("无法读取图像帧。");
-            var frame = info.Frames[0];
+            if (Animated(snapshot)) throw new MultipleOcrPagesException();
+            pageCount = info.Frames.Count;
+            if ((uint)index >= (uint)pageCount) throw new InvalidDataException("无法读取指定图像帧。");
+            var frame = info.Frames[index];
             (width, height, orientation) = (frame.Width, frame.Height, (int)frame.ExifOrientation);
             if (orientation >= 5) (width, height) = (height, width);
-            if (width < 1 || height < 1 || width > 20000 || height > 20000 || (long)width * height > 48_000_000)
+            if (width < 1 || height < 1)
                 throw new InvalidDataException("图片尺寸超出处理范围。");
-            using var scaled = new MemoryStream();
+            using var scaled = new CancellableBuffer(token);
             var settings = new ProcessImageSettings
             {
                 Width = Math.Min(maxEdge, frame.Width), Height = Math.Min(maxEdge, frame.Height), ResizeMode = CropScaleMode.Max,
-                OrientationMode = OrientationMode.Normalize, MatteColor = System.Drawing.Color.White
+                OrientationMode = OrientationMode.Normalize, MatteColor = System.Drawing.Color.White,
+                DecoderOptions = pageCount > 1 ? new TiffDecoderOptions(index..(index + 1)) : null
             };
             settings.TrySetEncoderFormat(ImageMimeTypes.Png);
-            using var input = new MemoryStream(snapshot, writable: false);
+            using var input = new CancellableBuffer(snapshot, token);
             MagicImageProcessor.ProcessImage(input, scaled, settings);
+            token.ThrowIfCancellationRequested();
+            if (extraRotation == 0)
+            {
+                byte[] png = scaled.ToArray();
+                int outputWidth = System.Buffers.Binary.BinaryPrimitives.ReadInt32BigEndian(png.AsSpan(16, 4));
+                int outputHeight = System.Buffers.Binary.BinaryPrimitives.ReadInt32BigEndian(png.AsSpan(20, 4));
+                return new(png, outputWidth, outputHeight, width, height, orientation, Page: index + 1, PageCount: pageCount);
+            }
             scaled.Position = 0;
             image = BitmapDecoder.Create(scaled, BitmapCreateOptions.IgnoreColorProfile, BitmapCacheOption.OnLoad).Frames[0];
         }
         token.ThrowIfCancellationRequested();
-        if (rotate != 0) image = new TransformedBitmap(image, new RotateTransform(rotate));
-        using var output = new MemoryStream();
+        if (extraRotation != 0) image = new TransformedBitmap(image, new RotateTransform(extraRotation));
+        using var output = new CancellableBuffer(token);
         var encoder = new PngBitmapEncoder();
         encoder.Frames.Add(BitmapFrame.Create(image));
         encoder.Save(output);
-        if (output.Length > 48 * 1024 * 1024) throw new InvalidDataException("OCR PNG 超过处理上限。");
-        return new(output.ToArray(), image.PixelWidth, image.PixelHeight, width, height, orientation, ExtraRotation: rotate, PdfBounds: pdfBounds, PdfRotation: pdfRotation);
+        return new(output.ToArray(), image.PixelWidth, image.PixelHeight, width, height, orientation, Page: index + 1, ExtraRotation: extraRotation,
+            PdfBounds: pdfBounds, PdfRotation: pdfRotation, PageCount: pageCount);
+    }
+
+    private sealed class CancellableBuffer : MemoryStream
+    {
+        private readonly CancellationToken token;
+        public CancellableBuffer(CancellationToken token) => this.token = token;
+        public CancellableBuffer(byte[] bytes, CancellationToken token) : base(bytes, writable: false) => this.token = token;
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            token.ThrowIfCancellationRequested();
+            return base.Read(buffer, offset, count);
+        }
+        public override int Read(Span<byte> buffer)
+        {
+            token.ThrowIfCancellationRequested();
+            return base.Read(buffer);
+        }
+        public override void Write(byte[] buffer, int offset, int count)
+        {
+            token.ThrowIfCancellationRequested();
+            base.Write(buffer, offset, count);
+        }
+        public override void Write(ReadOnlySpan<byte> buffer)
+        {
+            token.ThrowIfCancellationRequested();
+            base.Write(buffer);
+        }
     }
 
     private static bool Animated(ReadOnlySpan<byte> data)

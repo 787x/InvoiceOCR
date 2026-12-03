@@ -12,8 +12,10 @@ public sealed class Batch(Store store, IInvoiceRecognizer recognizer, ILocalInvo
     private readonly ClassificationWorkflow classification = new(store, recognizer, ocr as IInvoiceCategoryModel);
     public const long MaxFileBytes = 128 * 1024 * 1024;
 
-    public BatchResult Run(Job job, IProgress<BatchProgress>? progress, CancellationToken token, long? forceOcrRow = null)
+    public BatchResult Run(Job job, IProgress<BatchProgress>? progress, CancellationToken token, long? forceOcrRow = null, int? forceOcrRotation = null)
     {
+        if (forceOcrRotation is int degrees && (forceOcrRow is null || degrees % 90 != 0))
+            throw new ArgumentException("请为选中的文件指定 90 度的整数倍。", nameof(forceOcrRotation));
         job = store.GetJob(job.Id) with { Finished = false };
         store.BeginScan(job);
         var paths = new List<string>();
@@ -49,7 +51,8 @@ public sealed class Batch(Store store, IInvoiceRecognizer recognizer, ILocalInvo
                     progress?.Report(new(++processed, paths.Count, row.Name));
                     continue;
                 }
-                var processedRow = Process(job, row, row.Id == forceOcrRow, message =>
+                bool force = row.Id == forceOcrRow;
+                var processedRow = Process(job, row, force, force ? forceOcrRotation : null, message =>
                     progress?.Report(new(processed, paths.Count, $"{message} · {row.Name}")), token);
                 store.SaveRow(processedRow with { ReadAt = DateTimeOffset.Now });
                 progress?.Report(new(++processed, paths.Count, row.Name));
@@ -120,7 +123,7 @@ public sealed class Batch(Store store, IInvoiceRecognizer recognizer, ILocalInvo
         }
     }
 
-    private InvoiceRow Process(Job job, InvoiceRow row, bool force, Action<string> report, CancellationToken token)
+    private InvoiceRow Process(Job job, InvoiceRow row, bool force, int? rotationOverride, Action<string> report, CancellationToken token)
     {
         try
         {
@@ -129,6 +132,7 @@ public sealed class Batch(Store store, IInvoiceRecognizer recognizer, ILocalInvo
             bool pdf = string.Equals(Path.GetExtension(row.CurrentPath), ".pdf", StringComparison.OrdinalIgnoreCase);
             var version = pdf ? recognizer.Version : "image-1";
             bool same = hash == row.Hash;
+            int? rotation = rotationOverride ?? (same ? row.Automatic?.OcrRotation : null);
             var native = same && row.Automatic?.Version == version ? row.Automatic : store.Cache(hash, version);
             if (native is null)
             {
@@ -143,7 +147,8 @@ public sealed class Batch(Store store, IInvoiceRecognizer recognizer, ILocalInvo
                 ? row.Automatic : null;
             if (previousConflict is not null && !force && !pdf && row.CanReplayImageConflict)
                 result = RetainConflictEvidence(previousConflict, forced);
-            else if (ocr is not null && native.Cardinality != Cardinality.Multiple && native.State != RecognitionState.Error &&
+            else if (ocr is not null && (native.Cardinality != Cardinality.Multiple || ocr.SupportsPageSequences) &&
+                native.State != RecognitionState.Error &&
                 (forced || native.State != RecognitionState.Native))
             {
                 string? local = null;
@@ -151,7 +156,7 @@ public sealed class Batch(Store store, IInvoiceRecognizer recognizer, ILocalInvo
                 Recognition? cached = null;
                 try
                 {
-                    local = OcrVersion(version, token);
+                    local = OcrVersion(version, token, rotation);
                     // Forced native re-reads remain separate from ordinary native and fallback cache entries.
                     if (forced && local is not null) local += "/forced";
                     if (!force && local is not null)
@@ -160,7 +165,7 @@ public sealed class Batch(Store store, IInvoiceRecognizer recognizer, ILocalInvo
                     if (cached is null)
                     {
                         report("本地 OCR 识别中");
-                        result = ocr.Recognize(bytes, pdf, pdf ? native : null, local ?? unavailable, token);
+                        result = ocr.Recognize(bytes, pdf, pdf ? native : null, local ?? unavailable, rotation, token);
                     }
                     else result = cached;
                 }
@@ -173,7 +178,7 @@ public sealed class Batch(Store store, IInvoiceRecognizer recognizer, ILocalInvo
                 token.ThrowIfCancellationRequested();
                 if (HashFile(row.CurrentPath, token) != hash)
                     return row with { Validation = ValidationState.Stale, Message = "OCR 期间文件内容已变化，请重新读取。" };
-                result = result with { ForcedOcr = forced, OcrRulesVersion = LocalInvoiceOcr.RulesVersion };
+                result = result with { ForcedOcr = forced, OcrRulesVersion = LocalInvoiceOcr.RulesVersion, OcrRotation = rotation };
                 // Cache the observation itself. Carried evidence belongs to this file's review history.
                 if (cached is null && local is not null && result.Version == local && result.CanReuseLocalCache)
                     store.SaveCache(hash, result);
@@ -185,7 +190,7 @@ public sealed class Batch(Store store, IInvoiceRecognizer recognizer, ILocalInvo
             var review = same ? row.Review : row.Automatic is null ? null : store.ReviewFor(row.Id, hash);
             var recognized = row with
             {
-                Hash = hash, Automatic = result, Review = review, Validation = ValidationState.Pending,
+                Hash = hash, Automatic = result with { OcrRotation = rotation }, Review = review, Validation = ValidationState.Pending,
                 Classification = row.Classification?.Hash == hash ? row.Classification : null
             };
             return classification.DuringScan(job, recognized, same ? row.Automatic : null, bytes, pdf,
@@ -260,8 +265,9 @@ public sealed class Batch(Store store, IInvoiceRecognizer recognizer, ILocalInvo
         return DuplicateEvidence.Combine(stored.ConfirmedDuplicateEvidence(), older);
     }
 
-    private string? OcrVersion(string sourceVersion, CancellationToken token) =>
-        ocr?.Version(token) is { } current ? current + "/" + sourceVersion : null;
+    private string? OcrVersion(string sourceVersion, CancellationToken token, int? rotation = null) =>
+        ocr?.Version(token) is { } current ? current + "/" + sourceVersion +
+            (rotation is int degrees ? "/rotate-" + degrees.ToString(System.Globalization.CultureInfo.InvariantCulture) : "") : null;
 
     public Job Revalidate(Job job, string target)
     {
@@ -341,7 +347,7 @@ public sealed class Batch(Store store, IInvoiceRecognizer recognizer, ILocalInvo
                 (automatic?.State == RecognitionState.LocalConsensus ||
                     automatic is { State: RecognitionState.LocalDisputed, Local: null or { Xiaomi.Failed: false, Paddle.Failed: false } });
             bool outdatedOcr = row.UsesOldOcrRules || usesModelEvidence &&
-                (OcrVersion(sourceVersion, CancellationToken.None) is not { } version ||
+                (OcrVersion(sourceVersion, CancellationToken.None, automatic?.OcrRotation) is not { } version ||
                     automatic!.Version != (automatic.ForcedOcr ? version + "/forced" : version));
             if (outdatedNative || outdatedOcr)
             {

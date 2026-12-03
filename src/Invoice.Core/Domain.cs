@@ -64,7 +64,7 @@ public record DuplicateEvidence(Fields Fields, ConfirmedFields Confirmed, bool B
 public record Recognition(RecognitionState State, string Source, string Version, Cardinality Cardinality,
     Fields Fields, Evidence[] Evidence, string[] Reasons, ConfirmedFields? Confirmed = null, LocalOcrDetails? Local = null, bool ForcedOcr = false, bool ModelMultipleRisk = false, string? OcrRulesVersion = null, bool StoredConflictOnly = false, DuplicateEvidence? RetainedDuplicateEvidence = null,
     ConfirmedFields RetainedNativeConflicts = ConfirmedFields.None, bool RetainedDefiniteMultipleRisk = false,
-    CategoryEvidence? ClassificationEvidence = null)
+    CategoryEvidence? ClassificationEvidence = null, int? OcrRotation = null)
 {
     [JsonIgnore] public bool IsTrusted => State == RecognitionState.Native ||
         State == RecognitionState.LocalConsensus && Cardinality == Cardinality.Single &&
@@ -78,7 +78,8 @@ public record Recognition(RecognitionState State, string Source, string Version,
         RetainedDuplicateEvidence is null && RetainedNativeConflicts == ConfirmedFields.None && !RetainedDefiniteMultipleRisk &&
         !(ModelMultipleRisk && Local?.Xiaomi?.Cardinality != Cardinality.Multiple && Local?.Paddle?.Cardinality != Cardinality.Multiple) &&
         State is RecognitionState.LocalConsensus or RecognitionState.LocalDisputed &&
-        Local?.Xiaomi?.Failed != true && Local?.Paddle?.Failed != true && Local?.Xiaomi?.Execution?.Reduced != true;
+        Local?.Xiaomi?.Failed != true && Local?.Paddle?.Failed != true && Local?.Xiaomi?.Execution?.Reduced != true &&
+        (Local?.Pages?.All(page => page.Result.CanReuseLocalCache) ?? true);
     public bool HasConfirmed(ConfirmedFields field) => Confirmed?.HasFlag(field) ?? State == RecognitionState.Native;
     internal DuplicateEvidence? ConfirmedDuplicateEvidence() =>
         HasConfirmed(ConfirmedFields.Identity) && InvoiceRules.Identity(Fields) is not null

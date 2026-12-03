@@ -3,7 +3,7 @@ using System.Text.RegularExpressions;
 
 namespace Invoice.Core;
 
-public record OcrPage(byte[] Png, int Width, int Height, int SourceWidth, int SourceHeight, int Orientation, int Page = 1, int ExtraRotation = 0, PageBounds? PdfBounds = null, int PdfRotation = 0);
+public record OcrPage(byte[] Png, int Width, int Height, int SourceWidth, int SourceHeight, int Orientation, int Page = 1, int ExtraRotation = 0, PageBounds? PdfBounds = null, int PdfRotation = 0, int PageCount = 1);
 public record OcrGeometry(int Page, int Width, int Height, int SourceWidth, int SourceHeight, int Orientation, int ExtraRotation, PageBounds? PdfBounds, int PdfRotation);
 public record OcrPoint(int X, int Y);
 public record OcrBlock(string Text, double Score, OcrPoint[] Polygon, bool EnhancedHeader = false);
@@ -14,19 +14,28 @@ public record OcrReading(string Engine, string Device, Fields Fields, Cardinalit
 public record OcrExecution(string Device, int? ProcessId = null, string? PciBusId = null, int? GpuLayers = null,
     string? ProjectorDevice = null, int? Context = null, int? Batch = null, int? UBatch = null,
     bool Reduced = false, double? LogBufferMiB = null, int[]? EarlierProcessIds = null,
-    string? RuntimePath = null, string[]? ModelPaths = null);
+    string? RuntimePath = null, string[]? ModelPaths = null, long? StartupMs = null, long? InferenceMs = null,
+    string? FinishReason = null, string? RetryReason = null, int? ResourceReferenceMiB = null, int? DriverFreeMiBAtLoad = null, double? ProcessCpuTimeMs = null, int? MaxTokens = null, string[]? ParameterSources = null, string? ResourceFailure = null);
 public record LocalOcrDetails(OcrGeometry? Image, OcrReading? Xiaomi, OcrReading? Paddle, string[] Differences,
-    Recognition? Native);
+    Recognition? Native, OcrPageResult[]? Pages = null, long? PreparationMs = null, int? ContentRotation = null);
+public record OcrPageResult(int Page, Recognition Result);
 
 public interface IOcrImageReader
 {
     OcrPage Read(byte[] snapshot, bool pdf, int maxEdge, CancellationToken token);
+    IOcrImageReader WithRotation(int degrees) => throw new NotSupportedException("此图像读取器无法调整旋转。");
+    OcrPage ReadPage(byte[] snapshot, bool pdf, int maxEdge, int index, CancellationToken token) =>
+        index == 0 ? Read(snapshot, pdf, maxEdge, token) : throw new MultipleOcrPagesException();
 }
 
 public interface ILocalInvoiceOcr
 {
+    bool SupportsPageSequences => false;
     string? Version(CancellationToken token);
     Recognition Recognize(byte[] snapshot, bool pdf, Recognition? native, string version, CancellationToken token);
+    Recognition Recognize(byte[] snapshot, bool pdf, Recognition? native, string version, int? rotation, CancellationToken token) =>
+        rotation is null ? Recognize(snapshot, pdf, native, version, token) :
+        throw new NotSupportedException("此 OCR 引擎无法调整旋转。");
 }
 
 public sealed class MultipleOcrPagesException() : IOException("检测到多页，需单独处理整份文件。");
@@ -50,11 +59,19 @@ public static partial class OcrFields
     private static readonly string[] Keys = ["InvoiceNumber", "InvoiceDate", "TotalAmount", "BuyerTaxId", "Type", "InvoiceCount",
         "Code", "BuyerName", "SellerTaxId", "NetAmount", "TaxAmount", "UpperTotal"];
     private static readonly string[] RequiredKeys = Keys[..6];
+    private static readonly Dictionary<string, string> InvoiceLabels = new(StringComparer.Ordinal)
+    {
+        ["发票号码"] = "InvoiceNumber", ["开票日期"] = "InvoiceDate", ["发票标题"] = "Type", ["发票张数"] = "InvoiceCount",
+        ["发票代码"] = "Code", ["购买方名称"] = "BuyerName", ["购买方纳税人识别号"] = "BuyerTaxId",
+        ["销售方纳税人识别号"] = "SellerTaxId", ["合计行金额列"] = "NetAmount", ["合计行税额列"] = "TaxAmount",
+        ["价税合计小写"] = "TotalAmount", ["价税合计大写"] = "UpperTotal"
+    };
+
     internal static readonly object Schema = new
     {
         type = "object",
-        properties = Keys.ToDictionary(key => key, _ => new { type = new[] { "string", "null" } }),
-        required = RequiredKeys,
+        properties = InvoiceLabels.ToDictionary(label => label.Key, _ => new { type = new[] { "string", "null" } }),
+        required = InvoiceLabels.Where(label => RequiredKeys.Contains(label.Value)).Select(label => label.Key).ToArray(),
         additionalProperties = false
     };
 
@@ -73,9 +90,12 @@ public static partial class OcrFields
             using var parsed = JsonDocument.Parse(json, new() { MaxDepth = 4 });
             var values = new Dictionary<string, string?>(StringComparer.Ordinal);
             foreach (var p in parsed.RootElement.EnumerateObject())
-                if (!Keys.Contains(p.Name) || p.Value.ValueKind is not (JsonValueKind.String or JsonValueKind.Null) ||
-                    !values.TryAdd(p.Name, p.Value.GetString()))
+            {
+                string key = InvoiceLabels.GetValueOrDefault(p.Name, p.Name);
+                if (!Keys.Contains(key) || p.Value.ValueKind is not (JsonValueKind.String or JsonValueKind.Null) ||
+                    !values.TryAdd(key, p.Value.GetString()))
                     return Failed("结构化结果含未定义字段、重复字段或无效类型。");
+            }
             var issues = new List<string>();
             if (!RequiredKeys.All(values.ContainsKey))
                 issues.Add("结构化结果缺少必要键。");

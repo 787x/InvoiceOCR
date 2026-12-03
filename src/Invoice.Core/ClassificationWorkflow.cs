@@ -229,14 +229,15 @@ public sealed class ClassificationWorkflow(Store store, IInvoiceRecognizer recog
             string? version = model?.ClassificationVersion(token);
             if (version is null)
                 return baseResult with { Failure = "Xiaomi-OCR 分类不可用，请检查本地 OCR 设置。" };
+            int? rotation = row.Automatic?.OcrRotation ?? row.Automatic?.Local?.ContentRotation;
             string modelKey = InvoiceClassification.Digest(new { config, Prompt = InvoiceClassification.Prompt(settings, evidence),
-                InvoiceClassification.Version, Model = version });
+                InvoiceClassification.Version, Model = version, OcrRotation = rotation });
             if (!refreshModel && store.CachedClassification(hash, modelKey) is { } cached)
                 return InvoiceClassification.VerifyPrediction(row, settings, evidence,
                     cached with { EvidenceVersion = evidenceVersion, Observation = evidence });
             onModel();
             token.ThrowIfCancellationRequested();
-            var reply = model!.Classify(snapshot, pdf, settings, evidence, token);
+            var reply = model!.Classify(snapshot, pdf, settings, evidence, rotation, token);
             token.ThrowIfCancellationRequested();
             var prediction = baseResult with
             {

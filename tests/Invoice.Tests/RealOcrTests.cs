@@ -25,7 +25,7 @@ public sealed class RealOcrTests(ITestOutputHelper output)
         var settings = InstalledSettings(config!);
         var pdf = new Pdfium();
         var reader = new OcrImageReader(pdf, settings.Rotate);
-        using var ocr = new LocalInvoiceOcr(settings, reader, Path.Combine(InstallDirectory, "Ocr", "paddle_worker.py"));
+        using var ocr = new LocalInvoiceOcr(settings, reader, WorkerPath);
         var clock = Stopwatch.StartNew();
         var version = ocr.Version(default);
         using var folder = new TestFolder();
@@ -75,6 +75,115 @@ public sealed class RealOcrTests(ITestOutputHelper output)
         Assert.Equal(hash, Batch.HashFile(move.Target));
     }
 
+    [InstalledOcrFact]
+    [Trait("Category", "RealOcrResource")]
+    public void InstalledModelReturnsCandidatesWithAResourceReferenceAndInCpuMode()
+    {
+        var config = Environment.GetEnvironmentVariable("INVOICE_DESK_OCR_TEST_CONFIG")!;
+        var original = InstalledSettings(config);
+        var pdf = new Pdfium();
+        var snapshot = PdfFixture.Invoice(reversed: false, upperAmount: "陆拾捌元玖角整", printedNumber: ExpectedNumber);
+        foreach (bool cpu in new[] { false, true })
+        {
+            var settings = original with
+            {
+                GpuLayers = cpu ? 0 : -2, ProjectorOnGpu = !cpu, GpuMemoryMiB = cpu ? 0 : 3072,
+                RetryOom = false, Device = "", Gpu = -1
+            };
+            using var ocr = new LocalInvoiceOcr(settings, new OcrImageReader(pdf, settings.Rotate), WorkerPath);
+            var result = ocr.TestImage(snapshot, true, mainOnly: true, verificationOnly: false, default);
+            output.WriteLine(WorkspaceView.DescribeLocal(result));
+            var reading = Assert.IsType<OcrReading>(result.Local?.Xiaomi);
+            Assert.False(reading.Failed, string.Join(" ", reading.Issues));
+            Assert.NotEmpty(reading.Raw);
+            var execution = Assert.IsType<OcrExecution>(reading.Execution);
+            Assert.False(execution.Reduced);
+            Assert.Equal("stop", execution.FinishReason);
+            if (cpu)
+            {
+                Assert.Equal(0, execution.GpuLayers);
+                Assert.Equal("CPU", execution.ProjectorDevice);
+                Assert.Null(execution.ResourceReferenceMiB);
+            }
+            else
+            {
+                Assert.True(execution.GpuLayers > 0);
+                Assert.Equal("CUDA", execution.ProjectorDevice);
+                Assert.Equal(3072, execution.ResourceReferenceMiB);
+            }
+            output.WriteLine("OCR-RESOURCE " + JsonSerializer.Serialize(execution));
+        }
+    }
+
+    [InstalledOcrFact]
+    [Trait("Category", "RealOcrResource")]
+    public void ExplicitGenerationLimitCanRetryWithTheConfiguredBudget()
+    {
+        var config = Environment.GetEnvironmentVariable("INVOICE_DESK_OCR_TEST_CONFIG")!;
+        var settings = InstalledSettings(config) with { MaxTokens = 8, RetryMaxTokens = 384 };
+        var pdf = new Pdfium();
+        var reader = new OcrImageReader(pdf, settings.Rotate);
+        using var ocr = new LocalInvoiceOcr(settings, reader, WorkerPath);
+        var snapshot = PdfFixture.Invoice(reversed: false, upperAmount: "陆拾捌元玖角整", printedNumber: ExpectedNumber);
+        var result = ocr.TestImage(snapshot, true, mainOnly: true, verificationOnly: false, default);
+        var reading = Assert.IsType<OcrReading>(result.Local?.Xiaomi);
+        var execution = Assert.IsType<OcrExecution>(reading.Execution);
+        Assert.False(reading.Failed, string.Join(" ", reading.Issues));
+        Assert.Equal("stop", execution.FinishReason);
+        Assert.Equal(384, execution.MaxTokens);
+        Assert.Contains("8 → 384", execution.RetryReason);
+        Assert.True(execution.StartupMs > 0);
+        Assert.True(execution.InferenceMs > 0);
+        output.WriteLine(WorkspaceView.DescribeLocal(result));
+    }
+
+    [InstalledOcrFact]
+    [Trait("Category", "RealOcrDirection")]
+    public void OptionalContentRotationConfirmsAnUnmarkedSidewaysInvoice()
+    {
+        var settings = InstalledSettings(Environment.GetEnvironmentVariable("INVOICE_DESK_OCR_TEST_CONFIG")!) with { Rotate = 0, AutoRotate = true };
+        var pdf = new Pdfium();
+        var rotated = new OcrImageReader(pdf, 270).Read(PdfFixture.Invoice(reversed: false,
+            upperAmount: "陆拾捌元玖角整", printedNumber: ExpectedNumber), true, settings.MaxEdge, default);
+        using var ocr = new LocalInvoiceOcr(settings, new OcrImageReader(pdf, 0), WorkerPath);
+        var result = ocr.Recognize(rotated.Png, false, null, ocr.Version(default) ?? "", default);
+        output.WriteLine(WorkspaceView.DescribeLocal(result));
+        AssertNormal(result, PdfFixture.Buyer);
+        Assert.Equal(90, result.Local?.ContentRotation);
+    }
+
+    [InstalledOcrFact]
+    [Trait("Category", "RealOcrPages")]
+    public void VerificationOnlyTestsEveryPdfPageAndTiffFrame()
+    {
+        var settings = InstalledSettings(Environment.GetEnvironmentVariable("INVOICE_DESK_OCR_TEST_CONFIG")!);
+        var pdf = new Pdfium();
+        var reader = new OcrImageReader(pdf, 0);
+        using var ocr = new LocalInvoiceOcr(settings, reader, WorkerPath);
+        var pdfResult = ocr.TestImage(PdfFixture.Invoice(pages: 2), true, false, true, default);
+        var tiff = new TiffBitmapEncoder();
+        var first = pdf.Render(PdfFixture.Invoice(), 0, 1280);
+        var pixels = BitmapSource.Create(first.Width, first.Height, 96, 96, System.Windows.Media.PixelFormats.Bgr32, null, first.Bgra, first.Width * 4);
+        tiff.Frames.Add(BitmapFrame.Create(pixels));
+        tiff.Frames.Add(BitmapFrame.Create(pixels));
+        using var buffer = new MemoryStream();
+        tiff.Save(buffer);
+        var tiffResult = ocr.TestImage(buffer.ToArray(), false, false, true, default);
+        foreach (var result in new[] { pdfResult, tiffResult })
+        {
+            var pages = Assert.IsType<OcrPageResult[]>(result.Local?.Pages);
+            Assert.Equal(new[] { 1, 2 }, pages.Select(page => page.Page));
+            Assert.All(pages, page =>
+            {
+                Assert.False(page.Result.IsTrusted);
+                Assert.Null(page.Result.Local?.Xiaomi);
+                var reading = Assert.IsType<OcrReading>(page.Result.Local?.Paddle);
+                Assert.False(reading.Failed, string.Join(" ", reading.Issues));
+                Assert.Equal("CPU / ONNX Runtime", reading.Execution?.Device);
+            });
+        }
+    }
+
     [InstalledOcrFact(extended: true)]
     [Trait("Category", "RealOcrExtended")]
     public void DetectsRotatedAndCompressedImageInvoices()
@@ -84,7 +193,7 @@ public sealed class RealOcrTests(ITestOutputHelper output)
         var pdf = new Pdfium();
         var reader = new OcrImageReader(pdf, 0);
         CodecManager.Configure(codecs => codecs.UseLibwebp());
-        using var ocr = new LocalInvoiceOcr(settings, reader, Path.Combine(InstallDirectory, "Ocr", "paddle_worker.py"));
+        using var ocr = new LocalInvoiceOcr(settings, reader, WorkerPath);
         string? version = ocr.Version(default);
         var page = reader.Read(PdfFixture.Invoice(reversed: false, printedNumber: ExpectedNumber, upperAmount: "陆拾捌元玖角整"),
             true, settings.MaxEdge, default);
@@ -151,7 +260,7 @@ public sealed class RealOcrTests(ITestOutputHelper output)
         var settings = InstalledSettings(Environment.GetEnvironmentVariable("INVOICE_DESK_OCR_TEST_CONFIG")!);
         var pdf = new Pdfium();
         var reader = new OcrImageReader(pdf, settings.Rotate);
-        using var ocr = new LocalInvoiceOcr(settings, reader, Path.Combine(InstallDirectory, "Ocr", "paddle_worker.py"));
+        using var ocr = new LocalInvoiceOcr(settings, reader, WorkerPath);
         using var folder = new TestFolder();
         using var store = new Store(folder.Database);
         var tracked = new TrackedClassification(ocr);
@@ -264,6 +373,9 @@ public sealed class RealOcrTests(ITestOutputHelper output)
 
     private static string InstallDirectory =>
         Environment.GetEnvironmentVariable("INVOICE_DESK_OCR_INSTALL_DIR") ?? AppContext.BaseDirectory;
+
+    private static string WorkerPath => Environment.GetEnvironmentVariable("INVOICE_DESK_OCR_WORKER") ??
+        Path.Combine(InstallDirectory, "Ocr", "paddle_worker.py");
 
     private static LocalOcrSettings InstalledSettings(string config) =>
         OcrInstallation.Resolve(JsonSerializer.Deserialize<LocalOcrSettings>(File.ReadAllText(config))!, InstallDirectory);
