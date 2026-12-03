@@ -44,6 +44,8 @@ public static partial class OcrFields
         Regex.IsMatch(Normalize.Compact(block.Text), $@"\A(?:{InvoiceTitle})\z");
     private const string AmountValue = @"[-−¥￥]?[¥￥−-]?[0-9][0-9,.]*";
     private const string TaxLabel = @"(?:统一社会信用代码(?:/纳税人识别号)?|纳税人识别号|税号):?";
+    internal const string BuyerMarker = @"\A(?:购买(?:方(?:信息)?)?|购方):?\z|\A购买方信息:";
+    internal const string SellerMarker = @"\A(?:销售(?:方(?:信息)?)?|销方):?\z|\A销售方信息:";
     private const ConfirmedFields All = ConfirmedFields.Identity | ConfirmedFields.Date | ConfirmedFields.Amount | ConfirmedFields.BuyerTaxId;
     private static readonly string[] Keys = ["InvoiceNumber", "InvoiceDate", "TotalAmount", "BuyerTaxId", "Type", "InvoiceCount",
         "Code", "BuyerName", "SellerTaxId", "NetAmount", "TaxAmount", "UpperTotal"];
@@ -104,8 +106,8 @@ public static partial class OcrFields
         var total = Hits("价税合计(?:\\(大写\\))?:?");
         var small = Hits("\\(小写\\):?");
         var tax = Hits(TaxLabel);
-        var buyer = Hits(@"\A(?:购买(?:方(?:信息)?)?|购方):?\z|\A购买方信息:");
-        var seller = Hits(@"\A(?:销售(?:方(?:信息)?)?|销方):?\z|\A销售方信息:");
+        var buyer = Hits(BuyerMarker);
+        var seller = Hits(SellerMarker);
         var cardinality = titles.Length > 1 || number.Length > 1
             ? Cardinality.Multiple
             : titles.Length == 1 && number.Length == 1 && total.Length == 1 && small.Length == 1 &&

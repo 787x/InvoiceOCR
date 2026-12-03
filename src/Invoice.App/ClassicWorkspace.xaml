@@ -79,9 +79,11 @@
                 <TextBlock Text="搜索" VerticalAlignment="Center" Margin="0,0,7,4"/>
                 <TextBox x:Name="Search" Width="140" Margin="0,0,7,4" AutomationProperties.Name="搜索文件名、号码或税号"/>
                 <ComboBox x:Name="Filter" Width="143" Margin="0,0,12,4" AutomationProperties.Name="处理状态筛选"/>
+                <ComboBox x:Name="CategoryFilter" Width="110" Margin="0,0,12,4" AutomationProperties.Name="消费分类筛选"/>
                 <StackPanel Orientation="Horizontal" IsEnabled="{Binding Idle}">
                     <Button x:Name="RetryOcr" Content="重跑本地 OCR" IsEnabled="{Binding HasSelection}"/>
                     <Button x:Name="Review" Content="人工复核" IsEnabled="{Binding HasSelection}"/>
+                    <Button x:Name="Classification" Content="发票分类…" IsEnabled="{Binding HasJob}"/>
                     <Button x:Name="Export" Content="导出 Excel" IsEnabled="{Binding Finished}"/>
                     <Button x:Name="Rename" Content="预览重命名" IsEnabled="{Binding Finished}"/>
                     <Button x:Name="Undo" Content="撤销重命名…" IsEnabled="{Binding HasJob}"/>
@@ -94,6 +96,7 @@
                     <DataGridTextColumn Header="发票号码" Binding="{Binding Fields.InvoiceNumber}" Width="162"/>
                     <DataGridTextColumn Header="开票日期" Binding="{Binding Fields.InvoiceDate, StringFormat=yyyy-MM-dd}" Width="96"/>
                     <DataGridTextColumn Header="价税合计" Binding="{Binding Fields.TotalAmount, StringFormat=0.00}" Width="90"/>
+                    <DataGridTextColumn Header="分类" Binding="{Binding Category}" Width="84"/>
                     <DataGridTextColumn Header="购买方税号" Binding="{Binding Fields.BuyerTaxId}" Width="156"/>
                     <DataGridTextColumn Header="来源" Binding="{Binding Source}" Width="102"/>
                     <DataGridTextColumn Header="处理状态" Binding="{Binding Status}" Width="148"/>

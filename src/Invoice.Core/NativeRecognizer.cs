@@ -122,7 +122,61 @@ public sealed class NativeRecognizer(Pdfium pdf) : IInvoiceRecognizer
         }
         var state = reasons.Count == 0 ? RecognitionState.Native :
             (glyphs.Length < 12 && cardinality != Cardinality.Multiple ? RecognitionState.NeedsOcr : RecognitionState.Review);
-        return new(state, "PDFium 原生文本", Version, cardinality, fields, [.. evidence], [.. reasons], confirmed);
+        return new(state, "PDFium 原生文本", Version, cardinality, fields, [.. evidence], [.. reasons], confirmed,
+            ClassificationEvidence: state == RecognitionState.Native ? ReadCategoryEvidence() : null);
+
+        CategoryEvidence ReadCategoryEvidence()
+        {
+            string? sellerName = null;
+            var names = Find(lines.Where(l => l.Y > parties[1].Line.Y && l.Y < parties[1].Line.Y + 6 * unit),
+                @"名称:?").Where(h => h.Left >= sellerMarker!.Right && h.Left >= parties[1].Left - unit).ToArray();
+            if (names is [{ } sellerLabel])
+            {
+                var name = ReadToken(sellerLabel.Line, sellerLabel.Match.Index + sellerLabel.Match.Length,
+                    sellerLabel.Line.Characters.Length, sellerLabel.Left, useBaseline: false);
+                if (name.Length > 0 && name.All(IsVisible)) sellerName = string.Concat(name.Select(g => g.Text));
+            }
+
+            var excluded = CategoryLayout.Exclusions(lines.Select(l => l.Text));
+            var headers = Find(lines, CategoryLayout.ItemHeader).Where(IsRegionLabel).ToArray();
+            if (headers is not [{ } header] || header.Line.Y >= parties.Min(p => p.Line.Y) - unit ||
+                header.Line.Y <= totalLines[0].Y + unit) return Unknown();
+            var next = Find([header.Line], CategoryLayout.NextColumn).Where(h => h.Left > header.Left + 3 * unit)
+                .OrderBy(h => h.Left).FirstOrDefault();
+            var summaryLines = summary.Where(l => l.Y < header.Line.Y && l.Text.StartsWith("合计", StringComparison.Ordinal)).ToArray();
+            if (next is null || summaryLines is not [{ } end]) return Unknown();
+            // The next column's heading is centered inside that column. Leave a margin before it.
+            double right = next.Left - unit;
+            var items = new List<string>();
+            bool complete = true;
+            foreach (var line in lines.Where(l => l.Y < header.Line.Y - unit / 2 && l.Y > end.Y + unit / 2))
+            {
+                var characters = line.Characters.Distinct().Where(g => g.Left < right).ToArray();
+                if (characters.Length == 0 || !characters.All(IsVisible) ||
+                    characters.Any(g => g.Left < header.Left - 12 * unit || g.Right > right) ||
+                    !IsContinuous(characters, 2.5 * unit))
+                {
+                    complete = false;
+                    continue;
+                }
+                var item = string.Concat(characters.Select(g => g.Text));
+                if (items.Count == 24 || item.Length > 160 || CategoryLayout.IsNonItem(item))
+                {
+                    complete = false;
+                    continue;
+                }
+                items.Add(item);
+            }
+            // Raster or outlined text can occupy an apparent blank in the text layer.
+            bool clearItemRegion = page.GraphicBounds is { } graphics && !graphics.Any(bounds =>
+                bounds.Right > header.Left - 12 * unit && bounds.Left < right &&
+                bounds.Top > end.Y + unit && bounds.Bottom < header.Line.Y - unit);
+            return new([.. items], sellerName, complete && clearItemRegion,
+                ConfirmedEmpty: complete && items.Count == 0 && clearItemRegion,
+                ExcludedText: excluded, LayoutVersion: CategoryLayout.Version);
+
+            CategoryEvidence Unknown() => new([], sellerName, ExcludedText: excluded, LayoutVersion: CategoryLayout.Version);
+        }
 
         bool InHeader(Hit label) => titles.Length == 1 &&
             label.Left > (titles[0].Left + titles[0].Glyphs(titles[0].Match).Max(g => g.Right)) / 2 &&

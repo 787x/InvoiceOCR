@@ -48,9 +48,9 @@ public class WorkflowTests
         using (var book = new XLWorkbook(output))
         {
             var sheet = book.Worksheet("合格发票");
-            Assert.Equal(3, sheet.LastColumnUsed()!.ColumnNumber());
-            Assert.Equal(3, sheet.LastRowUsed()!.RowNumber());
-            Assert.Equal(2, sheet.RowsUsed().Skip(1).Count());
+            Assert.Equal(4, sheet.LastColumnUsed()!.ColumnNumber());
+            Assert.Equal(4, sheet.LastRowUsed()!.RowNumber());
+            Assert.Equal(2, sheet.Table("QualifiedInvoices").DataRange.RowsUsed().Count());
             Assert.Equal(XLDataType.Text, sheet.Cell("A2").DataType);
             Assert.Equal(PdfFixture.Number(123), sheet.Cell("A2").GetString());
             Assert.Equal(PdfFixture.Number(126), sheet.Cell("A3").GetString());
@@ -511,7 +511,7 @@ public class WorkflowTests
     {
         new ExcelExport(store).Save(job, output);
         using var workbook = new XLWorkbook(output);
-        Assert.Equal(numbers, workbook.Worksheet("合格发票").RowsUsed().Skip(1).Select(row => row.Cell(1).GetString()));
+        Assert.Equal(numbers, workbook.Worksheet("合格发票").Table("QualifiedInvoices").DataRange.RowsUsed().Select(row => row.Cell(1).GetString()));
     }
 
     [Fact]
@@ -546,7 +546,7 @@ public class WorkflowTests
         Assert.Equal(XLDataType.Number, duplicates.Cell("I3").DataType);
         Assert.Equal(71m, duplicates.Cell("I3").GetValue<decimal>());
         Assert.Equal("0.00", duplicates.Cell("I3").Style.NumberFormat.Format);
-        Assert.Equal(3, book.Worksheet("合格发票").LastColumnUsed()!.ColumnNumber());
+        Assert.Equal(4, book.Worksheet("合格发票").LastColumnUsed()!.ColumnNumber());
     }
 
     [Fact]
@@ -711,7 +711,7 @@ public class WorkflowTests
         var workbook = Path.Combine(temp.Root, "targets.xlsx");
         new ExcelExport(store).Save(job, workbook, () => batch.CheckCurrent(job));
         using (var book = new XLWorkbook(workbook))
-            Assert.Equal(2, book.Worksheet("合格发票").RowsUsed().Skip(1).Count());
+            Assert.Equal(2, book.Worksheet("合格发票").Table("QualifiedInvoices").DataRange.RowsUsed().Count());
         Assert.Equal(2, new Renaming(store).Plan(job).Count);
 
         job = batch.Revalidate(job, $"{PdfFixture.Seller}；{PdfFixture.Buyer}");

@@ -20,7 +20,7 @@ public sealed class WpfWorkflowTests
     public async Task WindowRemainsResponsiveAndCanPauseResumePreviewReviewAndRename()
     {
         using var temp = new TestFolder();
-        temp.Write("0000-正常.pdf", PdfFixture.Invoice());
+        temp.Write("0000-正常.pdf", PdfFixture.Invoice(items: ["*餐饮服务*餐费"]));
         temp.Write("0001-需要复核.pdf", PdfFixture.Invoice(124, missingDate: true));
         temp.Write("0002-图片.webp", Convert.FromBase64String("UklGRh4AAABXRUJQVlA4TBEAAAAvD8ACAAdQrXqUrP+BiOh/AAA="));
         for (int i = 0; i < 500; i++) temp.Write($"item-{i:D4}.png", [(byte)i]);
@@ -51,6 +51,8 @@ public sealed class WpfWorkflowTests
                     Assert.Equal(historyFolder, ((TextBox)window.FindName("Folder")).Text);
                     Assert.Equal(PdfFixture.Buyer, ((TextBox)window.FindName("TaxId")).Text);
                     Assert.False(((CheckBox)window.FindName("Recursive")).IsChecked);
+                    Assert.Contains(Children<Button>(window), button =>
+                        Equals(button.Content, "导出 Excel…") && button.IsVisible && button.IsEnabled);
                     var saveTaxes = InDialog(app, "软件设置", dialog =>
                     {
                         var input = Children<TextBox>(dialog).Single(box =>
@@ -60,6 +62,23 @@ public sealed class WpfWorkflowTests
                     });
                     Click(window, "设置");
                     await saveTaxes;
+                    await WaitFor(() => vm.Idle);
+                    var saveCategories = InDialog(app, "软件设置", async settings =>
+                    {
+                        var editor = InDialog(app, "发票分类设置", dialog =>
+                        {
+                            Click(dialog, "新增");
+                            Children<TextBox>(dialog).Single(box =>
+                                System.Windows.Automation.AutomationProperties.GetName(box) == "名称").Text = "项目报销";
+                            Click(dialog, "上移");
+                            Click(dialog, "保存分类设置");
+                        });
+                        Click(settings, "发票分类设置…");
+                        await editor;
+                        Click(settings, "保存设置");
+                    });
+                    Click(window, "设置");
+                    await saveCategories;
                     await WaitFor(() => vm.Idle);
                     using (var store = new Store(temp.Database))
                         Assert.Equal($"{PdfFixture.Buyer}, {PdfFixture.Seller}", store.ReadPreferences().SavedBuyerTaxIds);
@@ -91,6 +110,7 @@ public sealed class WpfWorkflowTests
                     Assert.Empty(vm.Job.Settings.BuyerTaxId);
                     Assert.Equal(503, vm.Rows.Count);
                     Assert.Single(vm.Rows, r => r.Validation == ValidationState.Qualified);
+                    Assert.Equal("餐饮", vm.Rows[0].Category);
                     var grid = (DataGrid)window.FindName("Results");
                     Assert.True(grid.EnableRowVirtualization);
                     CaptureIfRequested(window);
@@ -104,14 +124,28 @@ public sealed class WpfWorkflowTests
                         var date = Children<TextBox>(dialog).Single(x =>
                             System.Windows.Automation.AutomationProperties.GetName(x).StartsWith("开票日期"));
                         date.Text = "2026-12-01";
-                        Children<CheckBox>(dialog).Single().IsChecked = true;
+                        CategoryChoice(dialog).SelectedItem = "项目报销";
+                        Children<CheckBox>(dialog).Single(box => box.Content?.ToString()?.StartsWith("我已") == true).IsChecked = true;
                         Click(dialog, "保存并重新校验");
                     });
                     Click(window, "人工复核…");
                     await review;
                     await WaitFor(() => vm.Idle);
                     Assert.Equal(2, vm.Rows.Count(r => r.Validation == ValidationState.Qualified));
+                    Assert.Equal("项目报销", vm.Rows[1].Category);
                     await ReviewModelConflict(vm.Rows[1]);
+
+                    grid.SelectedItem = vm.Rows[0];
+                    await ChangeCategory("住宿");
+                    Assert.Equal("住宿", vm.Rows[0].Category);
+                    var searchTools = (Expander)window.FindName("SearchTools");
+                    searchTools.IsExpanded = true;
+                    var categoryFilter = (ComboBox)window.FindName("CategoryFilter");
+                    categoryFilter.SelectedItem = "住宿";
+                    Assert.Single(grid.Items.OfType<InvoiceRow>());
+                    categoryFilter.SelectedIndex = 0;
+                    searchTools.IsExpanded = false;
+                    grid.SelectedItem = vm.Rows[0];
 
                     Task rename = InDialog(app, "重命名计划", dialog => Click(dialog, "执行 2 项重命名"));
                     Click(window, "按金额改名…");
@@ -148,6 +182,12 @@ public sealed class WpfWorkflowTests
                     Assert.Equal(Visibility.Visible, ((FrameworkElement)window.FindName("ClassicHost")).Visibility);
                     await WaitFor(() => vm.Preview is BitmapSource);
                     CaptureIfRequested(window, "-classic");
+                    await ChangeCategory("交通");
+                    Assert.Equal("交通", vm.Rows[0].Category);
+                    var classic = Assert.IsType<ClassicWorkspace>(((ContentControl)window.FindName("ClassicHost")).Content);
+                    classic.CategoryFilter.SelectedItem = "交通";
+                    Assert.Single(classic.Results.Items.OfType<InvoiceRow>());
+                    classic.CategoryFilter.SelectedIndex = 0;
                     using (var store = new Store(temp.Database))
                     {
                         Assert.True(store.ReadPreferences().ClassicLayout);
@@ -201,6 +241,21 @@ public sealed class WpfWorkflowTests
                         await PauseActualOcr();
                     completed.SetResult();
 
+                    static ComboBox CategoryChoice(Window dialog) => Children<ComboBox>(dialog).Single(box =>
+                        System.Windows.Automation.AutomationProperties.GetName(box) == "消费分类");
+
+                    async Task ChangeCategory(string name)
+                    {
+                        var change = InDialog(app, "发票分类", dialog =>
+                        {
+                            CategoryChoice(dialog).SelectedItem = name;
+                            Click(dialog, "保存人工分类");
+                        });
+                        Click(window, "发票分类…");
+                        await change;
+                        await WaitFor(() => vm.Idle);
+                    }
+
                     async Task ReviewModelConflict(InvoiceRow row)
                     {
                         var fields = row.Fields;
@@ -218,7 +273,7 @@ public sealed class WpfWorkflowTests
                                 Local = new(null, xiaomi, paddle, ["价税合计不一致。"], null)
                             }
                         };
-                        var review = new ReviewDialog(reviewRow, new Pdfium()) { Owner = window };
+                        var review = new ReviewDialog(reviewRow, new Pdfium(), categories: vm.Job!.Categories) { Owner = window };
                         var verify = InDialog(app, "人工复核", async dialog =>
                         {
                             await WaitFor(() => ReviewPreview(dialog).Source is not null);
@@ -233,12 +288,14 @@ public sealed class WpfWorkflowTests
                                 System.Windows.Automation.AutomationProperties.GetName(box) == "价税合计小写");
                             Assert.Equal("68.90", price.Text);
                             price.Text = "69.00";
-                            Children<CheckBox>(dialog).Single().IsChecked = true;
+                            Children<CheckBox>(dialog).Single(box => Equals(box.Content, "将所选分类保存为人工分类")).IsChecked = true;
+                            Children<CheckBox>(dialog).Single(box => box.Content?.ToString()?.StartsWith("我已") == true).IsChecked = true;
                             Click(dialog, "保存并重新校验");
                         });
                         Assert.True(review.ShowDialog());
                         await verify;
                         Assert.Equal(69.00m, review.Reviewed!.TotalAmount);
+                        Assert.Equal(row.Category, review.CategoryChoice);
                     }
 
                     async Task PauseActualOcr()

@@ -14,7 +14,10 @@ public readonly record struct PageBounds(double Left, double Bottom, double Righ
     public double Height => Top - Bottom;
     public bool IsValid => double.IsFinite(Width) && double.IsFinite(Height) && Width > 0 && Height > 0;
 }
-public record PdfPage(double Width, double Height, int Rotation, IReadOnlyList<Glyph> Glyphs, PageBounds? VisibleBounds = null);
+public record PdfPage(double Width, double Height, int Rotation, IReadOnlyList<Glyph> Glyphs, PageBounds? VisibleBounds = null)
+{
+    internal IReadOnlyList<PageBounds>? GraphicBounds { get; init; }
+}
 public record PageImage(int Width, int Height, int PageCount, byte[] Bgra, PageBounds? Bounds = null, int Rotation = 0);
 public interface IPdfPageRenderer
 {
@@ -80,9 +83,33 @@ public sealed class Pdfium : IPdfPageRenderer
             // PDFium supplies the MediaBox/CropBox intersection in the same page space as character boxes.
             PageBounds? bounds = Native.FPDF_GetPageBoundingBox(page.Handle, out var box) != 0
                 ? new(box.Left, box.Bottom, box.Right, box.Top) : null;
-            return (count, rotation % 2 == 0 ? new(width, height, rotation, glyphs, bounds) :
-                new(height, width, rotation, glyphs, bounds));
+            var result = rotation % 2 == 0 ? new PdfPage(width, height, rotation, glyphs, bounds) :
+                new PdfPage(height, width, rotation, glyphs, bounds);
+            if (count == 1 && glyphs.Count > 0) result = result with { GraphicBounds = PageGraphics(page.Handle, token) };
+            return (count, result);
         }
+    }
+
+    private static IReadOnlyList<PageBounds>? PageGraphics(nint page, CancellationToken token)
+    {
+        int count = Native.FPDFPage_CountObjects(page);
+        if (count is < 0 or > 10_000) return null;
+        var graphics = new List<PageBounds>();
+        for (int i = 0; i < count; i++)
+        {
+            if (i % 256 == 0) token.ThrowIfCancellationRequested();
+            var item = Native.FPDFPage_GetObject(page, i);
+            if (item == 0) return null;
+            int type = Native.FPDFPageObj_GetType(item);
+            if (type == 1) continue; // FPDF_PAGEOBJ_TEXT is covered by the glyphs.
+            // Simple rules and rectangles are common table borders. Complex paths can contain outlines.
+            if (type == 2 && Native.FPDFPath_CountSegments(item) is >= 0 and <= 5) continue;
+            if (Native.FPDFPageObj_GetBounds(item, out var left, out var bottom, out var right, out var top) == 0)
+                return null;
+            var bounds = new PageBounds(left, bottom, right, top);
+            if (bounds.IsValid) graphics.Add(bounds);
+        }
+        return graphics;
     }
 
     public PageImage Render(ReadOnlyMemory<byte> document, int pageIndex, int maxEdge = 1600)
@@ -163,6 +190,11 @@ public sealed class Pdfium : IPdfPageRenderer
         [DllImport(Dll)] internal static extern nint FPDF_LoadPage(nint doc, int page);
         [DllImport(Dll)] internal static extern void FPDF_ClosePage(nint page);
         [DllImport(Dll)] internal static extern int FPDFPage_GetRotation(nint page);
+        [DllImport(Dll)] internal static extern int FPDFPage_CountObjects(nint page);
+        [DllImport(Dll)] internal static extern nint FPDFPage_GetObject(nint page, int index);
+        [DllImport(Dll)] internal static extern int FPDFPageObj_GetType(nint item);
+        [DllImport(Dll)] internal static extern int FPDFPath_CountSegments(nint path);
+        [DllImport(Dll)] internal static extern int FPDFPageObj_GetBounds(nint item, out float left, out float bottom, out float right, out float top);
         [DllImport(Dll)] internal static extern float FPDF_GetPageWidthF(nint page);
         [DllImport(Dll)] internal static extern float FPDF_GetPageHeightF(nint page);
         [DllImport(Dll)] internal static extern int FPDF_GetPageBoundingBox(nint page, out NativeRect rect);

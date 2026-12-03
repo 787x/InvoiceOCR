@@ -37,6 +37,34 @@ Xiaomi 模型使用 Qwen3.5 多模态 GGUF、匹配的视觉投影器和 llama.c
 
 [llama.cpp b10568](https://github.com/ggml-org/llama.cpp/releases/tag/b10568) · [Xiaomi-OCR-0](https://github.com/xiaomi-research/Xiaomi-OCR-0) · [prithivMLmods 权重](https://huggingface.co/prithivMLmods/Xiaomi-OCR-0-GGUF/tree/7bbfa072e0f3d70ac722e26fbccef5b9f64b7121) · [xzl01 F16 投影器](https://github.com/xzl01/Xiaomi-OCR-0-GGUF/releases/tag/v1.0.0) · [richardyoung 量化](https://huggingface.co/richardyoung/Xiaomi-OCR-0-GGUF/tree/a0cb6d2813d1bf778f06d22bb7a78e35bc4287b8) · [PaddleOCR 文档](https://www.paddleocr.ai/latest/en/version3.x/algorithm/PP-OCRv6/PP-OCRv6.html)
 
+## 消费分类
+
+规则根据完整项目名称或星号标注的税收分类简称精确匹配。可靠原生 PDF 使用 PDFium 字形位置区分购销方、项目表头和合计区域。扫描 PDF 和图片复用已取得的 PP-OCRv6 文字框。只有可靠项目都归入同一类别时，规则才给出结果，例如「手机充电器」不会命中车辆充电服务。配置较宽的类别时，可在关键词或说明中列明能覆盖的商品与服务项目。
+
+确认项目栏为空时直接保留待分类。项目区域无法定位、被图形覆盖或文字不完整时仍可使用图像分类。已经独立核对的引用与仅由模型读到的引用会分别标示。扫描件使用可靠的购销方区域和文字框补充采购方、销售方及备注，同一行或相邻文字框的标签和值可以合并。仅引用这些非项目文字会转为待分类。
+
+规则关键词提供快速匹配，模型根据类别说明和实际用途判断语义。税收分类简称可与报销类别不同，例如会议茶歇可归入会议费。模型须考虑全部项目。已有多条独立明细时，响应需为每条明细附上可核对的摘录；程序核对引用和已配置的排除项，类别说明可使用自然语言。兜底可指定任意名称，用于消费性质明确且无具体候选类别适用的情况。
+
+Xiaomi 分类使用本地单页图像和定位到的项目摘录。它复用 KIE 的 llama-server、设备设置、超时、取消和显存保护，以独立请求提交候选名称、说明及明确排除项。命中已知完整项目名的关键词可作为参考示例。分类响应最多生成 256 token，沿用既有上下文和图像参数。完整请求超过预算或上下文容量时会提示缩减分类设置或人工确认。规则命中的原生 PDF 可直接完成分类。
+
+分类请求以动态 JSON Schema 约束当前类别和 null。固定的 b10568 版本将 enum（含 null）及 anyOf 转成语法约束，C# 另外检查结束状态、字段、类型、类别和引用。SQLite 单独保存规则结果和模型原始预测。模型缓存命中后会按当前字段和项目证据重新验证，人工复核时也执行同样的检查。自动分类开关与候选配置独立。旧版自动结果会显示为待分类，人工分类和核心 OCR 缓存继续使用。 [固定版本的 Schema 转换实现](https://github.com/ggml-org/llama.cpp/blob/873e5d8e39feb34a376e0efd01bf3f665dfffeb5/common/json-schema-to-grammar.cpp)
+
+在已配置现有实模验收环境的 Windows 机器上可执行 `dotnet test InvoiceDesk.slnx --filter 'Category=RealClassification' --logger 'console;verbosity=detailed'`。该测试用合成发票覆盖原生 PDF、扫描 PDF、PNG、自定义类别和证据不足，并打印分类结果、耗时和 llama.cpp 记录的 CUDA 缓冲区。整卡峰值需要独立采样，日志缓冲区只反映部分显存使用。
+
+2026-12-03 在 RTX 5070 Laptop（驱动 616.92）上以默认 Q4_K_M、F16 投影器、CUDA 卸载 20 层、CPU 投影和 4096 上下文完成实模分类测试。
+
+| 合成样本 | 结果 | 分类请求耗时 |
+| --- | --- | ---: |
+| 餐饮原生 PDF | 餐饮 | 12.18 秒 |
+| 住宿扫描 PDF | 住宿 | 10.61 秒 |
+| 交通 PNG | 交通 | 10.76 秒 |
+| 会议茶歇原生 PDF | 命中含引号、通配符和换行的自定义名称 | 11.92 秒 |
+| 项目空白的原生 PDF | 待分类，拒绝仅凭销售方得出的分类 | 10.80 秒 |
+
+整组复用同一 llama-server 进程，整卡采样峰值为 778 MiB，llama.cpp 记录的缓冲区约 517 MiB。首个请求包含启动开销，表中时间为分类请求自身。此次使用合成票进行功能验证，未在 MX150 上复测分类峰值。原有双 OCR 实模测试在本机出现价税合计分歧，使用同一配置在未改动的 main 上复现，均进入复核。
+
+分类可靠性修复后，在同一设备用八张合成票复测。餐饮、住宿、交通和自定义类别保持预期结果。手机充电器因命中通讯费的排除项目而保留待分类，餐饮与住宿混合项目及无法定位项目栏的票据也保留待分类，确认空白的项目栏跳过了模型请求。实际发出的分类请求耗时约 10.2 至 12.8 秒，整卡采样峰值 760 MiB。
+
 ## MX150 和显存
 
 目标为 Pascal Compute Capability 6.1。Windows 驱动应选同时支持实际 MX150 和 CUDA 12.4 的版本。建议使用支持该 GPU 的 551.78 或更高版本作为起点。预编译 DLL 可先用 `cuobjdump --list-elf ggml-cuda.dll` 和 `cuobjdump --list-ptx ggml-cuda.dll` 检查 `sm_61`。若没有可用的核函数，使用 CUDA 12.4 Update 1 和 VS 2022 v143 14.39（MSVC 19.39）的 x64 开发者终端构建。 [NVIDIA CUDA 12.4 Update 1 驱动要求](https://docs.nvidia.com/cuda/archive/12.4.1/cuda-toolkit-release-notes/) · [CUDA 12.4 Windows 编译器支持](https://docs.nvidia.com/cuda/archive/12.4.1/cuda-installation-guide-microsoft-windows/)

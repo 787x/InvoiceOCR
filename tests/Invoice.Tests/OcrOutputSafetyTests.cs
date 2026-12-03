@@ -43,7 +43,7 @@ public sealed class OcrOutputSafetyTests
         string report = Path.Combine(folder.Root, "conflict.xlsx");
         new ExcelExport(store).Save(job, report, () => batch.CheckCurrent(job));
         using (var workbook = new XLWorkbook(report))
-            Assert.Equal(identityConflict ? 2 : 1, workbook.Worksheet("合格发票").RowsUsed().Count());
+            Assert.Equal(identityConflict ? 1 : 0, workbook.Worksheet("合格发票").Table("QualifiedInvoices").DataRange.RowsUsed().Count());
 
         batch.CompleteReview(job, disputed.Id, Expected, "已核对整个原件");
         Assert.Equal(ValidationState.Qualified, store.GetRow(rows[0].Id).Validation);
@@ -213,7 +213,7 @@ public sealed class OcrOutputSafetyTests
         Assert.Empty(rename.Plan(job));
         export.Save(job, report);
         using (var book = new XLWorkbook(report))
-            Assert.Single(book.Worksheet("合格发票").RowsUsed());
+            Assert.Empty(book.Worksheet("合格发票").Table("QualifiedInvoices").DataRange.RowsUsed());
 
         var failure = new TestOcr(a.Fields) { Fails = true };
         var retry = new Batch(store, source, failure);
@@ -296,7 +296,7 @@ public sealed class OcrOutputSafetyTests
         Assert.Empty(rename.Plan(job));
         string path = Path.Combine(folder.Root, "blocked.xlsx");
         new ExcelExport(store).Save(job, path, () => retry.CheckCurrent(job));
-        using (var book = new XLWorkbook(path)) Assert.Single(book.Worksheet("合格发票").RowsUsed());
+        using (var book = new XLWorkbook(path)) Assert.Empty(book.Worksheet("合格发票").Table("QualifiedInvoices").DataRange.RowsUsed());
 
         if (failure == RecognitionState.OcrFailed)
         {
@@ -441,7 +441,7 @@ public sealed class OcrOutputSafetyTests
         Assert.Empty(new Renaming(store).Plan(job));
         string report = Path.Combine(folder.Root, "conflicts.xlsx");
         new ExcelExport(store).Save(job, report, () => retry.CheckCurrent(job));
-        using (var book = new XLWorkbook(report)) Assert.Single(book.Worksheet("合格发票").RowsUsed());
+        using (var book = new XLWorkbook(report)) Assert.Empty(book.Worksheet("合格发票").Table("QualifiedInvoices").DataRange.RowsUsed());
 
         if (field == "amount" || field == "buyer-name")
         {
@@ -545,7 +545,7 @@ public sealed class OcrOutputSafetyTests
         Assert.Empty(new Renaming(store).Plan(job));
         var report = Path.Combine(folder.Root, "unresolved.xlsx");
         new ExcelExport(store).Save(job, report, () => batch.CheckCurrent(job));
-        using (var book = new XLWorkbook(report)) Assert.Single(book.Worksheet("合格发票").RowsUsed());
+        using (var book = new XLWorkbook(report)) Assert.Empty(book.Worksheet("合格发票").Table("QualifiedInvoices").DataRange.RowsUsed());
 
         if (field == "date")
             batch.CompleteReview(job, id, matching, "已核对原件");

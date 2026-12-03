@@ -106,13 +106,21 @@ internal sealed class SettingsDialog : FormDialog
             if (dialog.ShowDialog() == true) local = dialog.Value;
         };
         Form.Children.Add(ocr);
+        var categories = settings.Classification ?? ClassificationSettings.Defaults;
+        var classification = new Button { Content = "发票分类设置…", HorizontalAlignment = HorizontalAlignment.Left };
+        classification.Click += (_, _) =>
+        {
+            var dialog = new ClassificationSettingsDialog(categories) { Owner = this };
+            if (dialog.ShowDialog() == true) categories = dialog.Value;
+        };
+        Form.Children.Add(classification);
         Buttons("保存设置", () =>
         {
             var normalized = Normalize.OptionalTargetTaxIds(tax.Text);
             var saved = Normalize.OptionalTargetTaxIds(commonTax.Text);
             if (normalized is null || saved is null) { Error(Normalize.TargetTaxIdHint); return; }
             Value = new(normalized, recursive.IsChecked == true, auto.IsChecked == true,
-                software.IsChecked == true, output.Text, layout.SelectedIndex == 1, local, saved);
+                software.IsChecked == true, output.Text, layout.SelectedIndex == 1, local, saved, categories);
             DialogResult = true;
         });
     }

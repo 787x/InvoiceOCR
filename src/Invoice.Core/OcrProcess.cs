@@ -218,7 +218,7 @@ internal sealed class PaddleOcr(LocalOcrSettings settings, string worker) : IDis
     public void Dispose() { process?.Dispose(); process = null; }
 }
 
-internal sealed partial class LlamaOcr(LocalOcrSettings settings, string prompt) : IDisposable
+internal sealed partial class LlamaOcr(LocalOcrSettings settings) : IDisposable
 {
     private const string ModelName = "Xiaomi-OCR-0";
     private OcrProcess? process;
@@ -228,7 +228,49 @@ internal sealed partial class LlamaOcr(LocalOcrSettings settings, string prompt)
     private bool visionCuda;
     private OcrExecution? execution;
 
-    public async Task<OcrReading> Read(OcrPage page, CancellationToken token)
+    public Task<OcrReading> Read(OcrPage page, string prompt, CancellationToken token) =>
+        Request(page, prompt, OcrFields.Schema, settings.MaxTokens,
+            (raw, complete, run, measured) => OcrFields.Xiaomi(raw, device + measured, complete) with
+            {
+                PeakWorkingSetBytes = process!.Process.PeakWorkingSet64,
+                Execution = run
+            },
+            (reason, raw, run, executionDevice) => OcrProcess.Failed(ModelName, executionDevice, reason, raw) with
+            {
+                Execution = run
+            }, token);
+
+    internal async Task<CategoryPrediction> Classify(OcrPage page, ClassificationSettings categories, CategoryEvidence evidence, CancellationToken token)
+    {
+        int items = InvoiceClassification.ItemEvidenceCount(evidence);
+        string prompt = InvoiceClassification.Prompt(categories, evidence);
+        if (items > 24 || Encoding.UTF8.GetByteCount(prompt) > 12_288)
+            return new(null, null, "分类条件和项目明细过长，无法完整提交给模型，请精简分类设置或人工确认。");
+        bool wasReduced = reduced;
+        try
+        {
+            return await Request(page, prompt, InvoiceClassification.Schema(categories, items, evidence), 256,
+                (raw, complete, run, _) => InvoiceClassification.Parse(raw, complete, categories, items) with { Execution = run },
+                (reason, raw, run, _) => raw.Contains("exceed_context_size", StringComparison.OrdinalIgnoreCase) ||
+                    reason.Contains("context size", StringComparison.OrdinalIgnoreCase)
+                    ? new CategoryPrediction(null, null, "当前模型上下文无法容纳发票和完整分类条件，请精简分类设置或人工确认。", Execution: run)
+                    : new CategoryPrediction(null, null, reason, Execution: run, RuntimeFailure: true), token)
+                .ConfigureAwait(false);
+        }
+        finally
+        {
+            // A reduced retry for classification must not change the device settings for later KIE requests.
+            if (reduced != wasReduced)
+            {
+                Dispose();
+                reduced = wasReduced;
+            }
+        }
+    }
+
+    private async Task<T> Request<T>(OcrPage page, string instruction, object schema, int maxTokens,
+        Func<string, bool, OcrExecution, string, T> parse, Func<string, string, OcrExecution?, string, T> failed,
+        CancellationToken token)
     {
         var earlier = new List<int>(1);
         for (int attempt = 0; ; attempt++)
@@ -245,14 +287,14 @@ internal sealed partial class LlamaOcr(LocalOcrSettings settings, string prompt)
                     Content = JsonContent.Create(new
                     {
                         model = ModelName, stream = false, cache_prompt = false,
-                        response_format = new { type = "json_object", schema = OcrFields.Schema },
+                        response_format = new { type = "json_object", schema },
                         chat_template_kwargs = new { enable_thinking = false },
                         temperature = settings.Temperature, top_p = settings.TopP, top_k = settings.TopK,
-                        max_tokens = settings.MaxTokens,
+                        max_tokens = maxTokens,
                         messages = new[] { new { role = "user", content = new object[]
                         {
                             new { type = "image_url", image_url = new { url = "data:image/png;base64," + Convert.ToBase64String(page.Png) } },
-                            new { type = "text", text = prompt }
+                            new { type = "text", text = instruction }
                         } } }
                     })
                 };
@@ -278,10 +320,9 @@ internal sealed partial class LlamaOcr(LocalOcrSettings settings, string prompt)
                 if (used is double mib && mib >= settings.GpuMemoryMiB)
                     throw new InvalidDataException($"CUDA 已记录缓冲区约 {mib:F0} MiB，达到配置目标 {settings.GpuMemoryMiB} MiB。");
                 string measured = used is double estimate ? $" · 日志缓冲区约 {estimate:F0} MiB" : "";
-                return OcrFields.Xiaomi(raw, device + measured,
-                    choice.GetProperty("finish_reason").GetString() == "stop" &&
-                    (!message.TryGetProperty("reasoning_content", out var thinking) || string.IsNullOrWhiteSpace(thinking.GetString()))) with
-                    { PeakWorkingSetBytes = process.Process.PeakWorkingSet64, Execution = execution! with { LogBufferMiB = used, EarlierProcessIds = [.. earlier] } };
+                bool complete = choice.GetProperty("finish_reason").GetString() == "stop" &&
+                    (!message.TryGetProperty("reasoning_content", out var thinking) || string.IsNullOrWhiteSpace(thinking.GetString()));
+                return parse(raw, complete, execution! with { LogBufferMiB = used, EarlierProcessIds = [.. earlier] }, measured);
             }
             catch (Exception e) when (e is IOException or InvalidDataException or InvalidOperationException or JsonException or KeyNotFoundException or
                 Win32Exception or HttpRequestException or SocketException or OperationCanceledException)
@@ -309,7 +350,8 @@ internal sealed partial class LlamaOcr(LocalOcrSettings settings, string prompt)
                 if (oom) reason = "CUDA 显存不足或超出配置目标，可在高级设置中减少显卡卸载层数或关闭显卡视觉投影。" + reason;
                 else if (lastExecution is null && e is not OperationCanceledException)
                     reason = "主识别组件未能启动 CUDA。请检查显卡驱动和设置中指定的 llama-server.exe，再用样本测试。" + reason;
-                return OcrProcess.Failed(ModelName, executionDevice, reason.Length > 3000 ? reason[..3000] : reason, raw) with { Execution = lastExecution is null ? null : lastExecution with { EarlierProcessIds = [.. earlier] } };
+                return failed(reason.Length > 3000 ? reason[..3000] : reason, raw,
+                    lastExecution is null ? null : lastExecution with { EarlierProcessIds = [.. earlier] }, executionDevice);
             }
         }
     }

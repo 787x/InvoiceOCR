@@ -55,7 +55,7 @@ public sealed class RealSamples
         new ExcelExport(store).Save(job, excel);
         using var book = new XLWorkbook(excel);
         var table = book.Worksheet("合格发票");
-        Assert.Equal(2, table.LastRowUsed()!.RowNumber());
+        Assert.Single(table.Table("QualifiedInvoices").DataRange.RowsUsed());
         Assert.Equal(qualified.Fields.InvoiceNumber, table.Cell("A2").GetString());
         Assert.Equal(XLDataType.Text, table.Cell("A2").DataType);
         Assert.Equal(XLDataType.DateTime, table.Cell("B2").DataType);
