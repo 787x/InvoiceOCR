@@ -60,17 +60,35 @@ def main():
     send({"ready": "CPUExecutionProvider"})
     for line in sys.stdin.buffer:
         try:
-            image = cv2.imdecode(np.frombuffer(base64.b64decode(line.strip(), validate=True),
+            header = line.startswith(b"header:")
+            payload = line[7:] if header else line
+            image = cv2.imdecode(np.frombuffer(base64.b64decode(payload.strip(), validate=True),
                                                 dtype=np.uint8), cv2.IMREAD_COLOR)
             if image is None:
                 raise ValueError("PNG decode failed")
+            left = top = 0
+            sx = sy = 1
+            if header:
+                height, width = image.shape[:2]
+                left, right = int(width * .22), int(width * .72)
+                top, bottom = int(height * .02), int(height * .19)
+                crop = image[top:bottom, left:right]
+                if not crop.size:
+                    raise ValueError("Header crop is empty")
+                # The darkest strokes of a red title remain distinct from a brighter overprinted stamp.
+                maximum = crop.max(axis=2)
+                _, strokes = cv2.threshold(maximum, 175, 255, cv2.THRESH_BINARY)
+                scale = min(1.7, 2048 / crop.shape[1], 1024 / crop.shape[0])
+                image = cv2.resize(strokes, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+                sx, sy = image.shape[1] / crop.shape[1], image.shape[0] / crop.shape[0]
+                image = cv2.cvtColor(image, cv2.COLOR_GRAY2BGR)
             result, = ocr.predict(image)
             texts, scores, polygons = result["rec_texts"], result["rec_scores"], result["rec_polys"]
             if len(texts) > 1024 or not len(texts) == len(scores) == len(polygons):
                 raise ValueError("Unexpected OCR result size")
             send({"peakWorkingSetBytes": getattr(psutil.Process().memory_info(), "peak_wset", None),
                   "blocks": [{"Text": text, "Score": float(score),
-                              "Polygon": [{"X": int(x), "Y": int(y)} for x, y in polygon]}
+                              "Polygon": [{"X": left + round(int(x) / sx), "Y": top + round(int(y) / sy)} for x, y in polygon]}
                              for text, score, polygon in zip(texts, scores, polygons)]})
         except Exception as exc:
             fail(exc)

@@ -31,7 +31,7 @@
 
 PP-OCRv6 工作进程直接复用官方检测、裁剪、识别、字典和解码，强制使用 `CPUExecutionProvider`。识别字典位于识别模型的 `inference.yml`。发布基线为 medium。切换 small 时，在准备脚本中使用 `-Variant small`，并在界面选择 small 和对应的两个模型目录。
 
-Xiaomi 模型使用 Qwen3.5 多模态 GGUF、匹配的视觉投影器和 llama.cpp 图像预处理。KIE 提示词在 `src/Invoice.Core/Ocr/invoice-kie.txt`，可在设置中替换。默认使用 GGUF 的 Jinja 模板，发送单图和单条用户消息，关掉思考、提示缓存和上下文检查点，并用该版本支持的 JSON Schema 约束响应。C# 验证生成是否正常结束，并独立检查 JSON、字段类型、字段证据及业务约束。PP-OCRv6 的文本框坐标为处理后图像的像素坐标，原点在左上。关联记录含输出尺寸、原件尺寸、EXIF 方向、追加旋转及 PDF 页框和旋转。Xiaomi 的 KIE 返回文本证据。
+Xiaomi 模型使用 Qwen3.5 多模态 GGUF、匹配的视觉投影器和 llama.cpp 图像预处理。KIE 提示词在 `src/Invoice.Core/Ocr/invoice-kie.txt`，可在设置中替换。默认使用 GGUF 的 Jinja 模板，发送单图和单条用户消息，关掉思考、提示缓存和上下文检查点，并用该版本支持的 JSON Schema 约束响应。C# 验证生成是否正常结束，并独立检查 JSON、字段类型、字段证据及业务约束。PP-OCRv6 的文本框坐标为处理后图像的像素坐标，原点在左上。关联记录含输出尺寸、原件尺寸、EXIF 方向、追加旋转及 PDF 页框和旋转。Xiaomi 的 KIE 返回文本证据。全页复核读不到票头而关键字段已有证据时，PP-OCRv6 会对原页上方局部降低亮色印章干扰，再单独读取票头。仍需两边确认一致的票种与单票条件。主引擎在大写栏重复小写金额时，只在复核引擎读到的中文大写与两边小写金额精确一致的情况下完成金额核对。
 
 [llama.cpp b10568](https://github.com/ggml-org/llama.cpp/releases/tag/b10568) · [Xiaomi-OCR-0](https://github.com/xiaomi-research/Xiaomi-OCR-0) · [prithivMLmods 权重](https://huggingface.co/prithivMLmods/Xiaomi-OCR-0-GGUF/tree/7bbfa072e0f3d70ac722e26fbccef5b9f64b7121) · [xzl01 F16 投影器](https://github.com/xzl01/Xiaomi-OCR-0-GGUF/releases/tag/v1.0.0) · [richardyoung 量化](https://huggingface.co/richardyoung/Xiaomi-OCR-0-GGUF/tree/a0cb6d2813d1bf778f06d22bb7a78e35bc4287b8) · [PaddleOCR 文档](https://www.paddleocr.ai/latest/en/version3.x/algorithm/PP-OCRv6/PP-OCRv6.html)
 

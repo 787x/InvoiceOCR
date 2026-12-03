@@ -6,7 +6,7 @@ namespace Invoice.Core;
 public record OcrPage(byte[] Png, int Width, int Height, int SourceWidth, int SourceHeight, int Orientation, int Page = 1, int ExtraRotation = 0, PageBounds? PdfBounds = null, int PdfRotation = 0);
 public record OcrGeometry(int Page, int Width, int Height, int SourceWidth, int SourceHeight, int Orientation, int ExtraRotation, PageBounds? PdfBounds, int PdfRotation);
 public record OcrPoint(int X, int Y);
-public record OcrBlock(string Text, double Score, OcrPoint[] Polygon);
+public record OcrBlock(string Text, double Score, OcrPoint[] Polygon, bool EnhancedHeader = false);
 public record OcrFieldEvidence(string Field, string Raw, int[] Blocks);
 public record OcrReading(string Engine, string Device, Fields Fields, Cardinality Cardinality, string Raw,
     string[] Issues, OcrBlock[] Blocks, OcrFieldEvidence[] Evidence, bool Failed = false, long? ElapsedMs = null,
@@ -32,6 +32,12 @@ public static partial class OcrFields
     private const string ElectronicTitle = @"电子发票\((?:普通发票|增值税专用发票|专用发票)\)";
     private const string TraditionalTitle = @"增值税(?:电子)?(?:普通|专用)发票";
     private const string InvoiceTitle = ElectronicTitle + "|" + TraditionalTitle;
+    private const string InvalidUpperTotal = "UpperTotal 的值无效。";
+
+    internal static bool ContainsPaddleTitle(OcrBlock block) => Regex.IsMatch(Normalize.Compact(block.Text), InvoiceTitle);
+
+    internal static bool IsEnhancedTitle(OcrBlock block, double minScore) => block.Score >= Math.Max(minScore, .93) &&
+        Regex.IsMatch(Normalize.Compact(block.Text), $@"\A(?:{InvoiceTitle})\z");
     private const string AmountValue = @"[-−¥￥]?[¥￥-]?[0-9][0-9,.]*";
     private const string TaxLabel = @"(?:统一社会信用代码(?:/纳税人识别号)?|纳税人识别号|税号):?";
     private const ConfirmedFields All = ConfirmedFields.Identity | ConfirmedFields.Date | ConfirmedFields.Amount | ConfirmedFields.BuyerTaxId;
@@ -262,8 +268,21 @@ public static partial class OcrFields
         foreach (var f in new[] { a, b, common, common with { UpperTotal = n?.UpperTotal } })
             if (InvoiceRules.AmountProblem(f) is { } issue && !reasons.Contains(issue)) reasons.Add(issue);
         var differences = reasons.ToArray();
-        reasons.AddRange(xiaomi.Issues.Select(i => $"{xiaomi.Engine}：{i}"));
+        // A duplicated Arabic amount supplies no uppercase evidence. Accept it only when the other
+        // engine found a real uppercase text block and both amounts already match it exactly.
+        bool verifiedUpper = common.TotalAmount is decimal agreedTotal &&
+            ChineseAmount.TryRead(b.UpperTotal, out var printedUpper) && printedUpper == agreedTotal &&
+            paddle.Evidence.Any(e => e.Field == nameof(Fields.UpperTotal) && e.Blocks.Length > 0) &&
+            xiaomi.Evidence.Any(e => e.Field == nameof(Fields.UpperTotal) && Normalize.Amount(e.Raw) == agreedTotal);
+        reasons.AddRange(xiaomi.Issues.Where(i => i != InvalidUpperTotal || !verifiedUpper)
+            .Select(i => $"{xiaomi.Engine}：{i}"));
         reasons.AddRange(paddle.Issues.Select(i => $"{paddle.Engine}：{i}"));
+        if (verifiedUpper)
+            xiaomi = xiaomi with
+            {
+                Issues = xiaomi.Issues.Select(i => i == InvalidUpperTotal
+                    ? "此引擎在大写栏重复返回了小写金额。大写核对使用 PP-OCRv6 读取的中文金额。" : i).ToArray()
+            };
         bool failed = xiaomi.Failed || paddle.Failed;
         bool agreed = !failed && reasons.Count == 0 && matches == All;
         return new(failed ? RecognitionState.OcrFailed : agreed ? RecognitionState.LocalConsensus : RecognitionState.LocalDisputed,

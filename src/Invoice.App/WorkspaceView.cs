@@ -150,7 +150,7 @@ public sealed class WorkspaceView : INotifyPropertyChanged
                 foreach (int index in evidence.Blocks)
                 {
                     var block = reading.Blocks[index];
-                    lines.Add($"  {block.Text} · {block.Score:P0} · {string.Join(" ", block.Polygon.Select(p => $"({p.X}, {p.Y})"))}");
+                    lines.Add($"  {block.Text}{(block.EnhancedHeader ? "（增强票头）" : "")} · {block.Score:P0} · {string.Join(" ", block.Polygon.Select(p => $"({p.X}, {p.Y})"))}");
                 }
             }
             if (reading.Raw.Length > 0)

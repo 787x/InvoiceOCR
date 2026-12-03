@@ -124,6 +124,7 @@ internal sealed class PaddleOcr(LocalOcrSettings settings, string worker) : IDis
         deadline.CancelAfter(TimeSpan.FromSeconds(settings.TimeoutSeconds));
         var ct = deadline.Token;
         string raw = "";
+        OcrReading? initial = null;
         try
         {
             if (process is null || process.Process.HasExited)
@@ -138,29 +139,54 @@ internal sealed class PaddleOcr(LocalOcrSettings settings, string worker) : IDis
                 if (ready.RootElement.GetProperty("ready").GetString() != "CPUExecutionProvider")
                     throw new InvalidDataException("未确认 CPU 执行提供程序。");
             }
-            var writer = process.Process.StandardInput;
-            await writer.WriteLineAsync(Convert.ToBase64String(page.Png).AsMemory(), ct).ConfigureAwait(false);
-            await writer.FlushAsync(ct).ConfigureAwait(false);
-            using var result = await Receive(ct).ConfigureAwait(false);
+            string png = Convert.ToBase64String(page.Png);
+            using var result = await Exchange(png, ct).ConfigureAwait(false);
             raw = result.RootElement.GetRawText();
-            var blocks = result.RootElement.GetProperty("blocks").Deserialize<OcrBlock[]>() ?? throw new InvalidDataException("缺少文本框。");
-            if (blocks.Length > 1024 || blocks.Any(b => b is null || b.Text is null || b.Text.Length > 2048 ||
-                !double.IsFinite(b.Score) || b.Score is < 0 or > 1 || b.Polygon is not { Length: 4 } ||
-                b.Polygon.Any(p => p is null || p.X < 0 || p.Y < 0 || p.X > page.Width || p.Y > page.Height)))
-                throw new InvalidDataException("文本框超出输入页面范围，或返回结构无效。");
-            var reading = OcrFields.Paddle(blocks, raw, settings.MinimumScore);
-            return result.RootElement.TryGetProperty("peakWorkingSetBytes", out var memory) &&
-                memory.ValueKind == JsonValueKind.Number && memory.TryGetInt64(out long bytes)
-                ? reading with { PeakWorkingSetBytes = bytes } : reading;
+            var blocks = ReadBlocks(result, page);
+            initial = OcrFields.Paddle(blocks, raw, settings.MinimumScore) with { PeakWorkingSetBytes = PeakWorkingSet(result) };
+            if (initial.Cardinality == Cardinality.Multiple || initial.Fields.InvoiceNumber is null ||
+                initial.Fields.InvoiceDate is null || initial.Fields.TotalAmount is null || blocks.Any(OcrFields.ContainsPaddleTitle))
+                return initial;
+
+            using var header = await Exchange("header:" + png, ct).ConfigureAwait(false);
+            var enhanced = ReadBlocks(header, page).Where(b => OcrFields.IsEnhancedTitle(b, settings.MinimumScore))
+                .Select(b => b with { EnhancedHeader = true }).ToArray();
+            var combined = $"{{\"page\":{raw},\"header\":{header.RootElement.GetRawText()}}}";
+            return OcrFields.Paddle([.. blocks, .. enhanced], combined, settings.MinimumScore) with
+            { PeakWorkingSetBytes = PeakWorkingSet(header) ?? initial.PeakWorkingSetBytes };
         }
         catch (Exception e) when (e is IOException or InvalidDataException or JsonException or InvalidOperationException or
             KeyNotFoundException or Win32Exception or OperationCanceledException)
         {
             Dispose();
             token.ThrowIfCancellationRequested();
-            return OcrProcess.Failed("PP-OCRv6", "CPU 未完成", e is OperationCanceledException ? "CPU OCR 超时。" : e.Message, raw);
+            string reason = e is OperationCanceledException ? "CPU OCR 超时。" : e.Message;
+            return initial is null ? OcrProcess.Failed("PP-OCRv6", "CPU 未完成", reason, raw) :
+                initial with { Issues = [.. initial.Issues, "票头补读未完成。" + reason] };
         }
     }
+
+    private async Task<JsonDocument> Exchange(string input, CancellationToken token)
+    {
+        var writer = process!.Process.StandardInput;
+        await writer.WriteLineAsync(input.AsMemory(), token).ConfigureAwait(false);
+        await writer.FlushAsync(token).ConfigureAwait(false);
+        return await Receive(token).ConfigureAwait(false);
+    }
+
+    private static OcrBlock[] ReadBlocks(JsonDocument result, OcrPage page)
+    {
+        var blocks = result.RootElement.GetProperty("blocks").Deserialize<OcrBlock[]>() ?? throw new InvalidDataException("缺少文本框。");
+        if (blocks.Length > 1024 || blocks.Any(b => b is null || b.Text is null || b.Text.Length > 2048 ||
+            !double.IsFinite(b.Score) || b.Score is < 0 or > 1 || b.Polygon is not { Length: 4 } ||
+            b.Polygon.Any(p => p is null || p.X < 0 || p.Y < 0 || p.X > page.Width || p.Y > page.Height)))
+            throw new InvalidDataException("文本框超出输入页面范围，或返回结构无效。");
+        return blocks;
+    }
+
+    private static long? PeakWorkingSet(JsonDocument result) =>
+        result.RootElement.TryGetProperty("peakWorkingSetBytes", out var memory) &&
+        memory.ValueKind == JsonValueKind.Number && memory.TryGetInt64(out long bytes) ? bytes : null;
 
     private async Task<JsonDocument> Receive(CancellationToken token)
     {

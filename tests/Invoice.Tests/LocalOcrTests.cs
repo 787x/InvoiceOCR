@@ -80,6 +80,7 @@ public sealed class LocalOcrTests
             B("纳税人识别号：" + PdfFixture.Buyer, 60, 155, 300),
             B("纳税人识别号：" + PdfFixture.Seller, 510, 155, 330),
             B("价税合计（大写）", 40, 430, 140), B("（小写）￥68.90", 560, 431, 145),
+            B("陆拾捌元玖角整", 205, 431, 145),
             B("订单号：" + PdfFixture.Number(999), 50, 500, 300)
         ];
         var reading = OcrFields.Paddle(blocks, "cpu", .85);
@@ -87,6 +88,21 @@ public sealed class LocalOcrTests
         Assert.Equal(PdfFixture.Seller, reading.Fields.SellerTaxId);
         Assert.Equal(new[] { 6, 4 }, reading.Evidence.Single(e => e.Field == "BuyerTaxId").Blocks);
         Assert.Equal(RecognitionState.LocalConsensus, OcrFields.Compare("v", Page, null, Read(), reading).State);
+        // A stamped title may be absent from the full-page pass. Only an independently zoned,
+        // high-confidence title is appended by the worker.
+        var enhancedBlock = blocks[0] with { EnhancedHeader = true };
+        Assert.True(OcrFields.IsEnhancedTitle(enhancedBlock, .85));
+        Assert.False(OcrFields.IsEnhancedTitle(enhancedBlock with { Score = .90 }, .85));
+        Assert.False(OcrFields.IsEnhancedTitle(enhancedBlock with { Text = "补充电子发票（普通发票）" }, .85));
+        var withoutHeader = OcrFields.Paddle(blocks[1..], "page", .85);
+        Assert.Equal(Cardinality.Unknown, withoutHeader.Cardinality);
+        var repaired = OcrFields.Paddle([.. blocks[1..], enhancedBlock], "page with enhanced header", .85);
+        Assert.Equal(Cardinality.Single, repaired.Cardinality);
+        Assert.Equal(RecognitionState.LocalConsensus, OcrFields.Compare("v", Page, null, Read("UpperTotal", "68.90"), repaired).State);
+        Assert.Equal(RecognitionState.LocalDisputed, OcrFields.Compare("v", Page, null, Read("UpperTotal", "65.00"), repaired).State);
+        Assert.Equal(RecognitionState.LocalDisputed, OcrFields.Compare("v", Page, null, Read("UpperTotal", "unknown"), repaired).State);
+        Assert.Equal(RecognitionState.LocalDisputed, OcrFields.Compare("v", Page, null, Read("UpperTotal", "68.90"),
+            repaired with { Fields = repaired.Fields with { UpperTotal = null } }).State);
         Assert.Null(OcrFields.Paddle(blocks.Where((_, index) => index != 4).ToArray(), "", .85).Fields.BuyerTaxId);
         blocks[6] = blocks[6] with { Score = .50 };
         Assert.Null(OcrFields.Paddle(blocks, "", .85).Fields.BuyerTaxId);

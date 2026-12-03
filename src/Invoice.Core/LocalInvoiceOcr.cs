@@ -103,7 +103,7 @@ public sealed class LocalInvoiceOcr(LocalOcrSettings settings, IOcrImageReader r
             fingerprint.AppendData(gpuHash);
             fingerprint.AppendData(cpuHash);
             fingerprint.AppendData(Encoding.UTF8.GetBytes(prompt!));
-            version = "local-ocr-1/" + Convert.ToHexString(fingerprint.GetHashAndReset());
+            version = "local-ocr-2/" + Convert.ToHexString(fingerprint.GetHashAndReset());
         }
         versionRead = true;
         return version;
