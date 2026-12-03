@@ -44,6 +44,8 @@
                         <CheckBox x:Name="Recursive" Content="扫描子文件夹" VerticalAlignment="Center" Margin="0,0,14,4"/>
                         <Button x:Name="Start" Content="开始新任务" Background="#17685F" Foreground="White"/>
                         <Button x:Name="Resume" Content="恢复任务／重新扫描" IsEnabled="{Binding HasJob}"/>
+                        <Button x:Name="ReviewQueue" Content="继续复核…"
+                                Visibility="{Binding HasPendingReview, Converter={StaticResource ShowWhenTrue}}"/>
                         <Button x:Name="Revalidate" Content="应用税号并重新校验" IsEnabled="{Binding HasJob}"/>
                     </WrapPanel>
                 </DockPanel>

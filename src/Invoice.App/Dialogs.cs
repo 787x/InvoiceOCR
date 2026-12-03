@@ -58,61 +58,6 @@ internal class FormDialog : Window
         System.Windows.Automation.AutomationProperties.SetName(item, label);
 }
 
-internal sealed class ReviewDialog : FormDialog
-{
-    public Fields? Reviewed { get; private set; }
-    public string Note { get; private set; } = "";
-
-    public ReviewDialog(InvoiceRow row, Action<Window> showInvoice) : base("人工复核", 550, 670)
-    {
-        var f = row.Fields;
-        var open = new Button { Content = "查看原件和详情", HorizontalAlignment = HorizontalAlignment.Left };
-        open.Click += (_, _) => showInvoice(this);
-        Form.Children.Add(open);
-        var number = Field("发票号码", f.InvoiceNumber);
-        var date = Field("开票日期（例如 2026-12-01）", f.InvoiceDate?.ToString("yyyy-MM-dd"));
-        var amount = Field("价税合计小写", Money(f.TotalAmount));
-        var buyer = Field("实际购买方税号", f.BuyerTaxId);
-        var optional = new StackPanel { Margin = new Thickness(0, 5, 0, 0) };
-        var code = Field("发票代码（传统发票必填）", f.Code, parent: optional);
-        var name = Field("购买方名称", f.BuyerName, parent: optional);
-        var net = Field("不含税金额", Money(f.NetAmount), parent: optional);
-        var tax = Field("税额", Money(f.TaxAmount), parent: optional);
-        var upper = Field("价税合计大写", f.UpperTotal, parent: optional);
-        Form.Children.Add(new Expander { Header = "其他发票字段", Content = optional, Margin = new Thickness(0, 0, 0, 6) });
-        var note = Field("复核说明", "");
-        var verified = Toggle("我已查看原件，并确认整个文件只对应这一张发票。", false);
-        Buttons("保存并重新校验", () =>
-        {
-            var n = Normalize.Number(number.Text);
-            var d = Normalize.Date(date.Text);
-            var a = Normalize.Amount(amount.Text);
-            var b = Normalize.TaxId(buyer.Text);
-            var c = Normalize.Compact(code.Text);
-            var netValue = Normalize.Amount(net.Text);
-            var taxValue = Normalize.Amount(tax.Text);
-            if (verified.IsChecked != true)
-                Error("请核对原始文件并确认它只对应一张发票。");
-            else if (n is null || d is null || a is null || b is null ||
-                (c.Length != 0 || n.Length == 8) && (c.Length is not (10 or 12) || !c.All(char.IsAsciiDigit)))
-                Error("请检查发票号码、日期、金额、税号及发票代码。");
-            else if (!string.IsNullOrWhiteSpace(net.Text) && netValue is null ||
-                !string.IsNullOrWhiteSpace(tax.Text) && taxValue is null)
-                Error("请输入有效的不含税金额和税额，或将确实无法确认的字段留空。");
-            else
-            {
-                Reviewed = f with { InvoiceNumber = n, InvoiceDate = d, TotalAmount = a, BuyerTaxId = b,
-                    Code = c.Length == 0 ? null : c, BuyerName = name.Text.Trim(), NetAmount = netValue, TaxAmount = taxValue,
-                    UpperTotal = string.IsNullOrWhiteSpace(upper.Text) ? null : Normalize.Compact(upper.Text) };
-                Note = note.Text.Trim();
-                DialogResult = true;
-            }
-        });
-    }
-
-    private static string? Money(decimal? amount) => amount.HasValue ? Normalize.Money(amount.Value) : null;
-}
-
 internal sealed class SettingsDialog : FormDialog
 {
     public Preferences Value { get; private set; }

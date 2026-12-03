@@ -9,16 +9,24 @@ namespace Invoice.App;
 
 internal sealed class PreviewReader(IPdfPageRenderer renderer)
 {
-    public (BitmapSource Image, int Count) Read(string path, int index, CancellationToken token)
+    public (BitmapSource Image, int Count) Read(string path, int index, CancellationToken token, int maxEdge = 1600, int? reviewRotation = null)
     {
         byte[] bytes = Batch.ReadSnapshot(path, token);
         string extension = Path.GetExtension(path);
         if (extension.Equals(".pdf", StringComparison.OrdinalIgnoreCase))
         {
-            var page = renderer.Render(bytes, index);
+            var page = renderer.Render(bytes, index, maxEdge);
             var image = BitmapSource.Create(page.Width, page.Height, 96, 96, PixelFormats.Bgr32, null, page.Bgra, page.Width * 4);
             image.Freeze();
             return (image, page.PageCount);
+        }
+        if (reviewRotation is int rotation)
+        {
+            var prepared = new OcrImageReader(renderer, rotation).Read(bytes, false, maxEdge, token);
+            using var normalized = new MemoryStream(prepared.Png);
+            var frame = BitmapFrame.Create(normalized, BitmapCreateOptions.PreservePixelFormat, BitmapCacheOption.OnLoad);
+            frame.Freeze();
+            return (frame, 1);
         }
         using var input = new MemoryStream(bytes);
         if (extension.Equals(".webp", StringComparison.OrdinalIgnoreCase))

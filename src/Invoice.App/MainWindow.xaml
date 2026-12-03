@@ -41,6 +41,8 @@
                     <Button Style="{StaticResource Primary}" Content="开始整理" Click="OnStart" IsEnabled="{Binding Idle}" MinWidth="128"/>
                     <Button Content="继续上次任务" Click="OnResume" IsEnabled="{Binding Idle}"
                             Visibility="{Binding CanResume, Converter={StaticResource ShowWhenTrue}}"/>
+                    <Button Content="继续复核…" Click="OnReviewPending"
+                            Visibility="{Binding HasPendingReview, Converter={StaticResource ShowWhenTrue}}"/>
                     <Button Content="暂停整理" Click="OnPause" IsEnabled="{Binding CanPause}"
                             Visibility="{Binding CanPause, Converter={StaticResource ShowWhenTrue}}"/>
                 </WrapPanel>

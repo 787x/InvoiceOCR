@@ -136,6 +136,7 @@ public partial class MainWindow : Window
         var clock = Stopwatch.StartNew();
         long last = -100;
         IProgress<BatchProgress> progress = new Progress<BatchProgress>(view.Report);
+        bool completed = false;
         await Operation("正在准备任务…", async () =>
         {
             view.Load(job is null ? null : job with { Finished = false }, []);
@@ -174,8 +175,11 @@ public partial class MainWindow : Window
             });
             await Reload(id, loadSettings: true);
             view.ShowBatchOutcome(outcome.Warnings);
+            completed = outcome.Job.Finished && view.Finished && !cancellation.IsCancellationRequested;
         }, canPause: true, reloadId: () => id);
         batchCancellation = null;
+        if (completed && !closeRequested)
+            await ReviewPending(forceOcrRow);
     }
 
     private async void OnTax(object sender, RoutedEventArgs e)
@@ -287,25 +291,51 @@ public partial class MainWindow : Window
     private async void OnReview(object sender, RoutedEventArgs e)
     {
         if (view.Selected is not { } row || view.Job is not { } job) return;
-        if (row.Hash is null || row.FileOperationPending ||
-            row.Validation is ValidationState.Stale or ValidationState.AwaitingScan ||
-            row.Automatic?.Cardinality == Cardinality.Multiple)
+        if (!WorkspaceView.CanReview(row))
         {
-            Notice("当前文件不可确认。请检查文件状态；多张发票须先在其他工具中分开，再重新扫描。");
+            Notice("当前文件不可确认。请检查文件状态，多张发票须先分开再重新扫描。");
             return;
         }
-        var dialog = new ReviewDialog(row, ShowInvoice) { Owner = this };
-        if (dialog.ShowDialog() != true) return;
+        var dialog = new ReviewDialog(row, pdf) { Owner = this };
+        if (dialog.ShowDialog() == true) await SaveReview(job, row.Id, dialog);
+    }
+
+    private async void OnReviewPending(object sender, RoutedEventArgs e) => await ReviewPending();
+
+    private async Task ReviewPending(long? onlyRow = null)
+    {
+        if (!view.Idle || view.Job is not { Finished: true } job) return;
+        var pending = view.Rows.Where(row => (onlyRow is null || row.Id == onlyRow) && WorkspaceView.NeedsReview(row))
+            .Select(row => row.Id).ToArray();
+        var rows = view.Rows.ToDictionary(row => row.Id);
+        for (int i = 0; i < pending.Length && !closeRequested; i++)
+        {
+            if (!rows.TryGetValue(pending[i], out var row) || !WorkspaceView.NeedsReview(row)) continue;
+            var dialog = new ReviewDialog(row, pdf, i + 1, pending.Length) { Owner = this };
+            if (dialog.ShowDialog() == true)
+            {
+                if (!await SaveReview(job, row.Id, dialog)) break;
+                rows = view.Rows.ToDictionary(current => current.Id);
+            }
+            else if (!dialog.Skipped) break;
+        }
+    }
+
+    private async Task<bool> SaveReview(Job job, long rowId, ReviewDialog dialog)
+    {
+        bool saved = false;
         await Operation("正在保存复核并重新校验…", async () =>
         {
             await WithStore(store =>
             {
-                new Batch(store, new NativeRecognizer(pdf)).CompleteReview(job, row.Id, dialog.Reviewed!, dialog.Note);
+                new Batch(store, new NativeRecognizer(pdf)).CompleteReview(job, rowId, dialog.Reviewed!, dialog.Note);
                 return true;
             });
             await Reload(job.Id);
-            view.Status("复核已保存。若已导出，请重新导出；重命名计划需重新预览。");
+            view.Status("复核已保存。若已导出，请重新导出。重命名计划需重新预览。");
+            saved = true;
         });
+        return saved;
     }
 
     private async void OnExport(object sender, RoutedEventArgs e)
@@ -448,6 +478,7 @@ public partial class MainWindow : Window
             classic.Revalidate.Click += OnTax;
             classic.TaxId.TextChanged += OnTaxInputChanged;
             classic.Review.Click += OnReview;
+            classic.ReviewQueue.Click += OnReviewPending;
             classic.RetryOcr.Click += OnRetryOcr;
             classic.Export.Click += OnExport;
             classic.Rename.Click += OnRename;

@@ -75,7 +75,17 @@ public sealed class WpfWorkflowTests
                     }, DispatcherPriority.Background);
                     await WaitFor(() => vm.Idle);
                     Assert.False(vm.Job!.Finished);
+                    var automaticReview = InDialog(app, "人工复核", async dialog =>
+                    {
+                        Assert.Contains(Children<TextBlock>(dialog), text => text.Text.StartsWith("待复核 1 /"));
+                        await WaitFor(() => ReviewPreview(dialog).Source is not null);
+                        double fittedWidth = ReviewPreview(dialog).Width;
+                        Click(dialog, "放大 150%");
+                        Assert.True(ReviewPreview(dialog).Width > fittedWidth);
+                        Click(dialog, "稍后复核");
+                    });
                     Click(window, "继续上次任务");
+                    await automaticReview;
                     await WaitFor(() => vm.Idle);
                     Assert.True(vm.Job!.Finished);
                     Assert.Empty(vm.Job.Settings.BuyerTaxId);
@@ -88,8 +98,9 @@ public sealed class WpfWorkflowTests
                     await OpenPreview(vm.Rows[0], true);
 
                     grid.SelectedItem = vm.Rows[1];
-                    Task review = InDialog(app, "人工复核", dialog =>
+                    Task review = InDialog(app, "人工复核", async dialog =>
                     {
+                        await WaitFor(() => ReviewPreview(dialog).Source is not null);
                         var date = Children<TextBox>(dialog).Single(x =>
                             System.Windows.Automation.AutomationProperties.GetName(x).StartsWith("开票日期"));
                         date.Text = "2026-12-01";
@@ -100,6 +111,7 @@ public sealed class WpfWorkflowTests
                     await review;
                     await WaitFor(() => vm.Idle);
                     Assert.Equal(2, vm.Rows.Count(r => r.Validation == ValidationState.Qualified));
+                    await ReviewModelConflict(vm.Rows[1]);
 
                     Task rename = InDialog(app, "重命名计划", dialog => Click(dialog, "执行 2 项重命名"));
                     Click(window, "按金额改名…");
@@ -172,6 +184,46 @@ public sealed class WpfWorkflowTests
                     if (Environment.GetEnvironmentVariable("INVOICE_DESK_OCR_GUI_TEST") == "1")
                         await PauseActualOcr();
                     completed.SetResult();
+
+                    async Task ReviewModelConflict(InvoiceRow row)
+                    {
+                        var fields = row.Fields;
+                        var xiaomi = new OcrReading("Xiaomi-OCR-0", "测试", fields with { TotalAmount = 67.50m },
+                            Cardinality.Single, "", [], [], []);
+                        var paddle = new OcrReading("PP-OCRv6", "测试", fields with { TotalAmount = 68.90m },
+                            Cardinality.Single, "", [], [], []);
+                        var reviewRow = row with
+                        {
+                            Review = null,
+                            Automatic = row.Automatic! with
+                            {
+                                State = RecognitionState.LocalDisputed, Fields = fields with { TotalAmount = null },
+                                Reasons = ["价税合计不一致。"],
+                                Local = new(null, xiaomi, paddle, ["价税合计不一致。"], null)
+                            }
+                        };
+                        var review = new ReviewDialog(reviewRow, new Pdfium()) { Owner = window };
+                        var verify = InDialog(app, "人工复核", async dialog =>
+                        {
+                            await WaitFor(() => ReviewPreview(dialog).Source is not null);
+                            Assert.Contains(Children<TextBlock>(dialog), text => text.Text == "价税合计小写 · 两个模型不一致");
+                            Assert.Contains(Children<TextBlock>(dialog), text => text.Text == "67.50");
+                            Assert.Contains(Children<TextBlock>(dialog), text => text.Text == "68.90");
+                            CaptureIfRequested(dialog, "-review");
+                            var pick = Children<Button>(dialog).Single(button =>
+                                System.Windows.Automation.AutomationProperties.GetName(button) == "采用 PP-OCRv6 的价税合计小写");
+                            pick.RaiseEvent(new RoutedEventArgs(Button.ClickEvent, pick));
+                            var price = Children<TextBox>(dialog).Single(box =>
+                                System.Windows.Automation.AutomationProperties.GetName(box) == "价税合计小写");
+                            Assert.Equal("68.90", price.Text);
+                            price.Text = "69.00";
+                            Children<CheckBox>(dialog).Single().IsChecked = true;
+                            Click(dialog, "保存并重新校验");
+                        });
+                        Assert.True(review.ShowDialog());
+                        await verify;
+                        Assert.Equal(69.00m, review.Reviewed!.TotalAmount);
+                    }
 
                     async Task PauseActualOcr()
                     {
@@ -290,6 +342,9 @@ public sealed class WpfWorkflowTests
         using var stream = File.Create(path);
         encoder.Save(stream);
     }
+
+    private static Image ReviewPreview(Window window) => Children<Image>(window).Single(image =>
+        System.Windows.Automation.AutomationProperties.GetName(image) == "发票原件");
 
     private static void SetText(Window window, string name, string text) =>
         ((TextBox)window.FindName(name)).Text = text;

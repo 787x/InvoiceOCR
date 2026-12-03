@@ -32,7 +32,19 @@ public sealed class WorkspaceView : INotifyPropertyChanged
     public bool HasRows => Rows.Count > 0;
     public bool Finished => Job?.Finished == true;
     public bool HasSelection => Selected is not null;
-    public string BriefSummary { get; private set; } = "选择文件夹并输入要核对的税号，开始整理。";
+    public bool HasPendingReview => Idle && Finished && Rows.Any(NeedsReview);
+
+    internal static bool CanReview(InvoiceRow row) =>
+        row.Hash is not null && !row.FileOperationPending &&
+        row.Validation is not (ValidationState.Stale or ValidationState.AwaitingScan) &&
+        row.Automatic?.Cardinality != Cardinality.Multiple;
+
+    internal static bool NeedsReview(InvoiceRow row) =>
+        CanReview(row) && (row.Validation == ValidationState.Conflict ||
+            row.Validation == ValidationState.Pending && (row.Review is not null ||
+                row.Automatic?.State is RecognitionState.Review or RecognitionState.NeedsOcr or RecognitionState.LocalDisputed or
+                    RecognitionState.OcrUnavailable or RecognitionState.OcrFailed));
+    public string BriefSummary { get; private set; } = "选择文件夹即可开始整理。可按需设置购方税号。";
     public string Summary { get; private set; } = "";
     public string RecoveryDetails => Job?.RecoveryDeferredPaths is { Length: > 0 } paths
         ? "下列路径因待恢复文件操作跳过。保护解除后请重新扫描。\n" + string.Join("\n", paths) : "";
@@ -55,7 +67,7 @@ public sealed class WorkspaceView : INotifyPropertyChanged
         Rows = rows;
         if (job is null)
         {
-            BriefSummary = "选择文件夹并输入要核对的税号，开始整理。";
+            BriefSummary = "选择文件夹即可开始整理。可按需设置购方税号。";
             Summary = "";
             Refresh();
             return;
