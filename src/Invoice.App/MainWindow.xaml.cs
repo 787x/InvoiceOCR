@@ -555,12 +555,20 @@ public partial class MainWindow : Window
 
     private async void OnSettings(object sender, RoutedEventArgs e)
     {
-        var dialog = new SettingsDialog(preferences, pdf) { Owner = this };
+        var current = view.Job;
+        var displayed = current is null ? preferences : preferences with { MultiInvoice = current.Settings.MultiInvoice };
+        var dialog = new SettingsDialog(displayed, pdf) { Owner = this };
         if (dialog.ShowDialog() != true) return;
-        var chosen = dialog.Value;
+        bool updateMultiInvoice = dialog.Value.MultiInvoice != displayed.MultiInvoice;
+        var chosen = updateMultiInvoice ? dialog.Value : dialog.Value with { MultiInvoice = preferences.MultiInvoice };
         await Operation("正在保存设置…", async () =>
         {
-            await WithStore(store => { store.SavePreferences(chosen); return true; });
+            await WithStore(store =>
+            {
+                store.SavePreferences(chosen);
+                if (updateMultiInvoice && current is not null) new Renaming(store).SetMultiInvoiceHandling(current, chosen.MultiInvoice);
+                return true;
+            });
             preferences = chosen;
             SwitchLayout(chosen.ClassicLayout);
             if (view.Job is null)
@@ -570,7 +578,12 @@ public partial class MainWindow : Window
             }
             RefreshTaxChoices();
             App.Rendering(chosen.SoftwareRendering);
-            view.Status("新任务默认设置已保存。当前历史任务继续使用自己的设置。");
+            if (updateMultiInvoice && current is not null)
+            {
+                await Reload(current.Id);
+                view.Status("已更新当前任务及新任务的多票整理方式。");
+            }
+            else view.Status("新任务默认设置已保存。当前历史任务继续使用自己的设置。");
         });
     }
 

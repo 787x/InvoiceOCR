@@ -372,19 +372,19 @@ public sealed class CloudWorkflowTests
         using var http = new HttpClient(api);
         var batch = new Batch(store, new NativeRecognizer(pdf), cloud: Cloud(http, pdf, pagesPerRequest: 1));
         var job = batch.Run(store.AddJob(folder.Files, new("", false, false, "", ClassificationSettings.Legacy)), null, default).Job;
-        Assert.Equal(2, api.Requests.Count);
+        Assert.Equal(3, api.Requests.Count); // Page 2 also gets a contextual retry with page 1's confirmed fields.
         Assert.Single(store.Rows(job.Id), r => r.IsQualified && r.SourceIncomplete);
         phase = 1;
         batch.Run(job, null, default);
-        Assert.Equal(3, api.Requests.Count);
+        Assert.Equal(4, api.Requests.Count);
         Assert.Single(store.Rows(job.Id), r => r.CloudPageProblem && r.SourceIncomplete);
         phase = 2;
         batch.Run(job, null, default);
-        Assert.Equal(4, api.Requests.Count);
+        Assert.Equal(5, api.Requests.Count);
         Assert.True(Assert.Single(store.Rows(job.Id)).IsQualified);
         Assert.False(Assert.Single(store.Rows(job.Id)).SourceIncomplete);
         batch.Run(job, null, default);
-        Assert.Equal(4, api.Requests.Count);
+        Assert.Equal(5, api.Requests.Count);
     }
 
     [Fact]
@@ -637,6 +637,361 @@ public sealed class CloudWorkflowTests
         Assert.Equal(1, copied.PageCount);
         Assert.Equal(180, copied.Rotation);
         Assert.Equal(90, pdf.Render(original, 1).Rotation);
+    }
+
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void ExplicitRevocationWithdrawsAcceptedInvoiceAndRetiresOldOutputs(bool sharedPage, bool modifiedCopy)
+    {
+        using var folder = new TestFolder();
+        string source = sharedPage ? folder.Write("原件.png", Raster(false)) : folder.Write("原件.pdf", PdfFixture.Invoice(pages: 2));
+        using var store = new Store(folder.Database);
+        var pdf = new Pdfium();
+        int phase = 0;
+        object a = Entry(10, 1, category: "餐饮", items: ["餐饮"], box: sharedPage ? [0, 0, .48, 1] : null, amount: "668.90");
+        object b = Entry(11, sharedPage ? 1 : 2, category: "住宿", items: ["房费"], box: sharedPage ? [.52, 0, 1, 1] : null, amount: "100.00");
+        using var api = new Api(_ => phase switch
+        {
+            0 => Invoices([a, b]),
+            1 => Invoices([a]),
+            _ => Answer(new { invoices = new[] { a }, unresolvedPages = Array.Empty<int>(),
+                nonInvoicePages = sharedPage ? [] : new[] { 2 },
+                nonInvoiceRegions = sharedPage ? new[] { new { page = 1, box = new[] { .51, 0d, 1d, 1d } } } : [] })
+        });
+        using var http = new HttpClient(api);
+        var batch = new Batch(store, new NativeRecognizer(pdf), cloud: Cloud(http, pdf));
+        var job = batch.Run(store.AddJob(folder.Files, new("", false, false, "")), null, default).Job;
+        var rename = new Renaming(store, new InvoiceSplitter(pdf));
+        var plan = rename.Plan(job);
+        rename.Execute(job, plan);
+        Assert.Equal(2, plan.Count);
+        Assert.All(plan, item => Assert.True(File.Exists(item.Target)));
+        var bad = Assert.Single(plan, item => Path.GetFileNameWithoutExtension(item.Target) == "100.00").Target;
+        byte[] modified = Raster(false).Concat(new byte[] { 117 }).ToArray();
+        if (modifiedCopy) File.WriteAllBytes(bad, modified);
+
+        phase = 1;
+        batch.RetryCloud(job, store.Rows(job.Id).Select(r => r.Id).ToHashSet(), null, default, wholeSource: true);
+        Assert.Equal(2, store.Rows(job.Id).Count(r => r.IsQualified));
+        phase = 2;
+        batch.RetryCloud(job, store.Rows(job.Id).Select(r => r.Id).ToHashSet(), null, default, wholeSource: true);
+        var row = Assert.Single(store.Rows(job.Id));
+        Assert.True(row.IsQualified);
+        Assert.Equal("餐饮", row.Category);
+        Assert.True(File.Exists(bad)); // Recognition alone changes provenance and spreadsheet state.
+        Assert.All(store.DerivedFiles(), file => Assert.True(file.Retired));
+        CheckSheet(store, job, Path.Combine(folder.Root, "纠正.xlsx"), 668.90, 10);
+
+        rename.Execute(job, rename.Plan(job));
+        Assert.Equal(modifiedCopy, File.Exists(bad));
+        if (modifiedCopy) Assert.Equal(modified, File.ReadAllBytes(bad));
+        Assert.True(File.Exists(store.Rows(job.Id)[0].CurrentPath));
+        var scanned = batch.Run(store.AddJob(folder.Files, job.Settings), null, default).Job;
+        Assert.Single(store.Rows(scanned.Id), r => r.IsQualified && r.Fields.TotalAmount == 668.90m);
+        rename.Undo(job);
+        Assert.True(File.Exists(source));
+        Assert.Equal(modifiedCopy, File.Exists(bad));
+    }
+
+    [Fact]
+    public void WholeSourceNonInvoiceClearsAutomaticAndKeepsSeparateManualReview()
+    {
+        using var folder = new TestFolder();
+        folder.Write("付款凭证.png", Raster(false));
+        using var store = new Store(folder.Database);
+        var pdf = new Pdfium();
+        bool cleared = false;
+        using var api = new Api(_ => cleared
+            ? Answer(new { invoices = Array.Empty<object>(), unresolvedPages = Array.Empty<int>(), nonInvoicePages = new[] { 1 } })
+            : Invoices([Entry(10, 1)]));
+        using var http = new HttpClient(api);
+        var batch = new Batch(store, new NativeRecognizer(pdf), cloud: Cloud(http, pdf));
+        JobSettings settings = new("", false, false, "", ClassificationSettings.Legacy);
+        var first = batch.Run(store.AddJob(folder.Files, settings), null, default).Job;
+        var other = batch.Run(store.AddJob(folder.Files, settings), null, default).Job;
+        var manual = Assert.Single(store.Rows(other.Id));
+        batch.CompleteReview(other, manual.Id, manual.Fields, "人工确认");
+        cleared = true;
+        batch.RetryCloud(first, store.Rows(first.Id).Select(r => r.Id).ToHashSet(), null, default, wholeSource: true);
+        Assert.Equal(RecognitionState.NoInvoice, Assert.Single(store.Rows(first.Id)).Automatic!.State);
+        batch.Run(first, null, default);
+        batch.Run(other, null, default);
+        Assert.Equal(RecognitionState.NoInvoice, Assert.Single(store.Rows(first.Id)).Automatic!.State);
+        Assert.NotNull(Assert.Single(store.Rows(other.Id)).Review);
+        Assert.True(Assert.Single(store.Rows(other.Id)).IsQualified);
+        Assert.Equal(2, api.Requests.Count);
+    }
+
+    [Fact]
+    public void ReobservingKnownInvoiceDoesNotResolvePreviouslyUnexplainedPartOfItsPage()
+    {
+        using var folder = new TestFolder();
+        folder.Write("部分覆盖.png", Raster(false));
+        using var store = new Store(folder.Database);
+        var pdf = new Pdfium();
+        int phase = 0;
+        using var api = new Api(_ => Answer(new
+        {
+            invoices = new[] { Entry(10, 1, amount: "668.90") },
+            unresolvedPages = phase is 0 or 3 ? new[] { 1 } : [],
+            resolvedPages = phase == 2 ? new[] { 1 } : []
+        }));
+        using var http = new HttpClient(api);
+        var batch = new Batch(store, new NativeRecognizer(pdf), cloud: Cloud(http, pdf));
+        var job = batch.Run(store.AddJob(folder.Files, new("", false, false, "", ClassificationSettings.Legacy)), null, default).Job;
+        var a = Assert.Single(store.Rows(job.Id), row => row.IsQualified);
+        Assert.True(a.SourceIncomplete);
+        phase = 1;
+        batch.Run(job, null, default);
+        Assert.Single(store.Rows(job.Id), row => row.CloudPageProblem);
+        CheckSheet(store, job, Path.Combine(folder.Root, "部分合格.xlsx"), 668.90, 10);
+        phase = 2;
+        batch.Run(job, null, default);
+        Assert.False(Assert.Single(store.Rows(job.Id)).SourceIncomplete);
+        phase = 3;
+        batch.RetryCloud(job, new HashSet<long> { a.Id }, null, default);
+        Assert.True(Assert.Single(store.Rows(job.Id), row => row.IsQualified).SourceIncomplete);
+        Assert.Single(store.Rows(job.Id), row => row.CloudPageProblem);
+    }
+
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    public void ComplementaryFieldsRequireConfirmedIdentityAndCompatibleValues(bool sameIdentity, bool amountConflict)
+    {
+        using var folder = new TestFolder();
+        folder.Write("跨页字段.pdf", PdfFixture.Invoice(pages: 2));
+        using var store = new Store(folder.Database);
+        var pdf = new Pdfium();
+        using var api = new Api(request =>
+        {
+            int page = Assert.Single(RequestPages(request));
+            return Invoices([new
+            {
+                invoiceNumber = PdfFixture.Number(page == 1 || sameIdentity ? 10 : 11),
+                invoiceDate = page == 1 ? "2026-12-01" : null,
+                totalAmount = page == 2 ? "68.90" : amountConflict ? "100.00" : null,
+                buyerTaxId = page == 1 ? PdfFixture.Buyer : null,
+                locations = new[] { new { page } }
+            }]);
+        });
+        using var http = new HttpClient(api);
+        var batch = new Batch(store, new NativeRecognizer(pdf), cloud: Cloud(http, pdf, pagesPerRequest: 1));
+        var job = batch.Run(store.AddJob(folder.Files, new(PdfFixture.Buyer, false, false, "", ClassificationSettings.Legacy)), null, default).Job;
+        if (!sameIdentity || amountConflict)
+        {
+            Assert.Equal(2, store.Rows(job.Id).Count);
+            Assert.DoesNotContain(store.Rows(job.Id), row => row.IsQualified);
+            return;
+        }
+        var row = Assert.Single(store.Rows(job.Id));
+        Assert.True(row.IsQualified);
+        Assert.Equal("1, 2", row.SourcePages);
+        Assert.False(row.SourceIncomplete);
+        CheckSheet(store, job, Path.Combine(folder.Root, "互补.xlsx"), 68.90, 10);
+        batch.Run(job, null, default);
+        Assert.Equal(2, api.Requests.Count);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void SinglePagePrimaryUsesContextToLinkDistantAttachment(bool withBackup)
+    {
+        using var folder = new TestFolder();
+        folder.Write("主票与附件.pdf", PdfFixture.Invoice(pages: 3));
+        using var store = new Store(folder.Database);
+        var pdf = new Pdfium();
+        using var api = new Api(request =>
+        {
+            int[] pages = RequestPages(request);
+            string prompt = request.Body["messages"]![0]!["content"]![0]!["text"]!.GetValue<string>();
+            string model = request.Body["model"]!.GetValue<string>();
+            bool linked = withBackup ? model == "backup" && pages.SequenceEqual([1, 3]) :
+                pages.SequenceEqual([3]) && prompt.Contains(PdfFixture.Number(10));
+            if (linked)
+                return Invoices([new
+                {
+                    invoiceNumber = PdfFixture.Number(10), invoiceDate = "2026-12-01", totalAmount = "68.90",
+                    locations = pages.Select(p => new { page = p, role = p == 3 ? "attachment" : "invoice" }).ToArray()
+                }]);
+            if (pages.SequenceEqual([3]))
+                return Answer(new { invoices = Array.Empty<object>(), unresolvedPages = new[] { 3 } });
+            return Invoices([Entry(pages[0] * 10, pages[0])]);
+        });
+        using var http = new HttpClient(api);
+        var primary = new CloudModel(BaseUrl: "https://api.example", Model: "primary", Retries: 0, ImageEdge: 800, PagesPerRequest: 1);
+        var cloud = new CloudInvoiceRecognition(new(primary, withBackup ? primary with { Model = "backup", PagesPerRequest = 2 } : null),
+            new OcrImageReader(pdf, 0), new CloudLlmClient(httpClient: http));
+        var batch = new Batch(store, new NativeRecognizer(pdf), cloud: cloud);
+        var job = batch.Run(store.AddJob(folder.Files, new("", false, false, "", ClassificationSettings.Legacy)), null, default).Job;
+        var rows = store.Rows(job.Id);
+        Assert.Equal(2, rows.Count);
+        Assert.All(rows, row => Assert.True(row.IsQualified && !row.SourceIncomplete));
+        Assert.Equal("1, 3", Assert.Single(rows, row => row.Fields.InvoiceNumber == PdfFixture.Number(10)).SourcePages);
+        CheckSheet(store, job, Path.Combine(folder.Root, "附件.xlsx"), 137.80, 10, 20);
+    }
+
+    private static void CheckSheet(Store store, Job job, string path, double amount, params int[] numbers)
+    {
+        new ExcelExport(store).Save(job, path);
+        using var book = new XLWorkbook(path);
+        var table = book.Worksheet("合格发票").Table("QualifiedInvoices");
+        Assert.Equal(numbers.Select(PdfFixture.Number), table.DataRange.RowsUsed().Select(row => row.Cell(1).GetString()));
+        Assert.All(table.DataRange.RowsUsed(), row => Assert.Equal(XLDataType.Text, row.Cell(1).DataType));
+        Assert.Equal(amount, table.TotalsRow().Cell(3).GetDouble(), 2);
+        var summary = book.Worksheet("分类汇总");
+        foreach (var group in store.Rows(job.Id).Where(row => row.IsQualified).GroupBy(row => row.Category))
+        {
+            var line = Assert.Single(summary.RowsUsed(), row => row.Cell(1).GetString() == group.Key);
+            Assert.Equal(group.Count(), line.Cell(2).GetDouble());
+            Assert.Equal((double)group.Sum(row => row.Fields.TotalAmount!.Value), line.Cell(3).GetDouble(), 2);
+        }
+    }
+
+
+    [Fact]
+    public void NewAmountCannotBeOverwrittenByOldArbitrationCache()
+    {
+        using var folder = new TestFolder();
+        folder.Write("a.pdf", PdfFixture.Invoice(12, total: "100.00", net: "96.10"));
+        folder.Write("b.pdf", PdfFixture.Invoice(12, total: "115.00", net: "111.10"));
+        using var store = new Store(folder.Database);
+        var pdf = new Pdfium();
+        int phase = 0;
+        using var api = new Api(request =>
+        {
+            string prompt = request.Body["messages"]![0]!["content"]![0]!["text"]!.GetValue<string>();
+            return Invoices([Entry(12, 1, amount: phase > 0 ? "120.00" :
+                prompt.Contains("115.00", StringComparison.Ordinal) ? "115.00" : "100.00")]);
+        });
+        using var http = new HttpClient(api);
+        var cloud = Cloud(http, pdf);
+        var batch = new Batch(store, new NativeRecognizer(pdf), cloud: cloud);
+        var job = batch.Run(store.AddJob(folder.Files, new("", false, false, "", ClassificationSettings.Legacy)), null, default).Job;
+        var a = Assert.Single(store.Rows(job.Id), r => r.Name == "a.pdf");
+        Assert.Equal(100m, a.Fields.TotalAmount);
+        string cacheKey = $"{cloud.Version}//normal";
+        var obsolete = store.CachedCloud(a.Hash!, cacheKey)!;
+        store.SaveCloud(a.Hash!, $"{cloud.Version}//conflict", obsolete);
+
+        // Once the same evidence has been arbitrated, repeating it uses a marker rather than an old document.
+        batch.Run(job, null, default);
+        int before = api.Requests.Count;
+        batch.Run(job, null, default);
+        Assert.Equal(before, api.Requests.Count);
+        phase = 1;
+        batch.RetryCloud(job, new HashSet<long> { a.Id }, null, default, wholeSource: true);
+        Assert.Equal(120m, store.GetRow(a.Id).Fields.TotalAmount);
+        batch.Run(job, null, default);
+        Assert.All(store.Rows(job.Id), row => Assert.Equal(120m, row.Fields.TotalAmount));
+        Assert.Single(store.Rows(job.Id), row => row.IsQualified);
+        CheckSheet(store, job, Path.Combine(folder.Root, "复核金额.xlsx"), 120.00, 12);
+        int reseen = api.Requests.Count;
+        var other = batch.Run(store.AddJob(folder.Files, job.Settings), null, default).Job;
+        Assert.Single(store.Rows(other.Id), row => row.IsQualified && row.Fields.TotalAmount == 120m);
+        Assert.Equal(reseen, api.Requests.Count);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void SimilarBoxesRepresentOnePhysicalRegionAndDistinctCopiesRemainSeparate(bool disjointCopy)
+    {
+        using var folder = new TestFolder();
+        folder.Write("多个区域.png", Raster(false));
+        using var store = new Store(folder.Database);
+        var pdf = new Pdfium();
+        using var api = new Api(_ => Invoices([Entry(10, 1, box: [.01, .02, .31, .98]),
+            Entry(10, 1, box: [.02, .01, .32, .99]), Entry(11, 1, box: [.67, 0, 1, 1]),
+            .. disjointCopy ? new[] { Entry(10, 1, box: [.35, .02, .64, .97]) } : []]));
+        using var http = new HttpClient(api);
+        var batch = new Batch(store, new NativeRecognizer(pdf), cloud: Cloud(http, pdf));
+        var job = batch.Run(store.AddJob(folder.Files, new("", false, false, "", ClassificationSettings.Legacy)), null, default).Job;
+        var a = Assert.Single(store.Rows(job.Id), row => row.Fields.InvoiceNumber == PdfFixture.Number(10));
+        Assert.Equal(disjointCopy ? 2 : 1, a.Locations!.Length);
+        Assert.Equal(.02, a.Locations[0].Box![0]);
+        var rename = new Renaming(store, new InvoiceSplitter(pdf));
+        var plan = rename.Plan(job);
+        rename.Execute(job, plan);
+        var output = Assert.Single(plan, operation => operation.Id == a.Id).Target;
+        Assert.Equal(disjointCopy ? ".tiff" : ".png", Path.GetExtension(output));
+        Assert.Equal(disjointCopy ? 2 : 1, new OcrImageReader(pdf, 0).PageCount(File.ReadAllBytes(output), false, default));
+        CheckSheet(store, job, Path.Combine(folder.Root, "区域.xlsx"), 137.80, 10, 11);
+    }
+
+    [Fact]
+    public void RegroupingKeepsAnotherValidOutputAndExportOnlyCanRetireWithoutRenaming()
+    {
+        using var folder = new TestFolder();
+        string original = folder.Write("三页.pdf", PdfFixture.Invoice(pages: 3));
+        using var store = new Store(folder.Database);
+        var pdf = new Pdfium();
+        bool merged = false;
+        using var api = new Api(_ => Invoices(merged ?
+            [new { invoiceNumber = PdfFixture.Number(10), invoiceDate = "2026-12-01", totalAmount = "68.90",
+                locations = new[] { new { page = 1, role = "invoice" }, new { page = 3, role = "attachment" } } }, Entry(20, 2, amount: "88.00")]
+            : [Entry(10, 1), Entry(20, 2, amount: "88.00"), Entry(30, 3, amount: "100.00")]));
+        using var http = new HttpClient(api);
+        var batch = new Batch(store, new NativeRecognizer(pdf), cloud: Cloud(http, pdf));
+        var job = batch.Run(store.AddJob(folder.Files, new("", false, false, "", ClassificationSettings.Legacy)), null, default).Job;
+        var rename = new Renaming(store, new InvoiceSplitter(pdf));
+        var initial = rename.Plan(job);
+        rename.Execute(job, initial);
+        var kept = Assert.Single(initial, item => Path.GetFileName(item.Target) == "88.00.pdf").Target;
+        byte[] bytes = File.ReadAllBytes(kept);
+        var removed = Assert.Single(initial, item => Path.GetFileName(item.Target) == "100.00.pdf").Target;
+        merged = true;
+        batch.RetryCloud(job, store.Rows(job.Id).Select(r => r.Id).ToHashSet(), null, default, wholeSource: true);
+        Assert.Equal(2, store.Rows(job.Id).Count(row => row.IsQualified));
+        Assert.Equal("1, 3", Assert.Single(store.Rows(job.Id), r => r.Fields.InvoiceNumber == PdfFixture.Number(10)).SourcePages);
+        var updated = rename.Plan(job);
+        rename.Execute(job, updated);
+        Assert.False(File.Exists(removed));
+        Assert.Equal(bytes, File.ReadAllBytes(kept));
+        var rerendered = Assert.Single(updated, op => op.ChangesPath).Target;
+        Assert.Equal(2, pdf.Render(File.ReadAllBytes(rerendered), 0).PageCount);
+        CheckSheet(store, job, Path.Combine(folder.Root, "已归组.xlsx"), 156.90, 10, 20);
+
+        job = store.GetJob(job.Id);
+        store.SaveJob(job with { Settings = job.Settings with { MultiInvoice = MultiInvoiceHandling.ExportOnly } });
+        var cleanup = Assert.Single(rename.Plan(job));
+        Assert.True(cleanup.Retirement);
+        rename.Execute(job, [cleanup]);
+        Assert.False(File.Exists(kept));
+        Assert.False(File.Exists(rerendered));
+        Assert.True(File.Exists(original));
+        Assert.Equal(2, store.Rows(job.Id).Count(row => row.IsQualified));
+    }
+
+
+    [Fact]
+    public void AWholeScopeArbitrationCanReplaceConflictingObservationsOfOneInvoice()
+    {
+        using var folder = new TestFolder();
+        folder.Write("金额冲突.pdf", PdfFixture.Invoice(pages: 2));
+        using var store = new Store(folder.Database);
+        var pdf = new Pdfium();
+        int request = 0;
+        using var api = new Api(input =>
+        {
+            Assert.Equal(new[] { 1, 2 }, RequestPages(input));
+            return Interlocked.Increment(ref request) == 1 ? Invoices([Entry(10, 1), Entry(10, 2, amount: "100.00")]) :
+                Invoices([Entry(10, 1, amount: "80.00", additionalPages: [2])]);
+        });
+        using var http = new HttpClient(api);
+        var batch = new Batch(store, new NativeRecognizer(pdf), cloud: Cloud(http, pdf));
+        var job = batch.Run(store.AddJob(folder.Files, new("", false, false, "", ClassificationSettings.Legacy)), null, default).Job;
+        var row = Assert.Single(store.Rows(job.Id));
+        Assert.True(row.IsQualified);
+        Assert.Equal("1, 2", row.SourcePages);
+        CheckSheet(store, job, Path.Combine(folder.Root, "金额已核对.xlsx"), 80.00, 10);
+        batch.Run(job, null, default);
+        Assert.Equal(2, request);
     }
 
     private static int[] RequestPages(Input request) => request.Body["messages"]![0]!["content"]!.AsArray()

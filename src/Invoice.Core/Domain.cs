@@ -110,7 +110,7 @@ public record InvoiceRow(long Id, long JobId, string OriginalPath, string Curren
     MoveState Move, ExportState Export, string FileMessage, long? DuplicateContentOf = null, DateTimeOffset? ReadAt = null,
     ClassificationResult? Classification = null, long? ParentSourceId = null, InvoiceLocation[]? Locations = null,
     int SourceInvoiceCount = 1, int SourcePageCount = 1, bool Superseded = false, CloudClassification? SuggestedClassification = null,
-    bool SourceIncomplete = false, bool CloudNeedsContext = false, bool CloudPageProblem = false)
+    bool SourceIncomplete = false, bool CloudNeedsContext = false, bool CloudPageProblem = false, ConfirmedFields CloudUncertainFields = ConfirmedFields.None)
 {
     [JsonIgnore] public long SourceId => ParentSourceId ?? Id;
     [JsonIgnore] public string SourcePages => Locations is { Length: > 0 }

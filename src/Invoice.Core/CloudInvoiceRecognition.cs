@@ -4,21 +4,26 @@ using System.Text.Json.Nodes;
 namespace Invoice.Core;
 
 public record CloudClassification(string? Category, string[] Items, string Configuration, string ModelVersion, bool ItemsComplete = false);
-public record InvoiceReading(Recognition Result, InvoiceLocation[] Locations, CloudClassification? Category = null, bool NeedsContext = false, bool PageProblem = false);
-internal record CloudDocument(InvoiceReading[] Invoices, int PageCount, int[] CoveredPages, int[] NonInvoicePages, InvoiceLocation[]? ExcludedRegions = null)
+public record InvoiceReading(Recognition Result, InvoiceLocation[] Locations, CloudClassification? Category = null, bool NeedsContext = false, bool PageProblem = false, ConfirmedFields Uncertain = ConfirmedFields.None);
+internal record CloudDocument(InvoiceReading[] Invoices, int PageCount, int[] CoveredPages, int[] NonInvoicePages,
+    InvoiceLocation[]? ExcludedRegions = null, int[]? ResolvedPages = null)
 {
     [System.Text.Json.Serialization.JsonIgnore]
-    public bool Complete => PageCount > 0 && CoveredPages.Length == PageCount && Invoices.All(x => x.Result.IsTrusted);
+    public bool Complete => PageCount > 0 && CoveredPages.Length == PageCount && Invoices.All(x => x.Result.HasUsableCore);
 
     internal CloudDocument Reconcile(CloudDocument newer, bool reviseTrusted = false)
     {
-        var readings = CloudInvoiceRecognition.Reconcile(Invoices, newer.Invoices, newer.CoveredPages, newer.NonInvoicePages, reviseTrusted, authoritativeSinglePage: newer.Complete && newer.PageCount == 1,
-            excludedRegions: newer.ExcludedRegions);
-        var occupied = readings.SelectMany(r => r.Locations).Select(l => l.Page).ToHashSet();
+        var readings = CloudInvoiceRecognition.Reconcile(Invoices, newer.Invoices, newer.CoveredPages,
+            newer.NonInvoicePages, reviseTrusted, authoritativeSinglePage: newer.Complete && newer.PageCount == 1,
+            excludedRegions: newer.ExcludedRegions, resolvedPages: newer.ResolvedPages);
+        var unknown = readings.Where(r => r.PageProblem).SelectMany(r => r.Locations).Select(l => l.Page).ToHashSet();
+        var occupied = readings.Where(r => !r.PageProblem).SelectMany(r => r.Locations).Select(l => l.Page).ToHashSet();
         return new(readings, Math.Max(PageCount, newer.PageCount),
-            CoveredPages.Concat(newer.CoveredPages).Distinct().Order().ToArray(),
-            NonInvoicePages.Concat(newer.NonInvoicePages).Distinct().Where(p => !occupied.Contains(p)).Order().ToArray(),
-            [.. (ExcludedRegions ?? []).Concat(newer.ExcludedRegions ?? []).DistinctBy(Store.Pack)]);
+            CoveredPages.Concat(newer.CoveredPages).Concat((newer.ExcludedRegions ?? []).Select(l => l.Page).Where(occupied.Contains))
+                .Where(p => !unknown.Contains(p)).Distinct().Order().ToArray(),
+            NonInvoicePages.Concat(newer.NonInvoicePages).Where(p => !occupied.Contains(p) && !unknown.Contains(p)).Distinct().Order().ToArray(),
+            [.. (ExcludedRegions ?? []).Concat(newer.ExcludedRegions ?? []).DistinctBy(Store.Pack)],
+            [.. (ResolvedPages ?? []).Concat(newer.ResolvedPages ?? []).Where(p => !unknown.Contains(p)).Distinct()]);
     }
 }
 
@@ -37,13 +42,13 @@ public sealed class CloudInvoiceRecognition(CloudSettings settings, IOcrImageRea
         字段必须来自原件。数电发票号码为 20 位，传统票号码为 8 位并带 10 或 12 位发票代码。只读发票号码栏，保留票号前导零。订单编号等其他号码不适用。
         日期用 yyyy-MM-dd，金额读取价税合计小写并保留分。金额大写栏空白可留空。看不清的值填 null，不猜测购买方税号。票号、代码、税号用字符串。
         每个来源页/帧用输入给定的编号。如属续页或明细清单，将该位置的 role 填为 attachment。单页多票时应为每张票分别标注完整票据边界 box，为从图像左上角起的 [左,上,右,下]，坐标归一化到 0~1。
-        明确为空白或非发票的页列入 nonInvoicePages。能关联的附件列在对应发票 locations 中；无法判断的页面列入 unresolvedPages。必须说明每一输入页。如果前次发现的区域经核对并非独立发票，在 nonInvoiceRegions 列出该区域的 page 和 box。
+        明确为空白或非发票的页列入 nonInvoicePages。能关联的附件列在对应发票 locations 中；无法判断的页面列入 unresolvedPages。必须说明每一输入页。仍有未知区域时用 unresolvedRegions 标注 page 和 box，范围未知则用 unresolvedPages。重新检查过整页且解决了前次剩余内容时才列入 resolvedPages；只重读已知发票不得列入。明确否定旧发票的区域用 nonInvoiceRegions，即使同页还有其他发票。
         issue 用于说明，issueStatus 取 note（补充）、unresolved（待核对）或 resolved（已解决）。号码、日期、金额或身份归属不确定时，在 unresolvedFields 列出字段名，并把不确定字段设为 null。buyerTaxIdStatus 取 absent（票面明确留空）、unknown（无法辨认）或 present。
         items 列出属于同一张票的全部实际商品或服务。若给出了类别，仅从给定名称中按实际用途和排除规则选择一项，无合适类别时允许明确适用的兜底项，无法判断则为 null。
         最终只返回 JSON 对象，例如：
         {"invoices":[{"invoiceNumber":"00000000000000000001","code":null,"invoiceDate":"2026-01-01","totalAmount":"12.34",
         "buyerTaxId":null,"buyerName":null,"sellerTaxId":null,"type":null,"netAmount":null,"taxAmount":null,"upperTotal":null,
-        "locations":[{"page":1,"box":null}],"category":null,"items":["打印纸"],"issue":null,"issueStatus":"note","unresolvedFields":[],"buyerTaxIdStatus":"absent"}],"unresolvedPages":[],"nonInvoicePages":[],"nonInvoiceRegions":[]}
+        "locations":[{"page":1,"box":null}],"category":null,"items":["打印纸"],"issue":null,"issueStatus":"note","unresolvedFields":[],"buyerTaxIdStatus":"absent"}],"unresolvedPages":[],"nonInvoicePages":[],"nonInvoiceRegions":[],"unresolvedRegions":[],"resolvedPages":[]}
         """;
 
     public async Task<string> TestImageAsync(byte[] snapshot, bool pdf, CancellationToken token)
@@ -83,42 +88,76 @@ public sealed class CloudInvoiceRecognition(CloudSettings settings, IOcrImageRea
             foreach (var group in results) document = document.Reconcile(group);
         }
 
-        // Revisit unresolved continuations with nearby pages first, then with distant invoice anchors.
-        // An attachment without a number can still be linked from the images and their original page labels.
-        if (count > 1 && firstModel.PagesPerRequest > 1)
+        if (count > 1)
         {
+            var contextModels = models.Where(model => model.PagesPerRequest > 1).ToArray();
+            int contextCapacity = contextModels.Select(model => model.PagesPerRequest).DefaultIfEmpty(1).Max();
             var unresolved = document.Invoices.Where(r => r.NeedsContext).SelectMany(r => r.Locations)
                 .Select(l => l.Page).Distinct().ToArray();
             foreach (int page in unresolved)
             {
-                var candidates = document.Invoices.Where(r => r.Result.IsTrusted)
-                    .SelectMany(r => r.Locations).Select(l => l.Page)
+                var anchors = document.Invoices.Where(r => !r.PageProblem && r.Result.HasConfirmed(ConfirmedFields.Identity))
+                    .Select(r => new { r.Result.Fields, r.Locations, Items = r.Category?.Items }).ToArray();
+                if (anchors.Length == 0 && contextCapacity == 1) continue;
+                string context = "核对下列已观察票据与本页的实际归属，只有原件有依据时才归组：" + Store.Pack(anchors);
+                if (contextCapacity == 1)
+                {
+                    document = document.Reconcile(await ReadGroup([page], allowSplit: false, context: context).ConfigureAwait(false));
+                    continue;
+                }
+                var candidates = anchors.SelectMany(r => r.Locations).Select(l => l.Page)
                     .Concat(Enumerable.Range(1, count).OrderBy(p => Math.Abs(p - page))).Where(p => p != page).Distinct();
-                foreach (var context in candidates.Chunk(firstModel.PagesPerRequest - 1))
+                foreach (var nearby in candidates.Chunk(contextCapacity - 1))
                 {
                     if (!document.Invoices.Any(r => r.NeedsContext && r.Locations.Any(l => l.Page == page))) break;
-                    int[] group = [.. context.Append(page).Order()];
+                    int[] group = [.. nearby.Append(page).Order()];
                     if (initialGroups.Any(batch => group.All(batch.Contains))) continue;
-                    var recovered = await ReadGroup(group, allowSplit: false).ConfigureAwait(false);
-                    // Only conclusions about the requested continuation resolve this cross-request lookup.
+                    var recovered = await ReadGroup(group, allowSplit: false, contextModels, context).ConfigureAwait(false);
                     if (recovered.CoveredPages.Contains(page))
                         document = document.Reconcile(recovered);
+                    else if (group.Length > 2)
+                        foreach (int anchor in nearby)
+                        {
+                            if (!document.Invoices.Any(r => r.NeedsContext && r.Locations.Any(l => l.Page == page))) break;
+                            var pair = await ReadGroup([.. new[] { page, anchor }.Order()], false, contextModels, context).ConfigureAwait(false);
+                            if (pair.CoveredPages.Contains(page)) document = document.Reconcile(pair);
+                        }
                 }
+                if (document.Invoices.Any(r => r.NeedsContext && r.Locations.Any(l => l.Page == page)) && anchors.Length > 0 &&
+                    models.Any(model => model.PagesPerRequest == 1))
+                    document = document.Reconcile(await ReadGroup([page], allowSplit: false,
+                        models.Where(model => model.PagesPerRequest == 1).ToArray(), context).ConfigureAwait(false));
             }
+        }
+        var conflicts = document.Invoices.Where(r => !r.PageProblem && r.Result.HasConfirmed(ConfirmedFields.Identity))
+            .GroupBy(r => InvoiceRules.Identity(r.Result.Fields)).Where(g => g.Key is not null &&
+                g.Any(a => g.Any(b => !Compatible(a.Result, b.Result)))).ToArray();
+        foreach (var conflict in conflicts)
+        {
+            int[] scope = conflict.SelectMany(r => r.Locations).Select(l => l.Page).Distinct().Order().ToArray();
+            var capable = models.Where(model => model.PagesPerRequest >= scope.Length).ToArray();
+            if (scope.Length == 0 || capable.Length == 0) continue;
+            var arbitration = await ReadGroup(scope, false, capable,
+                "同一票号存在相互矛盾的已读字段。请对照这些实际页面核对同一张票的金额、日期和归属：" +
+                Store.Pack(conflict.Select(r => new { r.Result.Fields, r.Locations }))).ConfigureAwait(false);
+            var matching = arbitration.Invoices.Where(r => InvoiceRules.Identity(r.Result.Fields) == conflict.Key).ToArray();
+            if (matching is [{ Result.IsTrusted: true }])
+                document = document.Reconcile(arbitration, reviseTrusted: true);
         }
         return document;
 
         bool NeedsReview(InvoiceReading reading) => !reading.Result.IsTrusted || requestBuyerTax &&
             reading.Result.Fields.BuyerTaxId is null && !reading.Result.Fields.BuyerTaxIdAbsent;
 
-        async Task<CloudDocument> ReadGroup(int[] pages, bool allowSplit = true)
+        async Task<CloudDocument> ReadGroup(int[] pages, bool allowSplit = true, CloudModel[]? choices = null, string? context = null)
         {
             token.ThrowIfCancellationRequested();
             string failure = "云端未能确认发票。";
             CloudDocument best = new([], count, [], []);
             bool split = false;
-            foreach (var model in models)
+            foreach (var model in choices ?? models)
             {
+                if (context is not null && pages.Length > model.PagesPerRequest) continue;
                 if (api.ConfigurationError(model) is { } error) { failure = error; continue; }
                 int edge = model.ImageEdge;
                 try
@@ -132,11 +171,11 @@ public sealed class CloudInvoiceRecognition(CloudSettings settings, IOcrImageRea
                         var scope = attempt == 0 || needsRegions ? pages : missing;
                         string prior = best.Invoices.Length == 0 ? "" : "\n上次发现的票据及待核对范围：" +
                             Store.Pack(best.Invoices.Select(r => new { r.Result.Fields, r.Locations, r.Result.Reasons }));
-                        string prompt = $"{Instructions}\n{model.Prompt}\n{categoryPrompt}\n前序识别仅供参考，以图片为准。{hints}\n{selection}{prior}" +
+                        string prompt = $"{Instructions}\n{model.Prompt}\n{categoryPrompt}\n前序识别仅供参考，以图片为准。{hints}\n{selection}{prior}\n{context}" +
                             (requestBuyerTax ? "\n请重点核对实际购买方税号，明确区分票面留空和无法辨认。" : "");
                         try
                         {
-                            foreach (var part in scope.Chunk(model.PagesPerRequest))
+                            foreach (var part in (context is not null && scope.Length > 1 ? new[] { scope } : scope.Chunk(model.PagesPerRequest)))
                             {
                                 var images = part.Select(page => input.ReadPage(snapshot, pdf, edge, page - 1, token)).ToArray();
                                 var answer = await api.RequestAsync(model, prompt, images,
@@ -190,7 +229,7 @@ public sealed class CloudInvoiceRecognition(CloudSettings settings, IOcrImageRea
             {
                 var input = (row.Automatic?.OcrRotation ?? row.Automatic?.Local?.ContentRotation) is int angle
                     ? reader.WithRotation(angle) : reader;
-                InvoiceLocation[] locations = row.Locations is { Length: > 0 } stored ? stored : [new(1)];
+                InvoiceLocation[] locations = row.Locations is { Length: > 0 } stored ? CombineLocations([], stored) : [new(1)];
                 var all = new List<CloudClassification>();
                 foreach (var group in locations.Chunk(model.PagesPerRequest))
                     await ReadCategories(group).ConfigureAwait(false);
@@ -261,30 +300,49 @@ public sealed class CloudInvoiceRecognition(CloudSettings settings, IOcrImageRea
             if (Value(obj["buyerTaxIdStatus"]) == "absent" && fields.BuyerTaxId is null)
                 fields = fields with { BuyerTaxIdAbsent = true };
             var unresolvedFields = obj["unresolvedFields"] is JsonArray names ? names.Select(Value).OfType<string>().ToArray() : [];
-            bool hasCoreIssue = unresolvedFields.Any(name => name.Equals("identity", StringComparison.OrdinalIgnoreCase) ||
-                name.Equals("invoiceNumber", StringComparison.OrdinalIgnoreCase) || name.Equals("code", StringComparison.OrdinalIgnoreCase) ||
-                name.Equals("invoiceDate", StringComparison.OrdinalIgnoreCase) || name.Equals("totalAmount", StringComparison.OrdinalIgnoreCase) ||
-                name.Equals("locations", StringComparison.OrdinalIgnoreCase));
+            var uncertain = ConfirmedFields.None;
+            bool unclearLocation = unresolvedFields.Contains("locations", StringComparer.OrdinalIgnoreCase);
+            foreach (string field in unresolvedFields)
+                uncertain |= field.ToLowerInvariant() switch
+                {
+                    "identity" or "invoicenumber" or "code" => ConfirmedFields.Identity,
+                    "invoicedate" => ConfirmedFields.Date,
+                    "totalamount" or "netamount" or "taxamount" or "uppertotal" => ConfirmedFields.Amount,
+                    "buyertaxid" => ConfirmedFields.BuyerTaxId,
+                    _ => ConfirmedFields.None
+                };
             string? issue = Value(obj["issue"]);
             string? issueStatus = Value(obj["issueStatus"]);
-            if (!hasCoreIssue && issue is not null && issueStatus is not ("note" or "resolved"))
-                hasCoreIssue = (issueStatus == "unresolved" ||
-                    new[] { "无法确认", "无法辨认", "不能确认", "不确定", "存疑" }.Any(issue.Contains)) &&
-                    new[] { "价税合计", "金额", "日期", "发票号码", "票号", "归属", "发票代码" }.Any(issue.Contains);
+            if (unresolvedFields.Length == 0 && issue is not null && issueStatus is not ("note" or "resolved") &&
+                (issueStatus == "unresolved" || new[] { "无法确认", "无法辨认", "不能确认", "不确定", "存疑" }.Any(issue.Contains)))
+            {
+                if (new[] { "金额", "价税合计" }.Any(issue.Contains)) uncertain |= ConfirmedFields.Amount;
+                if (issue.Contains("日期")) uncertain |= ConfirmedFields.Date;
+                if (new[] { "票号", "发票号码", "发票代码" }.Any(issue.Contains)) uncertain |= ConfirmedFields.Identity;
+                unclearLocation = issue.Contains("归属");
+            }
             if (unresolvedFields.Contains("buyerTaxId", StringComparer.OrdinalIgnoreCase) || Value(obj["buyerTaxIdStatus"]) == "unknown")
                 fields = fields with { BuyerTaxId = null, BuyerTaxIdAbsent = false };
-            string? problem = hasCoreIssue ? "云端报告必需字段或归属尚未确认：" + string.Join("、", unresolvedFields)
+            if (InvoiceRules.AmountProblem(fields) is not null) uncertain |= ConfirmedFields.Amount;
+            var confirmed = ConfirmedFields.None;
+            if (InvoiceRules.Identity(fields) is not null) confirmed |= ConfirmedFields.Identity;
+            if (fields.InvoiceDate is not null) confirmed |= ConfirmedFields.Date;
+            if (fields.TotalAmount is not null) confirmed |= ConfirmedFields.Amount;
+            if (fields.BuyerTaxId is not null || fields.BuyerTaxIdAbsent) confirmed |= ConfirmedFields.BuyerTaxId;
+            confirmed &= ~uncertain;
+            string? problem = unclearLocation || (uncertain & InvoiceRules.CoreFields) != 0 ? "云端报告必需字段或归属尚未确认：" + string.Join("、", unresolvedFields)
                 : InvoiceRules.Identity(fields) is null ? $"票号或发票代码未通过格式校验（票号原始长度：{Normalize.Compact(Value(obj["invoiceNumber"])).Length}）。"
                 : fields.InvoiceDate is null ? "开票日期未能确认。"
                 : fields.TotalAmount is null ? "价税合计未能确认。"
                 : InvoiceRules.FieldProblem(fields) ?? (locations.Count == 0 ? "来源页码未确认。" : null);
-            if (problem is null) covered.UnionWith(locations.Select(l => l.Page));
+            if (!unclearLocation) covered.UnionWith(locations.Select(l => l.Page));
             string[] reasons = new[] { problem, issue }.OfType<string>().Where(x => x.Length > 0).ToArray();
             var classification = ReadCategory(obj, model, categories);
             result.Add(new(new(problem is null ? RecognitionState.Cloud : RecognitionState.CloudFailed,
                 $"云端 · {model.Model}", model.Fingerprint, Cardinality.Single, fields, [], reasons,
-                problem is null ? InvoiceRules.CoreFields | (fields.BuyerTaxId is not null || fields.BuyerTaxIdAbsent ? ConfirmedFields.BuyerTaxId : ConfirmedFields.None) : ConfirmedFields.None),
-                locations.Count > 0 ? [.. locations] : pages.Select(n => new InvoiceLocation(n)).ToArray(), classification));
+                confirmed),
+                locations.Count > 0 ? [.. locations] : pages.Select(n => new InvoiceLocation(n)).ToArray(), classification,
+                NeedsContext: unclearLocation || locations.Count == 0, Uncertain: uncertain));
         }
         var unknown = unresolved.Select(Page).Where(pages.Contains).Distinct().ToArray();
         var nonInvoice = answer["nonInvoicePages"] is JsonArray empty
@@ -292,12 +350,23 @@ public sealed class CloudInvoiceRecognition(CloudSettings settings, IOcrImageRea
                 .Except(unknown).Distinct().ToArray() : [];
         foreach (int page in unknown)
             result.Add(Problem([page], "云端未能确认此页的内容或归属。", model.Fingerprint) with { NeedsContext = true });
-        covered.ExceptWith(unknown);
-        covered.UnionWith(nonInvoice);
-        foreach (int page in pages.Where(p => !covered.Contains(p) && !result.Any(r => r.Locations.Any(l => l.Page == p))))
+        var unknownRegions = Locations(answer["unresolvedRegions"], pages);
+        foreach (var region in unknownRegions)
+            result.Add(Problem([region.Page], "云端未能确认此区域。", model.Fingerprint) with
+                { Locations = [region], NeedsContext = true });
+        var problemPages = unknown.Concat(unknownRegions.Select(l => l.Page)).ToHashSet();
+        var resolved = answer["resolvedPages"] is JsonArray resolvedPages
+            ? resolvedPages.Select(Page).Where(p => pages.Contains(p) && !problemPages.Contains(p) &&
+                !result.Any(r => r.PageProblem && r.Locations.Any(l => l.Page == p))).Distinct().ToArray() : [];
+        covered.ExceptWith(problemPages);
+        covered.UnionWith(resolved);
+        covered.UnionWith(nonInvoice.Where(p => !problemPages.Contains(p)));
+        var excluded = Locations(answer["nonInvoiceRegions"], pages).Where(location => location.HasRegion).ToArray();
+        foreach (int page in pages.Where(p => !covered.Contains(p) && !result.Any(r => r.Locations.Any(l => l.Page == p)) &&
+            !excluded.Any(l => l.Page == p)))
             result.Add(Problem([page], "云端回答遗漏此页的处理结果。", model.Fingerprint));
-        return new([.. result], count, [.. covered], nonInvoice,
-            Locations(answer["nonInvoiceRegions"], pages).Where(location => location.HasRegion).ToArray());
+        return new([.. result], count, [.. covered], nonInvoice.Where(p => !problemPages.Contains(p)).ToArray(),
+            excluded, resolved);
     }
 
     private static List<InvoiceLocation> Locations(JsonNode? value, int[] pages)
@@ -331,17 +400,44 @@ public sealed class CloudInvoiceRecognition(CloudSettings settings, IOcrImageRea
         pages.Select(x => new InvoiceLocation(x)).ToArray(), PageProblem: true);
 
     internal static InvoiceReading[] Reconcile(InvoiceReading[] previous, InvoiceReading[] newer, int[] covered,
-        int[] nonInvoice, bool reviseTrusted, bool authoritativeSinglePage = false, InvoiceLocation[]? excludedRegions = null)
+        int[] nonInvoice, bool reviseTrusted, bool authoritativeSinglePage = false, InvoiceLocation[]? excludedRegions = null,
+        int[]? resolvedPages = null)
     {
-        var previouslyVerified = previous.Where(r => r.Result.IsTrusted).SelectMany(r => r.Locations).Select(l => l.Page).ToHashSet();
-        var attachmentPages = newer.Where(r => r.Result.IsTrusted).SelectMany(r => r.Locations)
-            .Where(l => l.Attachment).Select(l => l.Page).ToHashSet();
-        var result = previous.Where(r => r.Result.State != RecognitionState.LocalConsensus || r.Locations.Length == 0 ||
-            !r.Locations.All(l => attachmentPages.Contains(l.Page)) || newer.Any(n => SameIdentity(n, r))).Where(r => r.PageProblem
-            ? r.Locations.Length == 0 && covered.Length == 0 || r.Locations.Any(l => !covered.Contains(l.Page))
-            : r.Result.IsTrusted || r.Locations.Length == 0 ||
-              !r.Locations.All(l => nonInvoice.Contains(l.Page) && !previouslyVerified.Contains(l.Page) ||
-                    l.HasRegion && (excludedRegions ?? []).Any(other => other.Page == l.Page && other.HasRegion && Overlaps(l.Box!, other.Box!)))).ToList();
+        var positive = newer.Where(r => !r.PageProblem).ToArray();
+        var attachments = positive.Where(r => r.Result.HasUsableCore).SelectMany(r => r.Locations
+            .Where(l => l.Attachment).Select(l => (Reading: r, Location: l))).ToArray();
+        var result = new List<InvoiceReading>();
+        foreach (var old in previous)
+        {
+            var remaining = old.Locations.Where(location =>
+            {
+                if (nonInvoice.Contains(location.Page) || (excludedRegions ?? []).Any(region => Covers(region, location)))
+                    return false;
+                if (attachments.Any(link => Covers(link.Location, location) &&
+                    (old.PageProblem || !SameIdentity(link.Reading, old)))) return false;
+                if (!old.PageProblem) return true;
+                if ((resolvedPages ?? []).Contains(location.Page)) return false;
+                if (!old.NeedsContext) return !covered.Contains(location.Page);
+                if (location.HasRegion)
+                    return !positive.Any(r => r.Result.HasUsableCore && r.Locations.Any(l => l.HasRegion && Covers(l, location)));
+                // Seeing A again does not answer the outstanding part of a page that already contained A.
+                return previous.Any(r => !r.PageProblem && r.Locations.Any(l => l.Page == location.Page)) ||
+                    !positive.Any(r => r.Result.HasUsableCore && r.Locations.Any(l => l.Page == location.Page));
+            }).ToArray();
+            if (remaining.Length > 0 || old.Locations.Length == 0 && (!old.PageProblem || covered.Length == 0))
+                result.Add(old with { Locations = remaining });
+        }
+        // A verified conclusion which locates every conflicting observation may replace the set.
+        // A response that only re-reads one of those locations still leaves the other evidence in play.
+        if (reviseTrusted)
+            foreach (var verified in positive.Where(r => r.Result.IsTrusted && !r.NeedsContext))
+            {
+                var alternatives = result.Where(old => !old.PageProblem && SameIdentity(old, verified)).ToArray();
+                if (alternatives.Length < 2 || positive.Count(r => SameIdentity(r, verified)) != 1 ||
+                    !alternatives.All(old => old.Locations.Length > 0 &&
+                        old.Locations.All(l => verified.Locations.Any(location => Covers(location, l))))) continue;
+                result.RemoveAll(old => alternatives.Contains(old));
+            }
         int priorCount = result.Count;
         var updated = new HashSet<int>();
         var observations = reviseTrusted ? newer.OrderByDescending(r => previous.Any(p =>
@@ -351,7 +447,9 @@ public sealed class CloudInvoiceRecognition(CloudSettings settings, IOcrImageRea
             if (incoming.PageProblem)
             {
                 int problem = result.FindIndex(r => r.PageProblem &&
-                    r.Locations.Select(l => l.Page).SequenceEqual(incoming.Locations.Select(l => l.Page)));
+                    r.Locations.Length == incoming.Locations.Length && r.Locations.Zip(incoming.Locations)
+                        .All(pair => pair.First.Page == pair.Second.Page && (pair.First.HasRegion
+                            ? pair.Second.HasRegion && Overlaps(pair.First.Box!, pair.Second.Box!) : !pair.Second.HasRegion)));
                 if (problem < 0) result.Add(incoming);
                 else
                 {
@@ -382,29 +480,34 @@ public sealed class CloudInvoiceRecognition(CloudSettings settings, IOcrImageRea
                     Confirmed = best.Result.Confirmed.GetValueOrDefault() | ConfirmedFields.BuyerTaxId,
                     Fields = best.Result.Fields with { BuyerTaxId = earlier.Result.Fields.BuyerTaxId, BuyerTaxIdAbsent = earlier.Result.Fields.BuyerTaxIdAbsent }
                 } };
+            if (!replace && sameIdentity && !earlier.Result.IsTrusted && !incoming.Result.IsTrusted &&
+                !earlier.NeedsContext && !incoming.NeedsContext &&
+                earlier.Result.HasConfirmed(ConfirmedFields.Identity) && incoming.Result.HasConfirmed(ConfirmedFields.Identity) &&
+                Compatible(earlier.Result, incoming.Result))
+                best = MergeFields(earlier, incoming);
             if (!replace && earlier.Result.IsTrusted && !incoming.Result.IsTrusted && incoming.Result.Reasons.Length > 0)
                 best = best with { Result = best.Result with { CloudDiagnostic = string.Join(" ", incoming.Result.Reasons) } };
+
+            bool useNewLocations = replace || incoming.Result.IsTrusted || !earlier.Result.IsTrusted;
+            var locations = useNewLocations ? CombineLocations(earlier.Locations, incoming.Locations)
+                : CombineLocations(incoming.Locations, earlier.Locations);
+            var category = incoming.Result.IsTrusted && SharesPage(earlier, incoming) ? incoming.Category : best.Category;
+            var incomingPages = incoming.Locations.Select(l => l.Page).ToHashSet();
+            var earlierPages = earlier.Locations.Select(l => l.Page).ToHashSet();
+            if (locations.Any(l => !incomingPages.Contains(l.Page)) &&
+                incomingPages.Any(p => !earlierPages.Contains(p) || reviseTrusted))
             {
-                var locations = replace && (reviseTrusted || !sameIdentity) ? CombineLocations(earlier.Locations
-                    .Where(l => !covered.Contains(l.Page)), incoming.Locations) : CombineLocations(earlier.Locations, incoming.Locations);
-                var category = best.Category;
-                var incomingPages = incoming.Locations.Select(l => l.Page).ToHashSet();
-                var earlierPages = earlier.Locations.Select(l => l.Page).ToHashSet();
-                if (incoming.Result.IsTrusted && locations.Any(l => !incomingPages.Contains(l.Page)) &&
-                    incomingPages.Any(p => !earlierPages.Contains(p) || reviseTrusted))
-                {
-                    var a = earlier.Category;
-                    var b = incoming.Category;
-                    if ((b ?? a) is { } metadata)
-                        category = metadata with
-                        {
-                            Category = a?.Category == b?.Category ? b?.Category : null,
-                            Items = [.. (a?.Items ?? []).Concat(b?.Items ?? []).Distinct()],
-                            ItemsComplete = a?.ItemsComplete == true && b?.ItemsComplete == true
-                        };
-                }
-                result[index] = best with { Locations = locations, Category = category };
+                var a = earlier.Category;
+                var b = incoming.Category;
+                if ((b ?? a) is { } metadata)
+                    category = metadata with
+                    {
+                        Category = a?.Category == b?.Category ? b?.Category : null,
+                        Items = [.. (a?.Items ?? []).Concat(b?.Items ?? []).Distinct()],
+                        ItemsComplete = a?.ItemsComplete == true && b?.ItemsComplete == true
+                    };
             }
+            result[index] = best with { Locations = locations, Category = category };
             if (reviseTrusted) updated.Add(index);
         }
         return [.. result];
@@ -418,11 +521,12 @@ public sealed class CloudInvoiceRecognition(CloudSettings settings, IOcrImageRea
     {
         var candidates = Enumerable.Range(0, previous.Count).Where(i => !used.Contains(i) && !previous[i].PageProblem).ToArray();
         var same = candidates.Where(i => SameIdentity(previous[i], incoming) &&
-            (reviseTrusted || !previous[i].Result.IsTrusted || !incoming.Result.IsTrusted ||
-                Compatible(previous[i].Result.Fields, incoming.Result.Fields))).ToArray();
+            (reviseTrusted && incoming.Result.IsTrusted || Compatible(previous[i].Result, incoming.Result))).ToArray();
         if (same.Length == 1) return same[0];
         var regions = candidates.Where(i => i < priorCount && SameRegion(previous[i], incoming) &&
-            (reviseTrusted || !previous[i].Result.IsTrusted)).ToArray();
+            (reviseTrusted || !previous[i].Result.IsTrusted) &&
+            (!SameIdentity(previous[i], incoming) || reviseTrusted && incoming.Result.IsTrusted ||
+                Compatible(previous[i].Result, incoming.Result))).ToArray();
         if (regions.Length == 1) return regions[0];
         if (incoming.Locations.Length == 0 || !soleIncoming) return -1;
         var samePages = candidates.Where(i => i < priorCount && previous[i].Locations.Length > 0 && previous[i].Locations.All(l => !l.HasRegion) &&
@@ -437,7 +541,7 @@ public sealed class CloudInvoiceRecognition(CloudSettings settings, IOcrImageRea
                 a.TotalAmount is { } amount && b.TotalAmount == amount && a.BuyerTaxId is { } buyer && b.BuyerTaxId == buyer;
             if (authoritativeSinglePage && reviseTrusted && incoming.Result.IsTrusted &&
                 previous.Count(r => !r.PageProblem) == 1) return samePages[0];
-            if (anchored && Compatible(a, b) && (reviseTrusted || !candidate.Result.IsTrusted) &&
+            if (anchored && Compatible(candidate.Result, incoming.Result) && (reviseTrusted || !candidate.Result.IsTrusted) &&
                 (reviseTrusted || previous.Count(r => !r.PageProblem && SharesPage(r, incoming)) == 1))
                 return samePages[0];
         }
@@ -461,15 +565,82 @@ public sealed class CloudInvoiceRecognition(CloudSettings settings, IOcrImageRea
         return area > smaller / 2;
     }
 
-    private static InvoiceLocation[] CombineLocations(IEnumerable<InvoiceLocation> first, IEnumerable<InvoiceLocation> second) =>
-        first.Concat(second).DistinctBy(x => (x.Page, x.Box is null ? "" : Store.Pack(x.Box), x.Attachment))
-            .GroupBy(x => x.Page).OrderBy(x => x.Key)
-            .SelectMany(group => group.Any(x => x.HasRegion) ? group.Where(x => x.HasRegion) : group).ToArray();
+    private static bool Covers(InvoiceLocation scope, InvoiceLocation location)
+    {
+        if (scope.Page != location.Page) return false;
+        if (!scope.HasRegion) return true;
+        if (!location.HasRegion) return false;
+        var a = scope.Box!;
+        var b = location.Box!;
+        double width = Math.Min(a[2], b[2]) - Math.Max(a[0], b[0]);
+        double height = Math.Min(a[3], b[3]) - Math.Max(a[1], b[1]);
+        return width > 0 && height > 0 && width * height > (b[2] - b[0]) * (b[3] - b[1]) / 2;
+    }
 
-    private static bool Compatible(Fields a, Fields b) => (a.InvoiceDate is null || b.InvoiceDate is null || a.InvoiceDate == b.InvoiceDate) &&
-        (a.TotalAmount is null || b.TotalAmount is null || a.TotalAmount == b.TotalAmount) &&
-        (a.BuyerTaxId is null || b.BuyerTaxId is null || a.BuyerTaxId == b.BuyerTaxId) &&
-        (string.IsNullOrEmpty(a.BuyerName) || string.IsNullOrEmpty(b.BuyerName) || Normalize.Compact(a.BuyerName) == Normalize.Compact(b.BuyerName));
+    internal static InvoiceLocation[] CombineLocations(IEnumerable<InvoiceLocation> first, IEnumerable<InvoiceLocation> second)
+    {
+        var result = new List<InvoiceLocation>();
+        foreach (var incoming in first.Concat(second))
+        {
+            var samePage = result.Where(location => location.Page == incoming.Page).ToArray();
+            if (incoming.HasRegion)
+            {
+                result.RemoveAll(location => location.Page == incoming.Page &&
+                    (!location.HasRegion || Overlaps(location.Box!, incoming.Box!)));
+                result.Add(incoming);
+            }
+            else if (samePage.Length == 0)
+                result.Add(incoming);
+            else if (samePage.All(location => !location.HasRegion))
+            {
+                result.RemoveAll(location => location.Page == incoming.Page);
+                result.Add(incoming);
+            }
+        }
+        return [.. result.OrderBy(l => l.Page)];
+    }
+
+    private static bool Compatible(Recognition a, Recognition b)
+    {
+        bool Conflict<T>(ConfirmedFields field, Func<Fields, T> value) =>
+            a.HasConfirmed(field) && b.HasConfirmed(field) && !EqualityComparer<T>.Default.Equals(value(a.Fields), value(b.Fields));
+        return !Conflict(ConfirmedFields.Date, f => f.InvoiceDate) && !Conflict(ConfirmedFields.Amount, f => f.TotalAmount) &&
+            !Conflict(ConfirmedFields.BuyerTaxId, f => (f.BuyerTaxId, f.BuyerTaxIdAbsent)) &&
+            (string.IsNullOrEmpty(a.Fields.BuyerName) || string.IsNullOrEmpty(b.Fields.BuyerName) ||
+             Normalize.Compact(a.Fields.BuyerName) == Normalize.Compact(b.Fields.BuyerName));
+    }
+
+    private static InvoiceReading MergeFields(InvoiceReading earlier, InvoiceReading incoming)
+    {
+        var a = earlier.Result;
+        var b = incoming.Result;
+        var confirmed = a.Confirmed.GetValueOrDefault() | b.Confirmed.GetValueOrDefault();
+        var uncertain = (earlier.Uncertain | incoming.Uncertain) & ~confirmed;
+        Fields amount = b.HasConfirmed(ConfirmedFields.Amount) ? b.Fields : a.Fields;
+        var priorAmount = earlier.Uncertain.HasFlag(ConfirmedFields.Amount) ? new Fields() : a.Fields;
+        var newAmount = incoming.Uncertain.HasFlag(ConfirmedFields.Amount) ? new Fields() : b.Fields;
+        Fields buyer = b.HasConfirmed(ConfirmedFields.BuyerTaxId) ? b.Fields : a.Fields;
+        var fields = a.Fields with
+        {
+            InvoiceDate = b.HasConfirmed(ConfirmedFields.Date) ? b.Fields.InvoiceDate : a.Fields.InvoiceDate,
+            TotalAmount = amount.TotalAmount,
+            TaxAmount = priorAmount.TaxAmount ?? newAmount.TaxAmount,
+            NetAmount = priorAmount.NetAmount ?? newAmount.NetAmount,
+            UpperTotal = priorAmount.UpperTotal ?? newAmount.UpperTotal,
+            BuyerTaxId = buyer.BuyerTaxId, BuyerTaxIdAbsent = buyer.BuyerTaxIdAbsent,
+            BuyerName = b.Fields.BuyerName ?? a.Fields.BuyerName, SellerTaxId = b.Fields.SellerTaxId ?? a.Fields.SellerTaxId
+        };
+        string? amountProblem = InvoiceRules.AmountProblem(fields);
+        if (amountProblem is not null)
+        {
+            confirmed &= ~ConfirmedFields.Amount;
+            uncertain |= ConfirmedFields.Amount;
+        }
+        bool complete = confirmed.HasFlag(InvoiceRules.CoreFields) && InvoiceRules.FieldProblem(fields) is null;
+        var recognition = a with { Fields = fields, Confirmed = confirmed, State = complete ? RecognitionState.Cloud : RecognitionState.CloudFailed,
+            Reasons = complete ? [] : [.. a.Reasons.Concat(b.Reasons).Concat(new[] { amountProblem }.OfType<string>()).Distinct()] };
+        return earlier with { Result = recognition, Uncertain = uncertain };
+    }
 
     private static bool MissingRegions(InvoiceReading[] invoices) => invoices.SelectMany(invoice => invoice.Locations
             .GroupBy(location => location.Page).Select(locations => (Page: locations.Key, Located: locations.Any(l => l.HasRegion))))

@@ -251,7 +251,7 @@ public sealed class ClassificationWorkflow(Store store, IInvoiceRecognizer recog
 
     private static string CloudScope(InvoiceRow row, CategoryEvidence evidence) => InvoiceClassification.Digest(new
     {
-        Identity = InvoiceRules.Identity(row.Fields), Locations = row.Locations is { Length: > 0 } locations ? locations : [new(1)],
+        Identity = InvoiceRules.Identity(row.Fields), Locations = row.Locations is { Length: > 0 } locations ? CloudInvoiceRecognition.CombineLocations([], locations) : [new(1)],
         row.Automatic?.OcrRotation, ContentRotation = row.Automatic?.Local?.ContentRotation, evidence,
         Suggestion = row.SuggestedClassification is { } suggestion && (suggestion.Category is not null || suggestion.Items.Length > 0)
             ? suggestion : null

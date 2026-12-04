@@ -109,7 +109,7 @@ internal sealed class SettingsDialog : FormDialog
         var mode = new ComboBox { ItemsSource = new[] { "智能自动", "云端优先", "仅本地" }, SelectedIndex = (int)settings.RecognitionMode };
         Form.Children.Add(new Label { Content = "新任务识别模式" });
         Form.Children.Add(mode);
-        var multi = new ComboBox { ItemsSource = new[] { "多票仅出表，保留原件", "生成按金额命名的独立文件，保留原件" }, SelectedIndex = (int)settings.MultiInvoice };
+        var multi = new ComboBox { ToolTip = "修改后应用于当前任务和新任务。", ItemsSource = new[] { "多票仅出表，保留原件", "生成按金额命名的独立文件，保留原件" }, SelectedIndex = (int)settings.MultiInvoice };
         Form.Children.Add(new Label { Content = "按金额整理多票文件" });
         Form.Children.Add(multi);
         var cloud = settings.Cloud ?? new CloudSettings();
@@ -177,7 +177,7 @@ internal sealed class PlanDialog : Window
         var actions = new WrapPanel { HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(0, 9, 0, 0) };
         DockPanel.SetDock(actions, Dock.Bottom);
         var count = plan.Count(p => p.ChangesPath);
-        var execute = new Button { Content = $"执行 {count} 项重命名", IsEnabled = count > 0 };
+        var execute = new Button { Content = plan.Any(p => p.Retirement) ? $"执行 {count} 项整理" : $"执行 {count} 项重命名", IsEnabled = count > 0 };
         execute.Click += (_, _) => DialogResult = true;
         actions.Children.Add(execute);
         actions.Children.Add(new Button { Content = "关闭", IsCancel = true });

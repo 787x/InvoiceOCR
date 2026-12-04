@@ -6,13 +6,13 @@ using Microsoft.Win32.SafeHandles;
 
 namespace Invoice.Core;
 
-public record RenamePlan(long Id, string Source, string Target, string Hash, string Notice, bool Derived = false, string? Generation = null)
+public record RenamePlan(long Id, string Source, string Target, string Hash, string Notice, bool Derived = false, string? Generation = null, bool Retirement = false)
 {
-    public bool ChangesPath => !StringComparer.OrdinalIgnoreCase.Equals(Source, Target);
+    public bool ChangesPath => Retirement || !StringComparer.OrdinalIgnoreCase.Equals(Source, Target);
 }
 
 public record DerivedInvoiceFile(long JobId, long RowId, string SourcePath, string SourceHash, string Identity,
-    string Path, string Hash, InvoiceLocation[] Locations, string? Generation = null, bool Retired = false);
+    string Path, string Hash, InvoiceLocation[] Locations, string? Generation = null, bool Retired = false, string? RetainedHash = null, long[]? ReferencingJobs = null, string? FileIdentity = null);
 
 public interface IInvoiceSplitter
 {
@@ -23,6 +23,18 @@ public interface IInvoiceSplitter
 
 public sealed class Renaming(Store store, IInvoiceSplitter? splitter = null)
 {
+    public void SetMultiInvoiceHandling(Job job, MultiInvoiceHandling handling)
+    {
+        store.Atomic(() =>
+        {
+            var current = store.GetJob(job.Id);
+            if (current.Settings.MultiInvoice == handling) return;
+            current = current with { Settings = current.Settings with { MultiInvoice = handling } };
+            store.SaveJob(current);
+            if (current.Finished) RefreshDerivedState(current, store.Rows(current.Id));
+        });
+    }
+
     public IReadOnlyList<RenamePlan> Plan(Job job, bool includePreviouslyRenamed = true)
     {
         job = store.GetJob(job.Id);
@@ -52,9 +64,9 @@ public sealed class Renaming(Store store, IInvoiceSplitter? splitter = null)
                     result.Add(new(row.Id, source, source, row.Hash!, "已保留原件，部分页面缺少可用的独立区域。", true));
                     continue;
                 }
-                extension = FullPdfPages(row, sources[row.SourceId]) ? ".pdf" : row.Locations!.Length > 1 ? ".tiff" : ".png";
+                extension = FullPdfPages(row, sources[row.SourceId]) ? ".pdf" : LocationsFor(row).Length > 1 ? ".tiff" : ".png";
                 generation = Generation(row, extension);
-                var existing = generated[row.Hash!].FirstOrDefault(file => !file.Retired &&
+                var existing = generated[row.Hash!].FirstOrDefault(file =>
                     Related(file, row) && file.Generation == generation && IsCurrent(file));
                 if (existing is not null)
                 {
@@ -81,6 +93,15 @@ public sealed class Renaming(Store store, IInvoiceSplitter? splitter = null)
             reserved.Add(target);
             result.Add(new(row.Id, source, target, row.Hash!, derive ? "生成独立发票，保留原件" : "将重命名", derive, generation));
         }
+        var sourcesWithActions = result.Where(p => p.ChangesPath).Select(p => rows.First(r => r.Id == p.Id).SourceId).ToHashSet();
+        var stale = Obsolete(job, rows);
+        foreach (var group in stale.Where(item => item.File.RetainedHash is null || item.File.RetainedHash == item.File.Hash)
+            .GroupBy(item => item.Source.Id).Where(g => !sourcesWithActions.Contains(g.Key)))
+        {
+            var first = group.First();
+            result.Add(new(first.Source.Id, first.Source.CurrentPath, first.File.Path, first.File.SourceHash,
+                $"清理 {group.Count()} 份过期副本", Retirement: true));
+        }
         return result;
     }
 
@@ -88,20 +109,43 @@ public sealed class Renaming(Store store, IInvoiceSplitter? splitter = null)
         bool includePreviouslyRenamed = true)
     {
         if (!store.GetJob(job.Id).Finished) throw new InvalidOperationException("请先处理完任务。");
-        var currentPlan = Plan(job, includePreviouslyRenamed).ToDictionary(p => p.Id);
+        var currentPlan = Plan(job, includePreviouslyRenamed).ToDictionary(p => (p.Id, p.Retirement));
         var protectedPaths = store.PendingFilePaths();
+        foreach (var item in plan.Where(p => p.Derived && !p.ChangesPath && p.Generation is not null))
+            if (currentPlan.TryGetValue((item.Id, false), out var current) && current == item &&
+                store.DerivedFiles().FirstOrDefault(f => SamePath(f.Path, item.Target) && f.Generation == item.Generation) is { } output &&
+                output.JobId != job.Id && !(output.ReferencingJobs ?? []).Contains(job.Id))
+                store.SaveDerived(output with { ReferencingJobs = [.. output.ReferencingJobs ?? [], job.Id] });
+        var affectedSources = new HashSet<long>();
+        var failedSources = new HashSet<long>();
         foreach (var item in plan.Where(p => p.ChangesPath))
         {
             cancellationToken.ThrowIfCancellationRequested();
             var row = store.GetRow(item.Id);
-            if (row.JobId != job.Id || !row.IsQualified || Store.IsProtectedPath(protectedPaths, row.CurrentPath)) continue;
-            if (!currentPlan.TryGetValue(item.Id, out var current) || current != item)
+            if (row.JobId != job.Id || Store.IsProtectedPath(protectedPaths, row.CurrentPath)) continue;
+            if (!item.Retirement && !row.IsQualified) continue;
+            if (!currentPlan.TryGetValue((item.Id, item.Retirement), out var current) || current != item)
             {
                 Failure(row, "文件、业务结果或目标路径已变化，请重新预览计划。");
+                failedSources.Add(row.SourceId);
                 continue;
             }
+            affectedSources.Add(row.SourceId);
+            if (item.Retirement) continue;
             if (item.Derived) CreateDerived(row, item.Target, item.Generation!, cancellationToken);
             else Apply(row, item.Target, item.Hash, false);
+            if (store.GetRow(row.Id).Move != MoveState.Renamed) failedSources.Add(row.SourceId);
+        }
+        affectedSources.ExceptWith(failedSources);
+        if (affectedSources.Count == 0) return;
+        var latest = store.GetJob(job.Id);
+        var rows = store.Rows(job.Id);
+        foreach (var group in Obsolete(latest, rows).Where(entry => affectedSources.Contains(entry.Source.Id)).GroupBy(entry => entry.Source.Id))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var source = group.First().Source;
+            if (ExistingHash(source.CurrentPath) != source.Hash) continue;
+            foreach (var entry in group) RetireGenerated(latest, entry.File);
         }
     }
 
@@ -110,6 +154,9 @@ public sealed class Renaming(Store store, IInvoiceSplitter? splitter = null)
         foreach (var file in store.DerivedFiles().Where(f => f.JobId == job.Id && (onlyRow is null || f.RowId == onlyRow)))
         {
             var row = store.GetRow(file.RowId);
+            if (store.Jobs().Where(other => other.Id != job.Id && other.Finished &&
+                (file.ReferencingJobs ?? []).Contains(other.Id)).Any(other => store.Rows(other.Id).GroupBy(r => r.SourceId)
+                    .Any(group => group.Any(candidate => References(file, candidate, other, group))))) continue;
             try
             {
                 DeleteGenerated(file);
@@ -168,14 +215,23 @@ public sealed class Renaming(Store store, IInvoiceSplitter? splitter = null)
     {
         row.Hash, Identity = InvoiceRules.Identity(row.Fields), Name = Normalize.Money(row.Fields.TotalAmount!.Value),
         Extension = extension, Rotation = Rotation(row), Splitter = splitter?.Version ?? "invoice-split-1",
-        Locations = row.Locations!.OrderBy(l => l.Page).ThenBy(Store.Pack)
+        Locations = LocationsFor(row).OrderBy(l => l.Page).ThenBy(Store.Pack)
     });
+
+    private static InvoiceLocation[] LocationsFor(InvoiceRow row) => CloudInvoiceRecognition.CombineLocations([], row.Locations ?? []);
 
     private static int? Rotation(InvoiceRow row) => row.Automatic?.OcrRotation ?? row.Automatic?.Local?.ContentRotation;
 
-    private static bool Related(DerivedInvoiceFile file, InvoiceRow row) => file.SourceHash == row.Hash &&
-        (file.RowId == row.Id || file.Identity == InvoiceRules.Identity(row.Fields) &&
-            (SamePath(file.SourcePath, row.CurrentPath) || SamePath(file.SourcePath, row.OriginalPath)));
+    private bool Related(DerivedInvoiceFile file, InvoiceRow row)
+    {
+        if (file.SourceHash != row.Hash) return false;
+        if (file.RowId == row.Id) return true;
+        if (file.Identity != InvoiceRules.Identity(row.Fields)) return false;
+        if (SamePath(file.SourcePath, row.CurrentPath) || SamePath(file.SourcePath, row.OriginalPath)) return true;
+        var owner = store.GetRow(file.RowId);
+        var original = owner.ParentSourceId is long sourceId ? store.GetRow(sourceId) : owner;
+        return SamePath(original.CurrentPath, row.CurrentPath);
+    }
 
     private static void DeleteGenerated(DerivedInvoiceFile file)
     {
@@ -188,23 +244,80 @@ public sealed class Renaming(Store store, IInvoiceSplitter? splitter = null)
         catch (Win32Exception ex) when (ex.NativeErrorCode is 2 or 3) { }
     }
 
-    private void RetireGenerated(InvoiceRow row, string target)
+    private (DerivedInvoiceFile File, InvoiceRow Source)[] Obsolete(Job job, IReadOnlyList<InvoiceRow> rows)
     {
-        var siblings = store.Rows(row.JobId).Where(s => s.SourceId == row.SourceId && s.Id != row.Id).ToArray();
-        foreach (var old in store.DerivedFiles().Where(f => !SamePath(f.Path, target) && Related(f, row) &&
-            !siblings.Any(s => Related(f, s))))
+        var generated = store.DerivedFiles().OrderBy(file => file.Path, StringComparer.OrdinalIgnoreCase).ToArray();
+        if (generated.Length == 0) return [];
+        var sources = rows.Where(r => r.ParentSourceId is null && r.HasCurrentSource).ToArray();
+        if (sources.Length == 0) return [];
+        var scope = rows.ToLookup(r => r.SourceId);
+        var candidates = generated.Select(file =>
+            {
+                var owner = store.GetRow(file.RowId);
+                return (File: file, Owner: owner.ParentSourceId is long sourceId ? store.GetRow(sourceId) : owner);
+            })
+            .Select(entry => (entry.File, Source: sources.FirstOrDefault(source => source.Id == entry.Owner.SourceId || source.Hash == entry.File.SourceHash &&
+                (SamePath(entry.File.SourcePath, source.OriginalPath) ||
+                    SamePath(entry.File.SourcePath, source.CurrentPath) || SamePath(entry.Owner.CurrentPath, source.CurrentPath)))))
+            .Where(entry => entry.Source is not null).Select(entry => (entry.File, Source: entry.Source!)).ToArray();
+        if (candidates.Length == 0) return [];
+        // Historical jobs can still reference the very same physical output.
+        var others = store.Jobs().Where(other => other.Id != job.Id && other.Finished)
+            .Select(other => (Job: other, Sources: store.Rows(other.Id).ToLookup(row => row.SourceId))).ToArray();
+        return candidates.Where(entry => !scope[entry.Source.Id].Any(row => References(entry.File, row, job, scope[entry.Source.Id])) &&
+            !others.Any(other => (entry.File.JobId == other.Job.Id || (entry.File.ReferencingJobs ?? []).Contains(other.Job.Id)) &&
+                other.Sources.Any(group => group.Any(row => References(entry.File, row, other.Job, group))))).ToArray();
+    }
+
+    private bool References(DerivedInvoiceFile file, InvoiceRow row, Job job, IEnumerable<InvoiceRow> siblings)
+    {
+        if (!row.IsQualified || !Related(file, row) || job.Settings.MultiInvoice == MultiInvoiceHandling.ExportOnly ||
+            row.SourceInvoiceCount <= 1 && !row.SourceIncomplete || !CanSplit(row, siblings)) return false;
+        string extension = FullPdfPages(row, siblings) ? ".pdf" : LocationsFor(row).Length > 1 ? ".tiff" : ".png";
+        return file.Generation == Generation(row, extension);
+    }
+
+    internal void RefreshDerivedState(Job job, IReadOnlyList<InvoiceRow> rows)
+    {
+        var obsolete = Obsolete(job, rows);
+        foreach (var entry in obsolete.Where(entry => !entry.File.Retired))
         {
-            try
-            {
-                DeleteGenerated(old);
-                store.RemoveDerived(old.Path);
-                store.SaveExport(new(row.JobId, old.Path, DateTimeOffset.Now, "更新独立发票", target));
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or Win32Exception)
-            {
-                store.SaveDerived(old with { Retired = true });
-                store.SaveExport(new(row.JobId, old.Path, DateTimeOffset.Now, "保留旧副本", ex.Message));
-            }
+            var file = entry.File;
+            string? retainedHash = ExistingHash(file.Path);
+            store.SaveDerived(file with { Retired = true, RetainedHash = retainedHash });
+            if (retainedHash is not null && retainedHash != file.Hash)
+                store.SaveExport(new(job.Id, file.Path, DateTimeOffset.Now, "保留过期副本", "独立发票副本的内容已修改。"));
+        }
+        foreach (var file in store.DerivedFiles().Where(file => file.Retired))
+            if (rows.GroupBy(row => row.SourceId).Any(group => group.Any(row => References(file, row, job, group))) && IsCurrent(file))
+                store.SaveDerived(file with { Retired = false, RetainedHash = null });
+        foreach (var row in rows.Where(row => row.Move == MoveState.Renamed && !row.IsAtRenamedPath &&
+            obsolete.Any(entry => entry.Source.Id == row.SourceId)))
+        {
+            var siblings = rows.Where(sibling => sibling.SourceId == row.SourceId);
+            if (store.DerivedFiles().Any(file => !file.Retired && References(file, row, job, siblings))) continue;
+            store.SaveRow(row with { Move = MoveState.None, FileMessage = "原有独立副本已过期。" });
+        }
+    }
+
+    private static string? ExistingHash(string path)
+    {
+        try { return Batch.HashFile(path); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return null; }
+    }
+
+    private void RetireGenerated(Job job, DerivedInvoiceFile file)
+    {
+        try
+        {
+            DeleteGenerated(file);
+            store.RemoveDerived(file.Path);
+            store.SaveExport(new(job.Id, file.Path, DateTimeOffset.Now, "清理过期副本", file.SourcePath));
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or Win32Exception)
+        {
+            store.SaveDerived(file with { Retired = true, RetainedHash = ExistingHash(file.Path) ?? file.RetainedHash });
+            store.SaveExport(new(job.Id, file.Path, DateTimeOffset.Now, "保留过期副本", ex.Message));
         }
     }
 
@@ -219,16 +332,21 @@ public sealed class Renaming(Store store, IInvoiceSplitter? splitter = null)
             using (var output = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
             {
                 splitter.Write(snapshot, Path.GetExtension(row.CurrentPath).Equals(".pdf", StringComparison.OrdinalIgnoreCase),
-                    Path.GetExtension(target).Equals(".pdf", StringComparison.OrdinalIgnoreCase), row.Locations!, Rotation(row), output, token);
+                    Path.GetExtension(target).Equals(".pdf", StringComparison.OrdinalIgnoreCase), LocationsFor(row), Rotation(row), output, token);
                 output.Flush(flushToDisk: true);
             }
             string hash = Batch.HashFile(temporary, token);
             if (Batch.HashFile(row.CurrentPath, token) != row.Hash) throw new IOException("原件内容已变化，请重新读取。");
-            var file = new DerivedInvoiceFile(row.JobId, row.Id, row.CurrentPath, row.Hash!, InvoiceRules.Identity(row.Fields)!, target, hash, row.Locations!, generation);
+            var file = new DerivedInvoiceFile(row.JobId, row.Id, row.CurrentPath, row.Hash!, InvoiceRules.Identity(row.Fields)!, target, hash, LocationsFor(row), generation);
             // Persist provenance before publishing so an interrupted run can still exclude its matching output.
             store.SaveDerived(file);
             File.Move(temporary, target, overwrite: false);
-            RetireGenerated(row, target);
+            try
+            {
+                using var generated = LockedFile.Open(target, rename: false);
+                if (generated.Hash() == hash) store.SaveDerived(file with { FileIdentity = generated.Identity });
+            }
+            catch (Win32Exception) { } // The durable hash remains available if another process has opened the output.
             store.Atomic(() =>
             {
                 store.SaveRow(row with { Move = MoveState.Renamed, FileMessage = $"已生成独立发票：{target}" });

@@ -295,11 +295,23 @@ public sealed class WpfWorkflowTests
                                     var invoice = new
                                     {
                                         invoiceNumber = PdfFixture.Number(999), invoiceDate = "2026-12-01", buyerTaxId = PdfFixture.Buyer,
-                                        totalAmount = current == 2 ? "51.00" : "41.00",
+                                        totalAmount = current >= 2 ? "51.00" : "41.00",
                                         unresolvedFields = current == 0 ? new[] { "totalAmount" } : [],
-                                        category = "餐饮", items = new[] { "餐费" }, locations = new[] { new { page = 1 } }
+                                        category = "餐饮", items = new[] { "餐费" }, locations = new[] { new { page = 1, box = current >= 3 ? new double[] { 0, 0, .5, 1 } : null } }
                                     };
-                                    string answer = JsonSerializer.Serialize(new { invoices = new[] { invoice }, unresolvedPages = Array.Empty<int>() });
+                                    double[] otherBox = [.5, 0, 1, 1];
+                                    var other = new
+                                    {
+                                        invoiceNumber = PdfFixture.Number(998), invoice.invoiceDate, invoice.buyerTaxId,
+                                        totalAmount = "21.00", invoice.unresolvedFields, invoice.category, invoice.items,
+                                        locations = new[] { new { page = 1, box = (double[]?)otherBox } }
+                                    };
+                                    string answer = JsonSerializer.Serialize(new
+                                    {
+                                        invoices = current == 3 ? new[] { invoice, other } : new[] { invoice },
+                                        unresolvedPages = Array.Empty<int>(),
+                                        nonInvoiceRegions = current == 4 ? new[] { new { page = 1, box = otherBox } } : []
+                                    });
                                     byte[] wire = System.Text.Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new
                                     {
                                         choices = new[] { new { message = new { content = answer }, finish_reason = "stop" } }
@@ -365,6 +377,15 @@ public sealed class WpfWorkflowTests
                             await WaitFor(() => vm.Idle && vm.Rows.Any(r => r.Fields.TotalAmount == 51m));
                             Assert.Equal("51.00.png", Path.GetFileName(Assert.Single(vm.Rows).CurrentPath));
                             Assert.False(File.Exists(Path.Combine(inputFolder, "41.00.png")));
+                            Volatile.Write(ref revision, 3);
+                            Click(window, "云端复核原件");
+                            await WaitFor(() => vm.Idle && vm.Rows.Count(r => r.IsQualified) == 2);
+                            Assert.Equal(3, Directory.GetFiles(inputFolder, "*.png").Length);
+                            Volatile.Write(ref revision, 4);
+                            compact.Results.SelectedIndex = 0;
+                            Click(window, "云端复核原件");
+                            await WaitFor(() => vm.Idle && vm.Rows.Count == 1);
+                            Assert.Equal("51.00.png", Path.GetFileName(Assert.Single(Directory.GetFiles(inputFolder, "*.png"))));
                         }
                         finally
                         {
