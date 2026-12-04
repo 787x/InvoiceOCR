@@ -2,7 +2,7 @@ using ClosedXML.Excel;
 
 namespace Invoice.Core;
 
-public sealed class ExcelExport(Store store)
+public sealed class ExcelExport(Store store, Batch? batch = null)
 {
     public void Save(Job job, string destination, Action? beforePublish = null)
     {
@@ -13,11 +13,14 @@ public sealed class ExcelExport(Store store)
         destination = Path.GetFullPath(destination);
         string temporary = Path.Combine(Path.GetDirectoryName(destination)!, $".invoice-{Guid.NewGuid():N}.tmp");
         bool created = false;
-        var rows = store.Rows(job.Id);
-        Batch.RequireCurrentOcrRules(rows);
         try
         {
             if (File.Exists(destination) || Directory.Exists(destination)) throw new IOException("导出路径已被占用。");
+            batch?.CheckCurrent(job);
+            job = store.GetJob(job.Id);
+            var storedRows = store.Rows(job.Id);
+            Batch.RequireCurrentOcrRules(storedRows);
+            var rows = Batch.RowsForOutput(job, storedRows);
             store.SaveExport(new(job.Id, destination, DateTimeOffset.Now, "开始导出", ""));
             using (var book = new XLWorkbook())
             {
@@ -91,6 +94,7 @@ public sealed class ExcelExport(Store store)
                 book.SaveAs(stream, new SaveOptions { EvaluateFormulasBeforeSaving = true });
                 stream.Flush(flushToDisk: true);
             }
+            batch?.CheckCurrent(job, refreshCloud: false);
             beforePublish?.Invoke();
             store.Atomic(() =>
             {
@@ -99,7 +103,7 @@ public sealed class ExcelExport(Store store)
                     throw new IOException("任务设置或核对状态已变化，请完成核对后重新导出。");
                 var currentRows = store.Rows(job.Id);
                 Batch.RequireCurrentOcrRules(currentRows);
-                if (currentRows.Count != rows.Count || !currentRows.Zip(rows).All(pair =>
+                if (currentRows.Count != storedRows.Count || !currentRows.Zip(storedRows).All(pair =>
                     pair.First.RecoveryProtected == pair.Second.RecoveryProtected && Store.Pack(pair.First) == Store.Pack(pair.Second)))
                     throw new IOException("发票明细或分类已变化，请重新导出。");
                 var protectedPaths = store.PendingFilePaths();
@@ -107,7 +111,7 @@ public sealed class ExcelExport(Store store)
                     throw new IOException("汇总中有文件刚进入待恢复状态，请重新导出。");
                 File.Move(temporary, destination, overwrite: false);
                 created = false;
-                foreach (var row in rows) store.SaveRow(row with { Export = ExportState.Exported });
+                foreach (var row in storedRows) store.SaveRow(row with { Export = ExportState.Exported });
                 store.SaveExport(new(job.Id, destination, DateTimeOffset.Now, "已导出", ""));
             });
         }

@@ -22,7 +22,7 @@ public interface IInvoiceSplitter
         Stream output, CancellationToken token);
 }
 
-public sealed class Renaming(Store store, IInvoiceSplitter? splitter = null)
+public sealed class Renaming(Store store, IInvoiceSplitter? splitter = null, Batch? batch = null)
 {
     public void SetMultiInvoiceHandling(Job job, MultiInvoiceHandling handling)
     {
@@ -38,10 +38,17 @@ public sealed class Renaming(Store store, IInvoiceSplitter? splitter = null)
 
     public IReadOnlyList<RenamePlan> Plan(Job job, bool includePreviouslyRenamed = true)
     {
+        if (!store.GetJob(job.Id).Finished) return [];
+        batch?.CheckCurrent(job);
+        return PlanCurrent(job, includePreviouslyRenamed);
+    }
+
+    private IReadOnlyList<RenamePlan> PlanCurrent(Job job, bool includePreviouslyRenamed)
+    {
         job = store.GetJob(job.Id);
-        if (!job.Finished) return [];
-        var rows = store.Rows(job.Id);
-        Batch.RequireCurrentOcrRules(rows);
+        var storedRows = store.Rows(job.Id);
+        Batch.RequireCurrentOcrRules(storedRows);
+        var rows = Batch.RowsForOutput(job, storedRows);
         var result = new List<RenamePlan>();
         var protectedPaths = store.PendingFilePaths();
         var reserved = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -110,7 +117,8 @@ public sealed class Renaming(Store store, IInvoiceSplitter? splitter = null)
         bool includePreviouslyRenamed = true)
     {
         if (!store.GetJob(job.Id).Finished) throw new InvalidOperationException("请先处理完任务。");
-        var currentPlan = Plan(job, includePreviouslyRenamed).ToDictionary(p => (p.Id, p.Retirement));
+        batch?.CheckCurrent(job, refreshCloud: false);
+        var currentPlan = PlanCurrent(job, includePreviouslyRenamed).ToDictionary(p => (p.Id, p.Retirement));
         var protectedPaths = store.PendingFilePaths();
         foreach (var item in plan.Where(p => p.Derived && !p.ChangesPath && p.Generation is not null))
             if (currentPlan.TryGetValue((item.Id, false), out var current) && current == item &&
@@ -124,7 +132,7 @@ public sealed class Renaming(Store store, IInvoiceSplitter? splitter = null)
             cancellationToken.ThrowIfCancellationRequested();
             var row = store.GetRow(item.Id);
             if (row.JobId != job.Id || Store.IsProtectedPath(protectedPaths, row.CurrentPath)) continue;
-            if (!item.Retirement && !row.IsQualified) continue;
+            if (!item.Retirement && !currentPlan.ContainsKey((row.Id, false))) continue;
             if (!currentPlan.TryGetValue((item.Id, item.Retirement), out var current) || current != item)
             {
                 Failure(row, "文件、业务结果或目标路径已变化，请重新预览计划。");
@@ -249,7 +257,8 @@ public sealed class Renaming(Store store, IInvoiceSplitter? splitter = null)
     {
         var generated = store.DerivedFiles().OrderBy(file => file.Path, StringComparer.OrdinalIgnoreCase).ToArray();
         if (generated.Length == 0) return [];
-        var sources = rows.Where(r => r.ParentSourceId is null && r.HasCurrentSource).ToArray();
+        var unverified = rows.Where(r => r.UsesOldCloudRules).Select(r => r.SourceId).ToHashSet();
+        var sources = rows.Where(r => r.ParentSourceId is null && r.HasCurrentSource && !unverified.Contains(r.Id)).ToArray();
         if (sources.Length == 0) return [];
         var scope = rows.ToLookup(r => r.SourceId);
         var candidates = generated.Select(file =>

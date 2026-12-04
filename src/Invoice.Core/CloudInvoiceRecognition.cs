@@ -28,6 +28,9 @@ internal record CloudDocument(InvoiceReading[] Invoices, int PageCount, int[] Co
     }
 }
 
+internal record AssociationCandidate(string Reference, Fields Fields, InvoiceLocation[] Locations);
+internal record AssociationDecision(string ManualReference, string AutomaticReference, bool SameInvoice);
+
 public sealed class CloudInvoiceRecognition(CloudSettings settings, IOcrImageReader reader, CloudLlmClient? client = null)
 {
     private readonly CloudLlmClient api = client ?? new(settings.Concurrency);
@@ -220,6 +223,53 @@ public sealed class CloudInvoiceRecognition(CloudSettings settings, IOcrImageRea
                 Invoices = [.. best.Invoices, .. uncovered.Select(p => Problem([p], failure, Version))]
             };
         }
+    }
+
+    internal async Task<AssociationDecision[]> AssociatePageAsync(byte[] snapshot, bool pdf, int page, int? rotation,
+        AssociationCandidate[] manual, AssociationCandidate[] automatic, CancellationToken token)
+    {
+        var input = rotation is int degrees ? reader.WithRotation(degrees) : reader;
+        var decisions = new List<AssociationDecision>();
+        foreach (var model in Models)
+        {
+            if (api.ConfigurationError(model) is not null) continue;
+            try
+            {
+                var image = input.ReadPage(snapshot, pdf, model.ImageEdge, page - 1, token);
+                var answer = await api.RequestAsync(model, """
+                    核对这一页中的物理发票。manual 和 automatic 是需要比较的候选记录，字段可能有误，人工修正也仅供参考。
+                    只有原件能明确证明同一张或不同张独立发票时才报告关系。无法确认时省略该对候选，不猜测，不输出发票字段。
+                    返回 JSON，例如 {"associations":[{"manualReference":"m","automaticReference":"a","relationship":"same"}]}。
+                    relationship 只能为 same 或 distinct，引用必须逐字使用候选 reference。
+                    """ + "\n人工候选：" + Describe(manual) + "\n自动候选：" + Describe(automatic),
+                    [image], true, token).ConfigureAwait(false);
+                if (answer["associations"] is not JsonArray links) continue;
+                foreach (var item in links.OfType<JsonObject>())
+                {
+                    var left = Value(item["manualReference"]);
+                    var right = Value(item["automaticReference"]);
+                    var relation = Value(item["relationship"]);
+                    if (left is not null && right is not null && relation is "same" or "distinct" &&
+                        manual.Any(candidate => candidate.Reference == left) && automatic.Any(candidate => candidate.Reference == right))
+                        decisions.Add(new(left, right, relation == "same"));
+                }
+                if (manual.All(candidate => decisions.Any(d => d.ManualReference == candidate.Reference && d.SameInvoice) ||
+                    automatic.All(other => decisions.Any(d => d.ManualReference == candidate.Reference &&
+                        d.AutomaticReference == other.Reference && !d.SameInvoice)))) break;
+
+                string Describe(IEnumerable<AssociationCandidate> candidates) => Store.Pack(candidates.Select(candidate => new
+                {
+                    candidate.Reference, candidate.Fields,
+                    Locations = candidate.Locations.Where(location => location.Page == page)
+                        .Select(location => location.RotateTo(image.ExtraRotation))
+                }));
+            }
+            catch (Exception ex) when (ImageFailure(ex) || ex is JsonException or ArgumentException)
+            {
+                // Try the next configured model; an unavailable service proves no relationship.
+            }
+        }
+        return [.. decisions.Distinct()];
     }
 
     internal async Task<(CloudClassification? Category, string? Failure)> ClassifyAsync(byte[] snapshot, bool pdf,

@@ -66,6 +66,9 @@ public record Recognition(RecognitionState State, string Source, string Version,
     ConfirmedFields RetainedNativeConflicts = ConfirmedFields.None, bool RetainedDefiniteMultipleRisk = false,
     CategoryEvidence? ClassificationEvidence = null, int? OcrRotation = null, string? CloudDiagnostic = null, bool BuyerTaxIdUncertain = false, string? CloudRulesVersion = null)
 {
+    [JsonIgnore] internal bool IsLegacyCloud =>
+        (State is RecognitionState.Cloud or RecognitionState.CloudFailed or RecognitionState.NoInvoice) &&
+        CloudRulesVersion != CloudInvoiceRecognition.RulesVersion;
     [JsonIgnore] public bool IsTrusted => State is RecognitionState.Native or RecognitionState.Cloud ||
         (State == RecognitionState.LocalConsensus || State == RecognitionState.Review && BuyerTaxIdUncertain) &&
         Cardinality == Cardinality.Single && HasConfirmed(InvoiceRules.CoreFields);
@@ -110,7 +113,7 @@ public record InvoiceRow(long Id, long JobId, string OriginalPath, string Curren
     MoveState Move, ExportState Export, string FileMessage, long? DuplicateContentOf = null, DateTimeOffset? ReadAt = null,
     ClassificationResult? Classification = null, long? ParentSourceId = null, InvoiceLocation[]? Locations = null,
     int SourceInvoiceCount = 1, int SourcePageCount = 1, bool Superseded = false, CloudClassification? SuggestedClassification = null,
-    bool SourceIncomplete = false, bool CloudNeedsContext = false, bool CloudPageProblem = false, ConfirmedFields CloudUncertainFields = ConfirmedFields.None, bool ManualAssociationPending = false, bool CloudMatchPending = false)
+    bool SourceIncomplete = false, bool CloudNeedsContext = false, bool CloudPageProblem = false, ConfirmedFields CloudUncertainFields = ConfirmedFields.None, bool ManualAssociationPending = false, bool CloudMatchPending = false, string[]? ManualDistinctReferences = null)
 {
     [JsonIgnore] public long SourceId => ParentSourceId ?? Id;
     [JsonIgnore] public string SourcePages => Locations is { Length: > 0 }
@@ -153,7 +156,11 @@ public record InvoiceRow(long Id, long JobId, string OriginalPath, string Curren
     [JsonIgnore] public Fields Fields => Review?.Fields ?? Automatic?.Fields ?? new();
     [JsonIgnore] internal bool RecoveryProtected { get; init; }
     [JsonIgnore] public bool FileOperationPending => RecoveryProtected || Move == MoveState.Pending;
-    [JsonIgnore] public bool IsQualified => !FileOperationPending && Validation == ValidationState.Qualified && Hash is not null && !HasUnresolvedMultipleRisk;
+    [JsonIgnore] internal bool UsesOldCloudRules => Automatic?.IsLegacyCloud == true &&
+        (Review is null || Review.ContentHash is { } reviewedHash && reviewedHash != Hash);
+    [JsonIgnore] internal bool AssociationPending => ManualAssociationPending || CloudMatchPending;
+    [JsonIgnore] public bool IsQualified => !FileOperationPending && !UsesOldCloudRules && !AssociationPending &&
+        Validation == ValidationState.Qualified && Hash is not null && !HasUnresolvedMultipleRisk;
     [JsonIgnore] public bool IsAtRenamedPath => !StringComparer.OrdinalIgnoreCase.Equals(OriginalPath, CurrentPath);
     [JsonIgnore] public string NameAdvice => !IsAtRenamedPath ? "" : Validation switch
     {
@@ -203,7 +210,8 @@ public record InvoiceRow(long Id, long JobId, string OriginalPath, string Curren
     [JsonIgnore] public string Name => Path.GetFileName(OriginalPath);
     [JsonIgnore] public string Status => RecoveryProtected ? "文件操作待恢复" :
         Automatic?.IsDefiniteMultiple == true ? "多页或多票，待识别" :
-        HasUnresolvedMultipleRisk ? "疑似多票，待核实" : Validation switch
+        HasUnresolvedMultipleRisk ? "疑似多票，待核实" :
+        AssociationPending ? "发票关联待核对" : UsesOldCloudRules ? "旧版云端结果待更新" : Validation switch
     {
         ValidationState.Qualified => Review is not null ? "人工复核通过" :
             Automatic?.State switch { RecognitionState.Cloud => "云端识别通过", RecognitionState.LocalConsensus => "本地双模型一致",
@@ -400,7 +408,7 @@ public static class InvoiceRules
 
     private static IEnumerable<DuplicateObservation> DuplicateObservations(InvoiceRow row, int index)
     {
-        if (!row.HasCurrentSource || row.ManualAssociationPending || row.HasUnresolvedMultipleRisk) yield break;
+        if (!row.HasCurrentSource || row.AssociationPending || row.UsesOldCloudRules || row.HasUnresolvedMultipleRisk) yield break;
         if (row.HasConfirmed(ConfirmedFields.Identity) && Identity(row.Fields) is { } identity)
         {
             var evidence = row.Review is not null
@@ -450,8 +458,10 @@ public static class InvoiceRules
             return row with { Validation = ValidationState.Pending, Message = automatic!.IsDefiniteMultiple
                 ? "文件含多页或多张发票，仍需确认每张票的字段和来源。"
                 : "识别引擎报告可能含多张发票，请核对整个原件的单票条件。" };
-        if (row.ManualAssociationPending)
-            return row with { Validation = ValidationState.Pending, Message = "人工复核记录与当前页面上的发票尚未明确关联。" };
+        if (row.AssociationPending)
+            return row with { Validation = ValidationState.Pending, Message = "当前页面上的发票记录尚未明确关联。" };
+        if (row.UsesOldCloudRules)
+            return row with { Validation = ValidationState.Pending, Message = "旧版云端结果尚未按当前规则重新核对。" };
         if (row.Review is null && automatic?.HasUsableCore != true || row.Hash is null)
             return row with { Validation = ValidationState.Pending, Message = automatic is null ? "尚未处理。" : string.Join(" ", automatic.Reasons) };
         if (FieldProblem(fields) is { } reason)

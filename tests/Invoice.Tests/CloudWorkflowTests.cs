@@ -1237,6 +1237,204 @@ public sealed class CloudWorkflowTests
         }
     }
 
+
+    [Theory]
+    [InlineData("same")]
+    [InlineData("distinct")]
+    public void PendingManualAssociationSurvivesFieldSaveAndReviewUsesOnlyItsPage(string relationship)
+    {
+        using var folder = new TestFolder();
+        string path = folder.Write("两页.pdf", PdfFixture.Invoice(pages: 2));
+        using var store = new Store(folder.Database);
+        var pdf = new Pdfium();
+        int associationCalls = 0;
+        bool resolve = false;
+        using var api = new Api(request =>
+        {
+            var content = request.Body["messages"]![0]!["content"]!.AsArray();
+            string prompt = content[0]!["text"]!.GetValue<string>();
+            if (!prompt.Contains("人工候选：", StringComparison.Ordinal))
+            {
+                Assert.Equal(new[] { 1, 2 }, RequestPages(request));
+                return Invoices([Entry(10, 1, box: [0, 0, .45, 1], amount: "668.90"),
+                    Entry(30, 2, amount: "100.00")]);
+            }
+            associationCalls++;
+            Assert.Equal(new[] { 1 }, RequestPages(request));
+            if (!resolve) return new(HttpStatusCode.ServiceUnavailable);
+            const string middle = "\n自动候选：";
+            int start = prompt.IndexOf("人工候选：", StringComparison.Ordinal) + "人工候选：".Length;
+            int end = prompt.IndexOf(middle, start, StringComparison.Ordinal);
+            using var manualCandidates = JsonDocument.Parse(prompt[start..end]);
+            using var autoCandidates = JsonDocument.Parse(prompt[(end + middle.Length)..]);
+            string? m = Assert.Single(manualCandidates.RootElement.EnumerateArray()).GetProperty("Reference").GetString();
+            string? a = Assert.Single(autoCandidates.RootElement.EnumerateArray()).GetProperty("Reference").GetString();
+            return Answer(new { associations = new[] { new { manualReference = m, automaticReference = a, relationship } } });
+        });
+        using var http = new HttpClient(api);
+        var cloud = Cloud(http, pdf);
+        var batch = new Batch(store, new NativeRecognizer(pdf), cloud: cloud);
+        var settings = new JobSettings("", false, false, "", ClassificationSettings.Legacy);
+        var job = batch.Run(store.AddJob(folder.Files, settings), null, default).Job;
+        var first = Assert.Single(store.Rows(job.Id), r => r.SourcePages == "1");
+        var pending = store.AddRow(job.Id, path) with
+        {
+            Hash = first.Hash, ParentSourceId = first.Id, Locations = [new(1, Rotation: 0)],
+            Automatic = first.Automatic! with { Fields = first.Fields with { InvoiceNumber = PdfFixture.Number(15) } },
+            Review = new(first.Fields with { InvoiceNumber = PdfFixture.Number(16) }, DateTimeOffset.Now, "既有人工复核", first.Hash),
+            ManualAssociationPending = true, Validation = ValidationState.Pending, SourceInvoiceCount = 2, SourcePageCount = 2
+        };
+        store.SaveRow(pending);
+        var offline = new Batch(store, new NativeRecognizer(pdf));
+        offline.CompleteReview(job, pending.Id, pending.Fields with { InvoiceNumber = PdfFixture.Number(17), TotalAmount = 660m },
+            "改字段", categoryChoice: "餐饮");
+        Assert.True(store.GetRow(pending.Id).ManualAssociationPending);
+        Assert.Equal(PdfFixture.Number(17), store.GetRow(pending.Id).Fields.InvoiceNumber);
+        CheckSheet(store, job, Path.Combine(folder.Root, "人工保存后.xlsx"), 768.90, 10, 30);
+        Assert.Equal(0, associationCalls);
+
+        var another = batch.Run(store.AddJob(folder.Files, settings), null, default).Job;
+        var independent = Assert.Single(store.Rows(another.Id), r => r.SourcePages == "1");
+        batch.CompleteReview(another, independent.Id, independent.Fields with { InvoiceNumber = PdfFixture.Number(50), TotalAmount = 650m }, "另一任务");
+        batch.CompleteReview(job, pending.Id, store.GetRow(pending.Id).Fields, "尝试关联");
+        Assert.Equal(1, associationCalls);
+        Assert.True(store.GetRow(pending.Id).ManualAssociationPending);
+        Assert.Equal("餐饮", store.GetRow(pending.Id).Category);
+        resolve = true;
+        batch.Run(job, null, default);
+        Assert.Equal(2, associationCalls);
+        var resolved = Assert.Single(store.Rows(job.Id), r => r.Fields.InvoiceNumber == PdfFixture.Number(17));
+        Assert.True(resolved.IsQualified);
+        Assert.Equal("餐饮", resolved.Category);
+        if (relationship == "same")
+        {
+            Assert.Equal(PdfFixture.Number(10), resolved.Automatic!.Fields.InvoiceNumber);
+            CheckSheet(store, job, Path.Combine(folder.Root, "已合并.xlsx"), 760.00, 17, 30);
+        }
+        else
+        {
+            Assert.Equal(PdfFixture.Number(15), resolved.Automatic!.Fields.InvoiceNumber);
+            CheckSheet(store, job, Path.Combine(folder.Root, "分别统计.xlsx"), 1428.90, 10, 30, 17);
+        }
+        batch.Run(job, null, default);
+        batch.Run(another, null, default);
+        Assert.Equal(2, associationCalls);
+        Assert.Equal(3, api.Requests.Count);
+        Assert.Equal(PdfFixture.Number(50), store.GetRow(independent.Id).Fields.InvoiceNumber);
+        var cached = store.CachedCloud(first.Hash!, $"{cloud.Version}//normal")!;
+        Assert.Equal(new[] { PdfFixture.Number(10), PdfFixture.Number(30) }, cached.Invoices.Select(r => r.Result.Fields.InvoiceNumber));
+    }
+
+    [Theory]
+    [InlineData("live")]
+    [InlineData("cache")]
+    [InlineData("offline")]
+    [InlineData("local")]
+    [InlineData("error")]
+    public void HistoricalExportRefreshesOnlyTheLegacySourceOrListsItAsAnException(string mode)
+    {
+        using var folder = new TestFolder();
+        using var store = new Store(folder.Database);
+        var pdf = new Pdfium();
+        var parser = new NativeRecognizer(pdf);
+        var settings = new JobSettings("", false, false, "", ClassificationSettings.Legacy,
+            mode == "local" ? RecognitionMode.LocalOnly : RecognitionMode.Smart);
+        var (job, source, old) = AddLegacyJob(folder, store, settings);
+        byte[] native = PdfFixture.Invoice(33);
+        var unchanged = store.AddRow(job.Id, folder.Write("原生.pdf", native));
+        store.SaveRow(unchanged with { Hash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(native)),
+            Automatic = parser.Recognize(native, default), Validation = ValidationState.Qualified });
+        var engine = new Local(RecognitionState.LocalConsensus);
+        byte[] localImage = Raster(false);
+        var local = store.AddRow(job.Id, folder.Write("本地.png", localImage));
+        var localResult = engine.Recognize(localImage, false, null, "local-test/image-1", default) with
+            { OcrRulesVersion = LocalInvoiceOcr.RulesVersion };
+        store.SaveRow(local with { Hash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(localImage)),
+            Automatic = localResult, Validation = ValidationState.Qualified });
+        byte[] reviewedImage = Raster(false).Concat(new byte[] { 42 }).ToArray();
+        var manual = store.AddRow(job.Id, folder.Write("人工.png", reviewedImage));
+        var oldManual = CurrentCloud(44, 90m) with { CloudRulesVersion = "cloud-invoice-2" };
+        var manualHash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(reviewedImage));
+        store.SaveRow(manual with { Hash = manualHash, Automatic = oldManual, Validation = ValidationState.Qualified,
+            Review = new(oldManual.Fields with { InvoiceNumber = PdfFixture.Number(45), TotalAmount = 50m },
+                DateTimeOffset.Now, "旧任务的有效人工决定", manualHash) });
+        using var api = new Api(_ => mode == "error" ? new(HttpStatusCode.ServiceUnavailable) :
+            Invoices([Entry(20, 1, box: [0, 0, .4, 1], amount: "668.90")]));
+        using var http = new HttpClient(api);
+        var cloud = mode == "offline" ? null : Cloud(http, pdf);
+        if (mode == "cache")
+            store.SaveCloud(source.Hash!, $"{cloud!.Version}//normal", new([new(CurrentCloud(20, 668.90m), [new(1, [0, 0, .4, 1], Rotation: 0)])],
+                1, [1], []));
+        var batch = new Batch(store, parser, engine, cloud);
+        string output = Path.Combine(folder.Root, "直接导出.xlsx");
+        new ExcelExport(store, batch).Save(job, output);
+        bool refreshed = mode is "live" or "cache";
+        using var book = new XLWorkbook(output);
+        var table = book.Worksheet("合格发票").Table("QualifiedInvoices");
+        Assert.Equal((refreshed ? new[] { 3, 20, 33, 45 } : [3, 33, 45]).Select(PdfFixture.Number),
+            table.DataRange.RowsUsed().Select(line => line.Cell(1).GetString()).Order(StringComparer.Ordinal));
+        Assert.Equal(refreshed ? 809.80 : 140.90, table.TotalsRow().Cell(3).GetDouble(), 2);
+        Assert.Equal((mode is "live" or "error") ? 1 : 0, api.Requests.Count);
+        Assert.Equal(unchanged.Id, Assert.Single(store.Rows(job.Id), r => r.Automatic?.State == RecognitionState.Native).Id);
+        Assert.Equal(refreshed, store.GetRow(old.Id).Superseded);
+        Assert.Equal(1, engine.Calls);
+        Assert.Equal(50m, store.GetRow(manual.Id).Fields.TotalAmount);
+        if (!refreshed)
+        {
+            Assert.Equal(100m, store.GetRow(old.Id).Fields.TotalAmount);
+            Assert.Contains(book.Worksheet("识别异常").Column(6).CellsUsed(),
+                cell => cell.GetString() == "旧版云端结果待更新");
+        }
+    }
+
+    [Fact]
+    public void HistoricalRenamePlansAgainstRefreshedAmountsAndOfflinePlansExcludeLegacy()
+    {
+        using var folder = new TestFolder();
+        using var store = new Store(folder.Database);
+        var pdf = new Pdfium();
+        var (job, source, old) = AddLegacyJob(folder, store, new("", false, false, "", ClassificationSettings.Legacy));
+        var splitter = new InvoiceSplitter(pdf);
+        Assert.Empty(new Renaming(store, splitter).Plan(job));
+        using var api = new Api(_ => Invoices([Entry(20, 1, amount: "668.90")]));
+        using var http = new HttpClient(api);
+        var rename = new Renaming(store, splitter, new Batch(store, new NativeRecognizer(pdf), cloud: Cloud(http, pdf)));
+        var operation = Assert.Single(rename.Plan(job));
+        Assert.False(operation.Derived);
+        Assert.Equal("668.90.png", Path.GetFileName(operation.Target));
+        rename.Execute(job, [operation]);
+        Assert.True(File.Exists(operation.Target));
+        Assert.False(File.Exists(source.CurrentPath));
+        Assert.True(store.GetRow(old.Id).Superseded);
+        Assert.Single(api.Requests);
+    }
+
+    private static (Job Job, InvoiceRow Source, InvoiceRow Old) AddLegacyJob(TestFolder folder, Store store, JobSettings settings)
+    {
+        byte[] image = AsymmetricInvoices();
+        string path = folder.Write("旧任务.png", image);
+        string hash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(image));
+        var job = store.AddJob(folder.Files, settings) with { Finished = true };
+        var first = store.AddRow(job.Id, path) with
+        {
+            Hash = hash, Automatic = CurrentCloud(10, 668.90m) with { CloudRulesVersion = "cloud-invoice-2" },
+            Locations = [new(1, [0, 0, .4, 1])], SourceInvoiceCount = 2, Validation = ValidationState.Qualified
+        };
+        var old = store.AddRow(job.Id, path) with
+        {
+            Hash = hash, ParentSourceId = first.Id, Automatic = CurrentCloud(11, 100m) with { CloudRulesVersion = "cloud-invoice-2" },
+            Locations = [new(1, [.6, 0, 1, 1])], SourceInvoiceCount = 2, Validation = ValidationState.Qualified
+        };
+        store.SaveRow(first);
+        store.SaveRow(old);
+        store.SaveJob(job);
+        return (job, first, old);
+    }
+
+    private static Recognition CurrentCloud(int number, decimal amount) => new(RecognitionState.Cloud, "测试云端", "model",
+        Cardinality.Single, new(PdfFixture.Number(number), new DateOnly(2026, 12, 1), amount, PdfFixture.Buyer),
+        [], [], DuplicateEvidence.AllFields, CloudRulesVersion: CloudInvoiceRecognition.RulesVersion);
+
     private static int[] RequestPages(Input request) => request.Body["messages"]![0]!["content"]!.AsArray()
         .Where(part => part?["type"]?.GetValue<string>() == "text").Skip(1)
         .Select(part => int.Parse(part!["text"]!.GetValue<string>().Split(' ')[^1])).ToArray();

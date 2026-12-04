@@ -212,7 +212,7 @@ public sealed class Batch(Store store, IInvoiceRecognizer recognizer, ILocalInvo
         bool forceCloud, bool conflict, Action<string> report, CancellationToken token, IReadOnlySet<int>? selectedPages = null,
         IReadOnlyList<InvoiceRow>? selectedInvoices = null,
         Action<Action>? defer = null, Dictionary<(string Hash, string Key), Task<CloudDocument>>? inFlight = null,
-        CloudDocument? failedCloud = null, string? conflictEvidence = null)
+        CloudDocument? failedCloud = null, string? conflictEvidence = null, bool preserveLegacyOnFailure = false)
     {
         try
         {
@@ -257,8 +257,9 @@ public sealed class Batch(Store store, IInvoiceRecognizer recognizer, ILocalInvo
             bool pendingCloudTax = cachedCloud?.Invoices.Any(r => InvoiceRules.NeedsBuyerTaxId(r.Result, job)) == true;
             var sourceRows = same ? new[] { row }.Concat(store.SourceChildren(job.Id, row.Id))
                 .Where(r => !r.Superseded && r.Hash == hash).ToArray() : [];
-            bool refreshLegacyCloud = sourceRows.Any(r => r.Automatic is { } auto && IsLegacyCloud(auto));
-            var priorReadings = sourceRows.Where(r => r.Review is null && r.Automatic is { } auto && !IsLegacyCloud(auto) &&
+            bool refreshLegacyCloud = sourceRows.Any(r => r.Automatic?.IsLegacyCloud == true);
+            bool taskAssociation = sourceRows.Any(r => r.Review is not null && r.AssociationPending);
+            var priorReadings = sourceRows.Where(r => r.Review is null && r.Automatic is { } auto && !auto.IsLegacyCloud &&
                 (auto.State is RecognitionState.Cloud or RecognitionState.CloudFailed || auto.HasUsableCore))
                 .Select(r => Observation(r, rotationOverride)).ToArray();
             var result = native;
@@ -267,7 +268,8 @@ public sealed class Batch(Store store, IInvoiceRecognizer recognizer, ILocalInvo
                 ? row.Automatic : null;
             if (previousConflict is not null && !force && !pdf && row.CanReplayImageConflict)
                 result = RetainConflictEvidence(previousConflict, forced);
-            else if (!forceCloud && !conflict && cachedCloud is null && (force || !canCloud || job.Settings.RecognitionMode != RecognitionMode.CloudFirst) &&
+            else if (!forceCloud && !conflict && cachedCloud is null && !(preserveLegacyOnFailure && refreshLegacyCloud) &&
+                (force || !canCloud || job.Settings.RecognitionMode != RecognitionMode.CloudFirst) &&
                 ocr is not null && (native.Cardinality != Cardinality.Multiple || ocr.SupportsPageSequences) &&
                 native.State != RecognitionState.Error &&
                 (forced || !native.IsTrusted || InvoiceRules.NeedsBuyerTaxId(native, job)))
@@ -327,7 +329,7 @@ public sealed class Batch(Store store, IInvoiceRecognizer recognizer, ILocalInvo
                 ? !Reliable(result) || InvoiceRules.NeedsBuyerTaxId(result, job) || same && row.SourceInvoiceCount > 1
                 : incomplete || InConflict(readings) || readings.Any(r => InvoiceRules.NeedsBuyerTaxId(r.Result, job)) ||
                     pdf && pageCount > 1 || readings.Any(r => r.Locations.Length > 1);
-            if (canCloud && (forceCloud || conflict || refreshLegacyCloud ||
+            if (canCloud && (forceCloud || conflict || refreshLegacyCloud || taskAssociation ||
                 rotationOverride is not null && sourceRows.Any(r => r.Automatic?.State == RecognitionState.Cloud) || cachedCloud is not null && (cachedCloud.Complete || !Reliable(native) || pendingCloudTax ||
                 same && (row.SourceInvoiceCount > 1 || row.Automatic?.State == RecognitionState.Cloud)) ||
                 row.Review?.ContentHash != hash && needsCloud))
@@ -399,8 +401,9 @@ public sealed class Batch(Store store, IInvoiceRecognizer recognizer, ILocalInvo
                         "复核相关页面上的全部票据。若明确否定旧记录或归为附件，请标明实际范围。已有记录：" +
                         Store.Pack(history.Invoices.Where(r => scopes is null || r.Locations.Any(l => scopes.Contains(l.Page)))
                             .Select(r => new { reference = CloudInvoiceRecognition.ReviewReference(r), r.Result.Fields, r.Locations, r.Result.Reasons })) +
-                        (selectedInvoices is { Count: > 0 } ? Store.Pack(selectedInvoices.Select(r => new { r.Fields.InvoiceNumber, r.Locations })) : "");
-                    var hint = conflict && row.Automatic is { } disputed && !IsLegacyCloud(disputed) ? disputed : result;
+                        (selectedInvoices is { Count: > 0 } ? Store.Pack(selectedInvoices.Select(r =>
+                            new { InvoiceNumber = r.Automatic?.Fields.InvoiceNumber, r.Locations })) : "");
+                    var hint = conflict && row.Automatic is { } disputed && !disputed.IsLegacyCloud ? disputed : result;
                     var received = await cloudForJob!.ReadAsync(bytes, pdf, hint, job.Categories,
                         rotation, token, scopes, selection, requestBuyerTax).ConfigureAwait(false);
                     bool reviseTrusted = forceCloud || conflict || scopes is not null || rotationOverride is not null ||
@@ -426,6 +429,9 @@ public sealed class Batch(Store store, IInvoiceRecognizer recognizer, ILocalInvo
                 }
                 pageCount = Math.Max(pageCount, cloudResult.PageCount);
                 var cloudReadings = cloudResult.Invoices;
+                if (preserveLegacyOnFailure && refreshLegacyCloud && !cloudResult.Complete &&
+                    !cloudReadings.Any(r => r.Result.HasUsableCore))
+                    return;
                 if (!cloudResult.Complete && !cloudReadings.Any(r => r.Result.IsTrusted) && !conflict && !forceCloud &&
                     ocr is not null && job.Settings.RecognitionMode == RecognitionMode.CloudFirst && !Reliable(result))
                 {
@@ -464,7 +470,7 @@ public sealed class Batch(Store store, IInvoiceRecognizer recognizer, ILocalInvo
                 }
                 readings ??= [new(result with { OcrRotation = rotation }, [])];
                 SaveReadings(job, row, hash, readings, pageCount, incomplete, bytes, pdf, report, token, saveCache,
-                    coveredPages, rotationOverride);
+                    coveredPages, rotationOverride, canCloud ? cloudForJob : null, rotation);
             }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { SaveReadFailure(ex); }
@@ -484,10 +490,6 @@ public sealed class Batch(Store store, IInvoiceRecognizer recognizer, ILocalInvo
     private static bool InConflict(InvoiceReading[] readings) => readings.Select(r => InvoiceRules.Identity(r.Result.Fields))
         .OfType<string>().GroupBy(x => x, StringComparer.Ordinal).Any(g => g.Skip(1).Any());
 
-    private static bool IsLegacyCloud(Recognition recognition) =>
-        recognition.State is RecognitionState.Cloud or RecognitionState.CloudFailed or RecognitionState.NoInvoice &&
-        recognition.CloudRulesVersion != CloudInvoiceRecognition.RulesVersion;
-
     private static InvoiceReading Observation(InvoiceRow row, int? rotationOverride = null)
     {
         var automatic = row.Automatic ?? new(RecognitionState.NeedsOcr, "", "", Cardinality.Unknown, new(), [], []);
@@ -502,19 +504,21 @@ public sealed class Batch(Store store, IInvoiceRecognizer recognizer, ILocalInvo
             var known = location with { Rotation = location.Rotation ?? fallback };
             return rotationOverride is int angle ? known.RotateTo(angle) : known;
         }).ToArray();
-        return new(automatic, tagged, IsLegacyCloud(automatic) || rotationOverride is not null ? null : row.SuggestedClassification,
+        return new(automatic, tagged, automatic.IsLegacyCloud || rotationOverride is not null ? null : row.SuggestedClassification,
             row.CloudNeedsContext, row.CloudPageProblem, row.CloudUncertainFields, MatchPending: row.CloudMatchPending);
     }
 
     private void SaveReadings(Job job, InvoiceRow source, string hash, InvoiceReading[] readings, int pageCount, bool incomplete,
         byte[] bytes, bool pdf, Action<string> report, CancellationToken token, Action? saveCache = null,
-        IReadOnlyCollection<int>? coveredPages = null, int? rotationOverride = null)
+        IReadOnlyCollection<int>? coveredPages = null, int? rotationOverride = null,
+        CloudInvoiceRecognition? associationModel = null, int? rotation = null)
     {
         var previous = new[] { source }.Concat(store.SourceChildren(job.Id, source.Id)).ToArray();
         var candidates = previous.Select(r => Observation(r, rotationOverride)).ToArray();
         var used = Enumerable.Range(0, previous.Length)
             .Where(i => previous[i].Hash != hash || previous[i].Superseded).ToHashSet();
         var incomingScope = readings;
+        readings = [.. readings];
         var matches = Enumerable.Repeat(-1, readings.Length).ToList();
         if (coveredPages is null && !incomplete)
             coveredPages = readings.Where(r => r.Result.HasUsableCore && !r.PageProblem).SelectMany(r => r.Locations)
@@ -526,20 +530,89 @@ public sealed class Batch(Store store, IInvoiceRecognizer recognizer, ILocalInvo
             oldScope.Any(candidate => CloudInvoiceRecognition.SamePhysicalInvoice(candidate, readings[i], oldScope, incomingScope, fullPages))))
         {
             var reading = readings[i];
+            var unavailable = used;
+            if (!reading.PageProblem && previous.Any(r => r.ManualDistinctReferences is { Length: > 0 }))
+            {
+                string reference = CloudInvoiceRecognition.ReviewReference(reading);
+                unavailable = used.Concat(Enumerable.Range(0, previous.Length)
+                    .Where(j => previous[j].ManualDistinctReferences?.Contains(reference) == true)).ToHashSet();
+            }
             int index = reading.PageProblem ? Array.FindIndex(candidates, candidate => candidate.PageProblem &&
                 candidate.Locations.Select(l => l.Page).SequenceEqual(reading.Locations.Select(l => l.Page))) :
-                CloudInvoiceRecognition.FindPrevious(candidates, reading, used, reviseTrusted: true,
+                CloudInvoiceRecognition.FindPrevious(candidates, reading, unavailable, reviseTrusted: true,
                     soleIncoming: incomingScope.Count(other => !other.PageProblem && CloudInvoiceRecognition.SharesPage(other, reading)) == 1,
                     physicalPeers: oldScope, observedPeers: incomingScope, coveredPages: fullPages);
             if (index < 0 && !reading.PageProblem)
             {
                 var aliases = Enumerable.Range(0, previous.Length)
-                    .Where(j => !used.Contains(j) && MatchesManualIdentity(j, reading)).ToArray();
+                    .Where(j => !unavailable.Contains(j) && MatchesManualIdentity(j, reading)).ToArray();
                 if (aliases.Length == 1) index = aliases[0];
             }
             if (index < 0 || used.Contains(index)) continue;
             used.Add(index);
             matches[i] = index;
+        }
+        var manualIndexes = Enumerable.Range(0, previous.Length).Where(i => !used.Contains(i) &&
+            previous[i].Review is { } manual && (manual.ContentHash ?? previous[i].Hash) == hash).ToArray();
+        var distinctByManual = manualIndexes.ToDictionary(i => i, i =>
+            (previous[i].ManualDistinctReferences ?? []).ToHashSet(StringComparer.Ordinal));
+        var competing = manualIndexes.SelectMany(manualIndex => Enumerable.Range(0, incomingScope.Length)
+            .Where(i => incomingScope[i].Result.HasUsableCore && !incomingScope[i].PageProblem &&
+                CloudInvoiceRecognition.SharesPage(candidates[manualIndex], incomingScope[i]) &&
+                !CloudInvoiceRecognition.DisjointOnSharedPage(candidates[manualIndex], incomingScope[i]))
+            .Select(automaticIndex => (Manual: manualIndex, Automatic: automaticIndex))).ToArray();
+        if (associationModel is not null)
+        {
+            var pendingPairs = competing.Where(pair =>
+                !distinctByManual[pair.Manual].Contains(CloudInvoiceRecognition.ReviewReference(incomingScope[pair.Automatic]))).ToArray();
+            if (pendingPairs.Length > 0)
+            {
+                report("云端核对人工记录关联中");
+                var decisions = new List<(int Manual, int Automatic, bool SameInvoice)>();
+                var pages = pendingPairs.SelectMany(pair => candidates[pair.Manual].Locations.Select(l => l.Page)
+                    .Intersect(incomingScope[pair.Automatic].Locations.Select(l => l.Page))).Distinct().Order();
+                foreach (int page in pages)
+                {
+                    var pairs = pendingPairs.Where(pair => candidates[pair.Manual].Locations.Any(l => l.Page == page) &&
+                        incomingScope[pair.Automatic].Locations.Any(l => l.Page == page)).ToArray();
+                    var manuals = pairs.Select(pair => pair.Manual).Distinct().ToDictionary(i => $"m{i}", i => i);
+                    var automatic = pairs.Select(pair => pair.Automatic).Distinct().ToDictionary(i => $"a{i}", i => i);
+                    var answers = associationModel.AssociatePageAsync(bytes, pdf, page, rotation,
+                        manuals.Select(entry => new AssociationCandidate(entry.Key, previous[entry.Value].Fields,
+                            candidates[entry.Value].Locations)).ToArray(),
+                        automatic.Select(entry => new AssociationCandidate(entry.Key, incomingScope[entry.Value].Result.Fields,
+                            incomingScope[entry.Value].Locations)).ToArray(), token).GetAwaiter().GetResult();
+                    foreach (var answer in answers)
+                    {
+                        var pair = (Manual: manuals[answer.ManualReference], Automatic: automatic[answer.AutomaticReference]);
+                        if (pairs.Contains(pair)) decisions.Add((pair.Manual, pair.Automatic, answer.SameInvoice));
+                    }
+                }
+                if (HashFile(source.CurrentPath, token) != hash)
+                {
+                    MarkSourceStale(source, "云端复核期间文件内容已变化，请重新读取。");
+                    return;
+                }
+                var confirmedLinks = decisions.Distinct().GroupBy(d => (d.Manual, d.Automatic))
+                    .Where(group => group.Count() == 1).Select(group => group.Single()).ToArray();
+                foreach (var link in confirmedLinks.Where(d => !d.SameInvoice))
+                    distinctByManual[link.Manual].Add(CloudInvoiceRecognition.ReviewReference(incomingScope[link.Automatic]));
+                var same = confirmedLinks.Where(d => d.SameInvoice).ToArray();
+                foreach (var link in same.Where(d => same.Count(other => other.Manual == d.Manual ||
+                    other.Automatic == d.Automatic) == 1))
+                {
+                    int oldMatch = matches[link.Automatic];
+                    if (oldMatch >= 0 && previous[oldMatch].Review is not null) continue;
+                    if (oldMatch >= 0) used.Remove(oldMatch);
+                    used.Add(link.Manual);
+                    matches[link.Automatic] = link.Manual;
+                    // This reference is only a projection for this job, separate from the shared document.
+                    readings[link.Automatic] = incomingScope[link.Automatic] with
+                    {
+                        PreviousReference = CloudInvoiceRecognition.ReviewReference(candidates[link.Manual])
+                    };
+                }
+            }
         }
         // Apply task-local manual decisions only after matching the automatic results one-to-one.
         // An unassociated decision stays available without counting a second copy on an ambiguous page.
@@ -549,10 +622,11 @@ public sealed class Batch(Store store, IInvoiceRecognizer recognizer, ILocalInvo
             var old = previous[i];
             if (used.Contains(i) || old.Review is null || (old.Review.ContentHash ?? old.Hash) != hash) continue;
             var retained = candidates[i];
-            if (incomingScope.Any(r => !r.PageProblem && r.Result.HasUsableCore &&
-                CloudInvoiceRecognition.SharesPage(retained, r) && !CloudInvoiceRecognition.DisjointOnSharedPage(retained, r)))
+            if (competing.Any(pair => pair.Manual == i &&
+                    !distinctByManual[i].Contains(CloudInvoiceRecognition.ReviewReference(incomingScope[pair.Automatic]))) ||
+                old.AssociationPending && !incomingScope.Any(r => r.Result.HasUsableCore || r.Result.State == RecognitionState.NoInvoice))
                 unassociated.Add(i);
-            if (ReferenceEquals(readings, incomingScope) && readings is
+            if (incomingScope.Length == 1 && readings.Length == 1 && ReferenceEquals(incomingScope[0], readings[0]) && readings is
                 [{ Result.State: RecognitionState.NoInvoice } or { Result.HasUsableCore: false, Locations.Length: 0 }])
             {
                 readings = [];
@@ -572,7 +646,8 @@ public sealed class Batch(Store store, IInvoiceRecognizer recognizer, ILocalInvo
                     ? InvoiceRules.Identity(manual.Fields) : InvoiceRules.Identity(reading.Result.Fields);
         }).OfType<string>().Distinct().Count();
 
-        bool MatchesManualIdentity(int index, InvoiceReading reading) => previous[index].Review is { } manual &&
+        bool MatchesManualIdentity(int index, InvoiceReading reading) => !previous[index].AssociationPending &&
+            previous[index].Review is { } manual &&
             (manual.ContentHash ?? previous[index].Hash) == hash && InvoiceRules.Identity(manual.Fields) is { } identity &&
             identity == InvoiceRules.Identity(reading.Result.Fields) &&
             !CloudInvoiceRecognition.DisjointOnSharedPage(candidates[index], reading) &&
@@ -612,7 +687,11 @@ public sealed class Batch(Store store, IInvoiceRecognizer recognizer, ILocalInvo
                 SuggestedClassification = reading.Category, SourceInvoiceCount = count, SourcePageCount = pageCount,
                 Superseded = false, SourceIncomplete = incomplete || unassociated.Count > 0,
                 CloudNeedsContext = reading.NeedsContext, CloudPageProblem = reading.PageProblem, CloudUncertainFields = reading.Uncertain,
-                ManualAssociationPending = review is not null && unassociated.Contains(matched), CloudMatchPending = reading.MatchPending
+                ManualAssociationPending = review is not null && unassociated.Contains(matched),
+                CloudMatchPending = reading.MatchPending &&
+                    (!distinctByManual.TryGetValue(matched, out var distinctEvidence) || distinctEvidence.Count == 0),
+                ManualDistinctReferences = review is not null && distinctByManual.TryGetValue(matched, out var distinct)
+                    ? [.. distinct.Order(StringComparer.Ordinal)] : null
             };
             prepared.Add(classification.DuringScan(job, recognized, keep && same ? old!.Automatic : null, bytes, pdf,
                 () => report("自动分类中"), token));
@@ -760,7 +839,7 @@ public sealed class Batch(Store store, IInvoiceRecognizer recognizer, ILocalInvo
                 row.Automatic?.HasModelMultipleRisk == true ? row.Automatic.Version : null);
             store.SaveReview(id, correction);
             store.InvalidateExport(job.Id);
-            var reviewed = store.GetRow(id) with { Review = correction, ManualAssociationPending = false };
+            var reviewed = store.GetRow(id) with { Review = correction };
             store.SaveRow(categoryChoice is null
                 ? ClassificationWorkflow.RevalidateStored(reviewed, store.GetJob(job.Id).Categories)
                 : reviewed);
@@ -768,19 +847,51 @@ public sealed class Batch(Store store, IInvoiceRecognizer recognizer, ILocalInvo
                 classification.SetManual(job, id, categoryChoice, row.Hash);
             Validate(job);
         });
+        if (row.AssociationPending && cloud?.Available == true && job.Settings.RecognitionMode != RecognitionMode.LocalOnly)
+            RefreshCloudSources(job, new HashSet<long> { row.SourceId });
     }
 
-    public void CheckCurrent(Job job)
+    private void RefreshOutputSources(Job job)
+    {
+        var outdated = store.Rows(job.Id).Where(r => r.UsesOldCloudRules).ToArray();
+        if (outdated.Length == 0) return;
+        if (cloud?.Available == true && job.Settings.RecognitionMode != RecognitionMode.LocalOnly)
+            RefreshCloudSources(job, outdated.Select(r => r.SourceId).ToHashSet());
+        else
+            Validate(job);
+    }
+
+    private void RefreshCloudSources(Job job, IReadOnlySet<long> sourceIds)
+    {
+        cloud!.BeginOperation();
+        var sources = store.Rows(job.Id).Where(row => sourceIds.Contains(row.Id) && row.HasCurrentSource).ToArray();
+        foreach (var source in sources)
+        {
+            if (FileProblem(source) is not null) continue;
+            Process(job, source, false, null, cloud, false, false, _ => { }, CancellationToken.None,
+                preserveLegacyOnFailure: true);
+        }
+        store.Atomic(() =>
+        {
+            store.InvalidateExport(job.Id);
+            Validate(job);
+            if (job.Finished) new Renaming(store).RefreshDerivedState(job, store.Rows(job.Id));
+        });
+    }
+
+    public void CheckCurrent(Job job, bool refreshCloud = true)
     {
         job = store.GetJob(job.Id);
         if (!job.Finished)
             throw new InvalidOperationException("请先处理完任务，再导出或执行重命名。");
         if (Normalize.OptionalTargetTaxIds(job.Settings.BuyerTaxId) != job.Settings.BuyerTaxId)
             throw new InvalidOperationException(Normalize.TargetTaxIdHint);
+        if (refreshCloud) RefreshOutputSources(job);
+        else if (store.Rows(job.Id).Any(r => r.UsesOldCloudRules)) Validate(job);
         var all = store.Rows(job.Id);
         var changed = new List<(InvoiceRow Row, string Error)>();
         var checkedFiles = new Dictionary<(string Path, string? Hash), string?>();
-        foreach (var row in all.Where(r => !r.RecoveryProtected && r.Hash is not null && r.Validation != ValidationState.Stale &&
+        foreach (var row in all.Where(r => !r.UsesOldCloudRules && !r.RecoveryProtected && r.Hash is not null && r.Validation != ValidationState.Stale &&
             r.Move != MoveState.Pending))
         {
             bool pdf = Path.GetExtension(row.CurrentPath).Equals(".pdf", StringComparison.OrdinalIgnoreCase);
@@ -816,6 +927,9 @@ public sealed class Batch(Store store, IInvoiceRecognizer recognizer, ILocalInvo
         });
         throw new InvalidOperationException($"{changed.Count} 个文件的内容、可用性或解析版本已变化，请先恢复任务重新读取。");
     }
+
+    internal static IReadOnlyList<InvoiceRow> RowsForOutput(Job job, IReadOnlyList<InvoiceRow> rows) =>
+        rows.Any(r => r.UsesOldCloudRules || r.AssociationPending) ? InvoiceRules.Validate(rows, job.Settings.BuyerTaxId) : rows;
 
     internal static void RequireCurrentOcrRules(IReadOnlyList<InvoiceRow> rows)
     {

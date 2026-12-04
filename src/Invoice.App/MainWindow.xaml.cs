@@ -236,7 +236,7 @@ public partial class MainWindow : Window
                 if (forceOcrRow is null && result.Job.Finished && active.Settings.AutoRename && !cancellation.IsCancellationRequested)
                 {
                     progress.Report(new(0, 0, "正在执行设定的自动重命名…"));
-                    batch.CheckCurrent(result.Job);
+                    batch.CheckCurrent(result.Job, refreshCloud: false);
                     try
                     {
                         var initialPlan = renaming.Plan(result.Job);
@@ -415,12 +415,14 @@ public partial class MainWindow : Window
         {
             await WithStore(store =>
             {
-                new Batch(store, new NativeRecognizer(pdf)).CompleteReview(job, rowId, dialog.Reviewed!, dialog.Note,
+                new Batch(store, new NativeRecognizer(pdf), cloud: OpenCloud()).CompleteReview(job, rowId, dialog.Reviewed!, dialog.Note,
                     confirmedWholeDocument: dialog.ConfirmedWholeDocument, categoryChoice: dialog.CategoryChoice);
                 return true;
             });
             await Reload(job.Id);
-            view.Status("复核已保存。若已导出，请重新导出。重命名计划需重新预览。");
+            bool associationPending = view.Rows.Any(row => row.Id == rowId && (row.ManualAssociationPending || row.CloudMatchPending));
+            view.Status(associationPending ? "人工字段已保存，发票关联仍待核对。" :
+                "复核已保存。若已导出，请重新导出。重命名计划需重新预览。");
             saved = true;
         });
         return saved;
@@ -500,9 +502,8 @@ public partial class MainWindow : Window
             await WithStore(store =>
             {
                 using var ocr = OpenOcr();
-                var batch = new Batch(store, new NativeRecognizer(pdf), ocr);
-                batch.CheckCurrent(job);
-                new ExcelExport(store).Save(job, dialog.FileName, () => batch.CheckCurrent(job));
+                var batch = new Batch(store, new NativeRecognizer(pdf), ocr, OpenCloud());
+                new ExcelExport(store, batch).Save(job, dialog.FileName);
                 return true;
             });
             await Reload(job.Id);
@@ -518,9 +519,10 @@ public partial class MainWindow : Window
             var plan = await WithStore(store =>
             {
                 using var ocr = OpenOcr();
-                new Batch(store, new NativeRecognizer(pdf), ocr).CheckCurrent(job);
-                return new Renaming(store).Plan(job);
+                var batch = new Batch(store, new NativeRecognizer(pdf), ocr, OpenCloud());
+                return new Renaming(store, new InvoiceSplitter(pdf), batch).Plan(job);
             });
+            await Reload(job.Id);
             if (plan.Count == 0) { Notice("当前任务没有符合文件操作条件的发票。"); return; }
             var dialog = new PlanDialog(plan) { Owner = this };
             if (dialog.ShowDialog() != true) { view.Status("已关闭重命名计划。"); return; }
@@ -528,8 +530,8 @@ public partial class MainWindow : Window
             await WithStore(store =>
             {
                 using var ocr = OpenOcr();
-                new Batch(store, new NativeRecognizer(pdf), ocr).CheckCurrent(job);
-                new Renaming(store, new InvoiceSplitter(pdf)).Execute(job, plan);
+                var batch = new Batch(store, new NativeRecognizer(pdf), ocr);
+                new Renaming(store, new InvoiceSplitter(pdf), batch).Execute(job, plan);
                 return true;
             });
             await Reload(job.Id);

@@ -94,6 +94,8 @@ public sealed class WorkspaceView : INotifyPropertyChanged
             $"失败／失效 {Label("读取或解析失败") + Count(ValidationState.Stale)}   " +
             $"已重命名 {rows.Count(r => r.Move == MoveState.Renamed && r.NameAdvice.Length == 0)}   " +
             $"文件名需处理 {rows.Count(r => r.NameAdvice.Length > 0)}   文件操作异常 {rows.Count(r => r.FileOperationPending || r.Move == MoveState.Failed)}";
+        int outdated = Label("旧版云端结果待更新");
+        if (outdated > 0) Summary += $"   旧版云端待更新 {outdated}";
         if (job.RecoveryDeferredPaths is { Length: > 0 } skipped)
             Summary += $"\n曾跳过 {skipped.Length} 个待恢复路径。悬停查看路径，也可在 Excel 处理日志中查询。";
         Refresh();

@@ -67,8 +67,11 @@ dotnet publish src/Invoice.App -c Release -r win-x64 --self-contained true -p:Re
 
 发布时保留 licenses 目录。PDFium 使用 bblanchon.PDFium.Win32 157.0.8100 的无 V8 原生 DLL。发布版通过应用基目录下的明确路径加载 PDFium。发布目录附有 PDFium 及编译所用第三方组件、PhotoSauce 与 libwebp、ClosedXML、Open XML SDK、SQLite 相关库和 .NET 运行组件的许可证或通知。依赖版本及传递依赖锁定在 packages.lock.json。 [PDFium 157.0.8100 上游构建](https://github.com/bblanchon/pdfium-binaries/releases/tag/chromium%2F8100)
 
+历史任务直接导出或按金额整理时，会优先复用当前规则的云端缓存，必要时只核对旧版结果所在的文件。云端不可用时，未经更新的旧自动结果留在识别异常中，已合格票据及有效人工决定继续参与整理。保存人工字段后，仍有歧义的关联会在云端可用时按相关页面单独核对。
+
 ## 验证记录
 
+- 2026-12-04 使用真实 MiMo Flash 核对一张合成发票的人工与自动候选。通用缓存已完整，仅发起一次关联请求；保留人工票号并复用自动识别结果，Excel 合计 68.90 元。
 - 2026-12-04 使用真实 MiMo Flash 复核合成侧向双帧 TIFF。顺时针旋转 90° 后一次请求纠正第一帧的预置错误票号和金额，两条原记录 ID 均保持，Excel 回读 137.80 元。90°、180°、270° 分类输入及派生文件的像素验收使用模拟 API。
 - 2026-12-04 使用真实 MiMo Flash 复核合成双帧 TIFF。预置两条历史识别记录，其中第二帧实际为空白；云端一次请求明确排除空白帧，最终保留一条合格明细，Excel 回读 68.90 元。
 - 2026-12-04 修复后复测真实 MiMo。Flash 在模拟本地争议后，从合成双帧 TIFF 识别出两张餐饮发票，生成两份独立文件，Excel 回读 137.80 元，重扫仍计两张且未再次调用 API。Pro 复测成功读取一张使用混合数字票号的合成图片，金额 68.90 元。早一轮 Pro 对前导零密集的样本返回了未通过字段校验的结果，该票未计入合格金额。
