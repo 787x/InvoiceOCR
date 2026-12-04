@@ -24,6 +24,8 @@ public interface IOcrImageReader
 {
     OcrPage Read(byte[] snapshot, bool pdf, int maxEdge, CancellationToken token);
     int PageCount(byte[] snapshot, bool pdf, CancellationToken token) => ReadPage(snapshot, pdf, 1, 0, token).PageCount;
+    OcrPage ReadRegion(byte[] snapshot, bool pdf, int maxEdge, InvoiceLocation location, CancellationToken token) =>
+        ReadPage(snapshot, pdf, maxEdge, location.Page - 1, token);
     IOcrImageReader WithRotation(int degrees) => throw new NotSupportedException("此图像读取器无法调整旋转。");
     OcrPage ReadPage(byte[] snapshot, bool pdf, int maxEdge, int index, CancellationToken token) =>
         index == 0 ? Read(snapshot, pdf, maxEdge, token) : throw new MultipleOcrPagesException();
@@ -424,13 +426,15 @@ public static partial class OcrFields
         var common = new Fields(identityFields?.InvoiceNumber,
             Match<DateOnly?>("开票日期", ConfirmedFields.Date, a.InvoiceDate, b.InvoiceDate, n?.InvoiceDate),
             Match<decimal?>("价税合计", ConfirmedFields.Amount, a.TotalAmount, b.TotalAmount, n?.TotalAmount),
-            Match("购买方税号", ConfirmedFields.BuyerTaxId, a.BuyerTaxId, b.BuyerTaxId, n?.BuyerTaxId),
+            a.BuyerTaxId is null && b.BuyerTaxId is null && n?.BuyerTaxId is null
+                ? null : Match("购买方税号", ConfirmedFields.BuyerTaxId, a.BuyerTaxId, b.BuyerTaxId, n?.BuyerTaxId),
             a.Type == b.Type ? a.Type : n?.Type, identityFields?.Code,
             Normalize.Compact(a.BuyerName) == Normalize.Compact(b.BuyerName) ? a.BuyerName : null,
             Auxiliary("销售方税号", a.SellerTaxId, b.SellerTaxId),
             Auxiliary<decimal?>("不含税金额", a.NetAmount, b.NetAmount, n?.NetAmount),
             Auxiliary<decimal?>("税额", a.TaxAmount, b.TaxAmount, n?.TaxAmount),
-            a.UpperTotal ?? b.UpperTotal);
+            a.UpperTotal ?? b.UpperTotal, BuyerTaxIdAbsent: a.BuyerTaxId is null && b.BuyerTaxId is null &&
+                (n?.BuyerTaxIdAbsent == true || a.BuyerTaxIdAbsent && b.BuyerTaxIdAbsent));
         if (common.BuyerTaxId is not null && !common.BuyerTaxId.Any(char.IsAsciiDigit))
             reasons.Add("购买方税号没有数字，无法确认实际税号。");
         if (common.BuyerTaxId is not null && common.BuyerTaxId == common.SellerTaxId)
@@ -458,7 +462,12 @@ public static partial class OcrFields
                     ? "此引擎在大写栏重复返回了小写金额。大写核对使用 PP-OCRv6 读取的中文金额。" : i).ToArray()
             };
         bool failed = xiaomi.Failed || paddle.Failed;
-        bool agreed = !failed && !multiple && reasons.Count == 0 && matches == All;
+        bool taxOnly = reasons.Count > 0 && reasons.All(reason =>
+            reason.StartsWith("购买方税号", StringComparison.Ordinal) || reason.StartsWith("购销方税号", StringComparison.Ordinal));
+        bool coreAgreed = !failed && !multiple && matches.HasFlag(InvoiceRules.CoreFields);
+        bool agreed = coreAgreed && reasons.Count == 0;
+        if (coreAgreed && taxOnly)
+            common = common with { BuyerTaxId = null, BuyerTaxIdAbsent = false };
         var confirmed = multiple ? ConfirmedFields.None : sharedIdentity ? matches : matches & restoredNative & ~ConfirmedFields.Identity;
         if (!agreed && reasons.Any(reason => reason.Contains("金额") || reason.Contains("价税合计") ||
             reason.Contains(nameof(Fields.UpperTotal)) || reason.Contains(nameof(Fields.NetAmount)) ||
@@ -466,12 +475,13 @@ public static partial class OcrFields
             confirmed &= ~ConfirmedFields.Amount;
         if (common.BuyerTaxId == common.SellerTaxId || common.BuyerTaxId?.Any(char.IsAsciiDigit) != true)
             confirmed &= ~ConfirmedFields.BuyerTaxId;
+        if (agreed && common.BuyerTaxIdAbsent) confirmed |= ConfirmedFields.BuyerTaxId;
         return new(failed ? RecognitionState.OcrFailed : agreed ? RecognitionState.LocalConsensus : RecognitionState.LocalDisputed,
             "双本地 OCR", version, multiple ? Cardinality.Multiple :
             bothSingle || native?.Cardinality == Cardinality.Single ? Cardinality.Single : Cardinality.Unknown,
             common, native?.Evidence ?? [], [.. reasons], confirmed,
             new(new(page.Page, page.Width, page.Height, page.SourceWidth, page.SourceHeight, page.Orientation, page.ExtraRotation, page.PdfBounds, page.PdfRotation), xiaomi, paddle,
-                differences, native), ModelMultipleRisk: modelMultiple && !nativeMultiple);
+                differences, native), ModelMultipleRisk: modelMultiple && !nativeMultiple, BuyerTaxIdUncertain: coreAgreed && taxOnly);
 
         T? Match<T>(string label, ConfirmedFields field, T? left, T? right, T? original)
         {

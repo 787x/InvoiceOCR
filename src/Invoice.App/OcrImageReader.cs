@@ -1,4 +1,5 @@
 using System.IO;
+using System.Windows;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using Invoice.Core;
@@ -16,6 +17,29 @@ internal sealed class OcrImageReader(IPdfPageRenderer pdf, int rotate) : IOcrIma
         if (isPdf) return pdf.PageCount(snapshot, token);
         if (Animated(snapshot)) throw new MultipleOcrPagesException();
         return ImageFileInfo.Load(snapshot).Frames.Count;
+    }
+
+    public OcrPage ReadRegion(byte[] snapshot, bool isPdf, int maxEdge, InvoiceLocation location, CancellationToken token)
+    {
+        var page = ReadPage(snapshot, isPdf, maxEdge, location.Page - 1, token);
+        if (!location.HasRegion) return page;
+        var image = ReadRegionBitmap(page, location);
+        using var output = new CancellableBuffer(token);
+        var encoder = new PngBitmapEncoder();
+        encoder.Frames.Add(BitmapFrame.Create(image));
+        encoder.Save(output);
+        return page with { Png = output.ToArray(), Width = image.PixelWidth, Height = image.PixelHeight };
+    }
+
+    internal static BitmapSource ReadRegionBitmap(OcrPage page, InvoiceLocation location)
+    {
+        using var png = new MemoryStream(page.Png, writable: false);
+        BitmapSource image = BitmapFrame.Create(png, BitmapCreateOptions.None, BitmapCacheOption.OnLoad);
+        if (!location.HasRegion) return image;
+        var box = location.Box!;
+        int left = (int)Math.Floor(box[0] * image.PixelWidth), top = (int)Math.Floor(box[1] * image.PixelHeight);
+        int right = (int)Math.Ceiling(box[2] * image.PixelWidth), bottom = (int)Math.Ceiling(box[3] * image.PixelHeight);
+        return new CroppedBitmap(image, new Int32Rect(left, top, right - left, bottom - top));
     }
 
     public OcrPage Read(byte[] snapshot, bool isPdf, int maxEdge, CancellationToken token)

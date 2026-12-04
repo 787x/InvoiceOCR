@@ -181,7 +181,7 @@ internal sealed class ReviewDialog : FormDialog
         {
             if (!singlePageLoaded)
             {
-                Error("请等待原件加载。多页文件须先拆分再复核。");
+                Error("请等待原件加载，并核对发票对应的来源页。");
                 return;
             }
             string Input(string key) => edits[key].Text;
@@ -193,7 +193,7 @@ internal sealed class ReviewDialog : FormDialog
             var seller = Normalize.TaxId(Input("SellerTaxId"));
             var net = Normalize.Amount(Input("NetAmount"));
             var tax = Normalize.Amount(Input("TaxAmount"));
-            if (number is null || date is null || amount is null || buyer is null ||
+            if (number is null || date is null || amount is null || !string.IsNullOrWhiteSpace(Input("BuyerTaxId")) && buyer is null ||
                 (code.Length != 0 || number.Length == 8) && (code.Length is not (10 or 12) || !code.All(char.IsAsciiDigit)))
                 Error("请检查发票号码、日期、金额、税号及发票代码。");
             else if (!string.IsNullOrWhiteSpace(Input("NetAmount")) && net is null ||
@@ -204,7 +204,7 @@ internal sealed class ReviewDialog : FormDialog
             {
                 Reviewed = originalFields with
                 {
-                    InvoiceNumber = number, InvoiceDate = date, TotalAmount = amount, BuyerTaxId = buyer,
+                    InvoiceNumber = number, InvoiceDate = date, TotalAmount = amount, BuyerTaxId = buyer, BuyerTaxIdAbsent = buyer is null,
                     Type = BlankToNull(Input("Type")), Code = BlankToNull(code), BuyerName = BlankToNull(Input("BuyerName")),
                     SellerTaxId = seller, NetAmount = net, TaxAmount = tax,
                     UpperTotal = BlankToNull(Normalize.Compact(Input("UpperTotal")))
@@ -262,11 +262,12 @@ internal sealed class ReviewDialog : FormDialog
             {
                 int page = row.Locations is { Length: > 0 } locations ? locations.Min(location => location.Page) - 1 : 0;
                 var source = await Task.Run(() => new PreviewReader(pdf).Read(row.CurrentPath, page, token,
-                    maxEdge: 2400, reviewRotation: row.Automatic?.Local?.Image?.ExtraRotation ?? 0), token);
+                    maxEdge: 2400, reviewRotation: row.Automatic?.OcrRotation ?? row.Automatic?.Local?.Image?.ExtraRotation ?? 0), token);
                 if (token.IsCancellationRequested) return;
                 document.Source = source.Image;
-                singlePageLoaded = source.Count == 1;
-                previewStatus.Text = singlePageLoaded ? "" : "文件含多页，请先拆分再复核。";
+                singlePageLoaded = source.Count == 1 || row.Locations is { Length: > 0 } &&
+                    (!row.CloudPageProblem || row.Locations.Select(location => location.Page).Distinct().Count() == 1);
+                previewStatus.Text = source.Count > 1 ? $"当前来源页 {page + 1} / {source.Count}。完整原件可在结果详情中查看。" : "";
                 ResizeDocument();
             }
             catch (OperationCanceledException) when (token.IsCancellationRequested) { }

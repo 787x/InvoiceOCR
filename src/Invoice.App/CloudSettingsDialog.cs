@@ -38,6 +38,8 @@ internal sealed class CloudSettingsDialog : FormDialog
         var effort = Field("思考强度（留空使用供应商默认）", saved.ReasoningEffort, parent: advanced);
         var temperature = Field("Temperature（选填）", Format(saved.Temperature), parent: advanced);
         var topP = Field("Top P（选填）", Format(saved.TopP), parent: advanced);
+        temperature.ToolTip = "MiMo 和 DeepSeek 启用思考时会使用服务端的采样设置。";
+        topP.ToolTip = "MiMo 在思考时使用服务端默认值。DeepSeek Flash 仅在思考时使用此参数，DeepSeek V4 Pro 仅在非思考时使用。";
         var output = Field("输出 token 数（选填）", Format(saved.OutputTokens), parent: advanced);
         var tokenName = Field("输出长度参数名（选填）", saved.TokenParameter, parent: advanced);
         var jsonMode = new ComboBox { ItemsSource = new[] { "按供应商协议", "JSON 模式", "普通文本" }, SelectedIndex = saved.JsonMode is null ? 0 : saved.JsonMode.Value ? 1 : 2 };

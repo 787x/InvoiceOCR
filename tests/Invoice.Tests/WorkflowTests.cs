@@ -533,7 +533,8 @@ public class WorkflowTests
         Assert.Equal(rows[2].Id, Assert.Single(rows, row => row.IsQualified).Id);
         Assert.False(rows[3].HasConfirmed(ConfirmedFields.Identity));
         Assert.Equal(ValidationState.Pending, rows[3].Validation);
-        Assert.Equal(ValidationState.Pending, rows[4].Validation);
+        Assert.Equal(ValidationState.TaxMismatch, rows[4].Validation);
+        Assert.True(rows[4].Fields.BuyerTaxIdAbsent);
         Assert.True(rows[4].HasConfirmed(ConfirmedFields.Identity));
 
         string output = Path.Combine(temp.Root, "冲突.xlsx");

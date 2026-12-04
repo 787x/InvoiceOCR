@@ -265,7 +265,113 @@ public sealed class WpfWorkflowTests
                     await modelSettings;
                     if (Environment.GetEnvironmentVariable("INVOICE_DESK_OCR_GUI_TEST") == "1")
                         await PauseActualOcr();
+
+                    await VerifyCloudAutoRename();
                     completed.SetResult();
+
+                    async Task VerifyCloudAutoRename()
+                    {
+                        using var api = new System.Net.HttpListener();
+                        int port;
+                        using (var probe = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0))
+                        {
+                            probe.Start();
+                            port = ((System.Net.IPEndPoint)probe.LocalEndpoint).Port;
+                        }
+                        string endpoint = $"http://127.0.0.1:{port}/";
+                        api.Prefixes.Add(endpoint);
+                        api.Start();
+                        int revision = 0;
+                        var service = Task.Run(async () =>
+                        {
+                            try
+                            {
+                                while (api.IsListening)
+                                {
+                                    var context = await api.GetContextAsync();
+                                    using var body = new StreamReader(context.Request.InputStream);
+                                    await body.ReadToEndAsync();
+                                    int current = Volatile.Read(ref revision);
+                                    var invoice = new
+                                    {
+                                        invoiceNumber = PdfFixture.Number(999), invoiceDate = "2026-12-01", buyerTaxId = PdfFixture.Buyer,
+                                        totalAmount = current == 2 ? "51.00" : "41.00",
+                                        unresolvedFields = current == 0 ? new[] { "totalAmount" } : [],
+                                        category = "餐饮", items = new[] { "餐费" }, locations = new[] { new { page = 1 } }
+                                    };
+                                    string answer = JsonSerializer.Serialize(new { invoices = new[] { invoice }, unresolvedPages = Array.Empty<int>() });
+                                    byte[] wire = System.Text.Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new
+                                    {
+                                        choices = new[] { new { message = new { content = answer }, finish_reason = "stop" } }
+                                    }));
+                                    context.Response.ContentType = "application/json";
+                                    context.Response.ContentLength64 = wire.Length;
+                                    await context.Response.OutputStream.WriteAsync(wire);
+                                    context.Response.Close();
+                                }
+                            }
+                            catch (Exception ex) when (!api.IsListening && ex is System.Net.HttpListenerException or ObjectDisposedException) { }
+                        });
+                        try
+                        {
+                            var cloudPrefs = InDialog(app, "软件设置", async settings =>
+                            {
+                                Children<CheckBox>(settings).Single(box => Equals(box.Content, "新任务处理完成后自动重命名合格文件")).IsChecked = true;
+                                var setup = InDialog(app, "云端模型", dialog =>
+                                {
+                                    foreach (var input in Children<TextBox>(dialog))
+                                    {
+                                        string name = System.Windows.Automation.AutomationProperties.GetName(input);
+                                        if (name == "API 地址") input.Text = endpoint;
+                                        if (name == "模型名称") input.Text = "synthetic-vision";
+                                    }
+                                    Click(dialog, "保存模型");
+                                });
+                                Click(settings, "设置云端模型…");
+                                await setup;
+                                Click(settings, "保存设置");
+                            });
+                            Click(window, "设置");
+                            await cloudPrefs;
+                            await WaitFor(() => vm.Idle);
+                            string inputFolder = Directory.CreateDirectory(Path.Combine(temp.Root, "云端自动改名")).FullName;
+                            var image = BitmapSource.Create(2, 2, 96, 96, PixelFormats.Bgr32, null, new byte[16], 8);
+                            var png = new PngBitmapEncoder();
+                            png.Frames.Add(BitmapFrame.Create(image));
+                            using (var stream = File.Create(Path.Combine(inputFolder, "原件.png"))) png.Save(stream);
+                            SetText(window, "Folder", inputFolder);
+                            SetText(window, "TaxId", "");
+                            Click(window, "开始整理");
+                            await WaitFor(() => vm.Idle && vm.Finished);
+                            Assert.Equal(ValidationState.Pending, Assert.Single(vm.Rows).Validation);
+                            Volatile.Write(ref revision, 1);
+                            ((DataGrid)window.FindName("Results")).SelectedIndex = 0;
+                            Click(window, "重跑选中项云端");
+                            await WaitFor(() => vm.Idle && vm.Rows.Any(r => r.IsQualified));
+                            Assert.Equal("41.00.png", Path.GetFileName(Assert.Single(vm.Rows).CurrentPath));
+                            var switchUi = InDialog(app, "软件设置", dialog =>
+                            {
+                                Children<ComboBox>(dialog).Single(box =>
+                                    System.Windows.Automation.AutomationProperties.GetName(box) == "界面样式").SelectedIndex = 1;
+                                Click(dialog, "保存设置");
+                            });
+                            Click(window, "设置");
+                            await switchUi;
+                            await WaitFor(() => vm.Idle);
+                            Volatile.Write(ref revision, 2);
+                            var compact = Assert.IsType<ClassicWorkspace>(((ContentControl)window.FindName("ClassicHost")).Content);
+                            compact.Results.SelectedIndex = 0;
+                            Click(window, "云端复核原件");
+                            await WaitFor(() => vm.Idle && vm.Rows.Any(r => r.Fields.TotalAmount == 51m));
+                            Assert.Equal("51.00.png", Path.GetFileName(Assert.Single(vm.Rows).CurrentPath));
+                            Assert.False(File.Exists(Path.Combine(inputFolder, "41.00.png")));
+                        }
+                        finally
+                        {
+                            api.Stop();
+                            await service;
+                        }
+                    }
 
                     static ComboBox CategoryChoice(Window dialog) => Children<ComboBox>(dialog).Single(box =>
                         System.Windows.Automation.AutomationProperties.GetName(box) == "消费分类");

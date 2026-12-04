@@ -36,7 +36,7 @@ public sealed class CloudWorkflowTests
                 Assert.Equal("json_object", request.Body["response_format"]!["type"]!.GetValue<string>());
             }
             else Assert.Null(request.Body["thinking"]);
-            if (provider == CloudProvider.DeepSeek) Assert.Null(request.Body["temperature"]);
+            if (provider != CloudProvider.Compatible) Assert.Null(request.Body["temperature"]);
             else Assert.Equal(.2, request.Body["temperature"]!.GetValue<double>());
             if (provider != CloudProvider.MiMo) Assert.Equal("high", request.Body["reasoning_effort"]!.GetValue<string>());
             return stream ? Sse() : Answer(new { verified = true });
@@ -199,7 +199,8 @@ public sealed class CloudWorkflowTests
         {
             string prompt = req.Body["messages"]![0]!["content"]![0]!["text"]!.GetValue<string>();
             if (prompt.StartsWith("只分类")) return Answer(new { category = "办公用品", items = new[] { "桌面文具" } });
-            return prompt.Contains("100.00", StringComparison.Ordinal) ? Invoices([Entry(2, 1)]) : Invoices([Entry(1, 1)]);
+            return Invoices([Entry(prompt.Contains("100.00", StringComparison.Ordinal) ? 2 : 1, 1,
+                category: "办公用品", items: ["桌面文具"])]);
         });
         using var http = new HttpClient(api);
         using var store = new Store(folder.Database);
@@ -320,15 +321,350 @@ public sealed class CloudWorkflowTests
         Assert.Contains("dpapi:", json);
     }
 
-    private static CloudInvoiceRecognition Cloud(HttpClient http, Pdfium pdf, int concurrency = 2) => new(
-        new(new CloudModel(BaseUrl: "https://api.example", Model: "vision", Retries: 0, ImageEdge: 800), Concurrency: concurrency),
+
+    [Fact]
+    public void RetryKeepsOmittedUnconfirmedInvoiceAndExportsTheConfirmedOnes()
+    {
+        using var folder = new TestFolder();
+        folder.Write("三票.png", Raster(false));
+        int attempt = 0;
+        using var api = new Api(_ => Interlocked.Increment(ref attempt) == 1
+            ? Invoices([Entry(10, 1, box: [0, 0, .3, 1]), Entry(11, 1, box: [.3, 0, .6, 1], issue: "金额无法确认"),
+                Entry(12, 1, box: [.6, 0, 1, 1])])
+            : Invoices([Entry(10, 1, box: [0, 0, .3, 1]), Entry(12, 1, box: [.6, 0, 1, 1])]));
+        using var http = new HttpClient(api);
+        using var store = new Store(folder.Database);
+        var pdf = new Pdfium();
+        var batch = new Batch(store, new NativeRecognizer(pdf), cloud: Cloud(http, pdf, retries: 1));
+        var job = batch.Run(store.AddJob(folder.Files, new("", false, false, "", ClassificationSettings.Legacy)), null, default).Job;
+        var rows = store.Rows(job.Id);
+        Assert.Equal(2, attempt);
+        Assert.Equal(3, rows.Count);
+        var unresolved = Assert.Single(rows, r => r.Validation == ValidationState.Pending);
+        Assert.Equal(PdfFixture.Number(11), unresolved.Fields.InvoiceNumber);
+        Assert.Equal(RecognitionState.CloudFailed, unresolved.Automatic!.State);
+        Assert.All(rows, r => Assert.True(r.SourceIncomplete));
+        string output = Path.Combine(folder.Root, "partial.xlsx");
+        new ExcelExport(store).Save(job, output);
+        using var book = new XLWorkbook(output);
+        var table = book.Worksheet("合格发票").Table("QualifiedInvoices");
+        Assert.Equal(2, table.DataRange.RowCount());
+        Assert.Equal(XLDataType.Text, table.DataRange.Cell(1, 1).DataType);
+        Assert.Equal(137.80, table.TotalsRow().Cell(3).GetDouble(), 2);
+    }
+
+    [Fact]
+    public void PartialCacheRequiresExplicitPageResolution()
+    {
+        using var folder = new TestFolder();
+        folder.Write("含附件.pdf", PdfFixture.Invoice(pages: 2));
+        using var store = new Store(folder.Database);
+        var pdf = new Pdfium();
+        int phase = 0;
+        using var api = new Api(request =>
+        {
+            var pages = RequestPages(request);
+            if (pages.Contains(1)) return Invoices([Entry(9, 1)]);
+            return Answer(new { invoices = Array.Empty<object>(),
+                unresolvedPages = phase == 0 ? new[] { 2 } : [],
+                nonInvoicePages = phase == 2 ? new[] { 2 } : [] });
+        });
+        using var http = new HttpClient(api);
+        var batch = new Batch(store, new NativeRecognizer(pdf), cloud: Cloud(http, pdf, pagesPerRequest: 1));
+        var job = batch.Run(store.AddJob(folder.Files, new("", false, false, "", ClassificationSettings.Legacy)), null, default).Job;
+        Assert.Equal(2, api.Requests.Count);
+        Assert.Single(store.Rows(job.Id), r => r.IsQualified && r.SourceIncomplete);
+        phase = 1;
+        batch.Run(job, null, default);
+        Assert.Equal(3, api.Requests.Count);
+        Assert.Single(store.Rows(job.Id), r => r.CloudPageProblem && r.SourceIncomplete);
+        phase = 2;
+        batch.Run(job, null, default);
+        Assert.Equal(4, api.Requests.Count);
+        Assert.True(Assert.Single(store.Rows(job.Id)).IsQualified);
+        Assert.False(Assert.Single(store.Rows(job.Id)).SourceIncomplete);
+        batch.Run(job, null, default);
+        Assert.Equal(4, api.Requests.Count);
+    }
+
+    [Fact]
+    public void ContinuationSearchCanLinkADistantPageAcrossBatches()
+    {
+        using var folder = new TestFolder();
+        folder.Write("跨请求.pdf", PdfFixture.Invoice(pages: 6));
+        using var store = new Store(folder.Database);
+        var pdf = new Pdfium();
+        using var api = new Api(request =>
+        {
+            var pages = RequestPages(request);
+            bool linked = pages.Contains(1) && pages.Contains(6);
+            var invoices = pages.Contains(1)
+                ? new[] { Entry(40, 1, additionalPages: linked ? [6] : null) } : [];
+            return Answer(new { invoices,
+                unresolvedPages = pages.Contains(6) && !linked ? new[] { 6 } : [],
+                nonInvoicePages = pages.Where(page => page is not (1 or 6)).ToArray() });
+        });
+        using var http = new HttpClient(api);
+        var batch = new Batch(store, new NativeRecognizer(pdf), cloud: Cloud(http, pdf, pagesPerRequest: 2));
+        var job = batch.Run(store.AddJob(folder.Files, new("", false, false, "", ClassificationSettings.Legacy)), null, default).Job;
+        var row = Assert.Single(store.Rows(job.Id));
+        Assert.True(row.IsQualified);
+        Assert.Equal("1, 6", row.SourcePages);
+        Assert.False(row.SourceIncomplete);
+        Assert.Contains(api.Requests, r => RequestPages(r).SequenceEqual([1, 6]));
+    }
+
+    [Fact]
+    public void ScopedRetryCorrectsSiblingIdentityAndDerivativesAndUpdatesRecognitionCache()
+    {
+        using var folder = new TestFolder();
+        string source = folder.Write("两票.png", Raster(false));
+        using var store = new Store(folder.Database);
+        var pdf = new Pdfium();
+        int phase = 0;
+        using var api = new Api(_ => Invoices(phase == 0
+            ? [Entry(10, 1, box: [0, 0, .4, 1]), Entry(21, 1, box: [.4, 0, 1, 1])]
+            : [Entry(10, 1, box: [0, 0, .5, 1]), Entry(22, 1, box: [.5, 0, 1, 1], amount: "50.00")]));
+        using var http = new HttpClient(api);
+        var local = new Local(RecognitionState.OcrFailed);
+        var batch = new Batch(store, new NativeRecognizer(pdf), local, Cloud(http, pdf));
+        var job = batch.Run(store.AddJob(folder.Files, new("", false, true, "", ClassificationSettings.Legacy)), null, default).Job;
+        var original = store.Rows(job.Id);
+        var rename = new Renaming(store, new InvoiceSplitter(pdf));
+        var initial = rename.Plan(job);
+        rename.Execute(job, initial);
+        Assert.Equal(2, initial.Count);
+        Assert.All(initial, p => Assert.True(File.Exists(p.Target)));
+        phase = 1;
+        batch.RetryCloud(job, new HashSet<long> { original[0].Id }, null, default);
+        var rows = store.Rows(job.Id);
+        Assert.Equal(original.Select(r => r.Id), rows.Select(r => r.Id));
+        Assert.Equal(new[] { PdfFixture.Number(10), PdfFixture.Number(22) }, rows.Select(r => r.Fields.InvoiceNumber));
+        Assert.All(rows, r => Assert.True(r.IsQualified));
+        var updated = rename.Plan(job);
+        rename.Execute(job, updated);
+        Assert.All(initial, p => Assert.False(File.Exists(p.Target)));
+        Assert.All(updated, p => Assert.True(File.Exists(p.Target)));
+        Assert.Contains(updated, p => Path.GetFileName(p.Target) == "50.00.png");
+        batch.Run(job, null, default);
+        Assert.Equal(2, api.Requests.Count);
+        Assert.Equal(1, local.Calls);
+        Assert.Equal(2, store.Rows(job.Id).Count);
+        Assert.Equal(new[] { PdfFixture.Number(10), PdfFixture.Number(22) }, store.Rows(job.Id).Select(r => r.Fields.InvoiceNumber));
+        rename.Undo(job);
+        Assert.True(File.Exists(source));
+        Assert.All(updated, p => Assert.False(File.Exists(p.Target)));
+    }
+
+    [Fact]
+    public void CloudFirstClassifiesIndividualRegionsWithoutLocalCalls()
+    {
+        using var folder = new TestFolder();
+        folder.Write("餐饮和住宿.png", Raster(false));
+        using var store = new Store(folder.Database);
+        var pdf = new Pdfium();
+        using var api = new Api(request =>
+        {
+            var content = request.Body["messages"]![0]!["content"]!.AsArray();
+            string prompt = content[0]!["text"]!.GetValue<string>();
+            if (!prompt.StartsWith("只分类"))
+                return Invoices([Entry(10, 1, box: [0, 0, .4, 1]), Entry(11, 1, box: [.4, 0, 1, 1])]);
+            string url = content[2]!["image_url"]!["url"]!.GetValue<string>();
+            byte[] png = Convert.FromBase64String(url[(url.IndexOf(',') + 1)..]);
+            int width = System.Buffers.Binary.BinaryPrimitives.ReadInt32BigEndian(png.AsSpan(16, 4));
+            Assert.Contains(width, new[] { 16, 24 });
+            return width == 16 ? Answer(new { category = "餐饮", items = new[] { "餐费" } })
+                : Answer(new { category = "住宿", items = new[] { "住宿费" } });
+        });
+        using var http = new HttpClient(api);
+        var local = new CountingLocalClassification();
+        var batch = new Batch(store, new NativeRecognizer(pdf), local, Cloud(http, pdf));
+        var job = batch.Run(store.AddJob(folder.Files, new("", false, false, "", RecognitionMode: RecognitionMode.CloudFirst)), null, default).Job;
+        Assert.Equal(new[] { "餐饮", "住宿" }, store.Rows(job.Id).Select(r => r.Category));
+        Assert.Equal(0, local.Calls);
+        Assert.Equal(3, api.Requests.Count);
+        batch.Run(job, null, default);
+        Assert.Equal(3, api.Requests.Count);
+        Assert.Equal(0, local.Calls);
+    }
+
+    [Theory]
+    [InlineData(false, "待分类")]
+    [InlineData(true, "其他")]
+    public void MultipartClassificationRequiresWholeInvoiceEvidence(bool evidenceComplete, string expected)
+    {
+        using var folder = new TestFolder();
+        folder.Write("跨页消费.pdf", PdfFixture.Invoice(pages: 2));
+        using var store = new Store(folder.Database);
+        var pdf = new Pdfium();
+        using var api = new Api(request =>
+        {
+            var content = request.Body["messages"]![0]!["content"]!.AsArray();
+            string prompt = content[0]!["text"]!.GetValue<string>();
+            if (prompt.StartsWith("根据属于同一张"))
+            {
+                Assert.Contains("住宿费", prompt.Replace("\\u4F4F\\u5BBF\\u8D39", "住宿费"));
+                return Answer(new { category = "其他" });
+            }
+            int page = Assert.Single(RequestPages(request));
+            if (!prompt.StartsWith("只分类")) return Invoices([Entry(10, page)]);
+            return page == 1 ? Answer(new { category = "餐饮", items = new[] { "餐费" }, itemsComplete = true })
+                : Answer(new { category = (string?)null, items = new[] { "住宿费" }, itemsComplete = evidenceComplete });
+        });
+        using var http = new HttpClient(api);
+        var batch = new Batch(store, new NativeRecognizer(pdf), cloud: Cloud(http, pdf, pagesPerRequest: 1));
+        var job = batch.Run(store.AddJob(folder.Files, new("", false, false, "")), null, default).Job;
+        var row = Assert.Single(store.Rows(job.Id));
+        Assert.True(row.IsQualified);
+        Assert.Equal(expected, row.Category);
+        Assert.Equal(evidenceComplete ? 5 : 4, api.Requests.Count);
+    }
+
+    [Fact]
+    public void OptionalBuyerTaxWorksForNativeLocalAndCloudAndOnlyUnknownTaxIsRetried()
+    {
+        using var folder = new TestFolder();
+        folder.Write("01-空.pdf", PdfFixture.Invoice(10, buyer: ""));
+        folder.Write("02-未知.png", Raster(false));
+        using var store = new Store(folder.Database);
+        var pdf = new Pdfium();
+        bool after = false;
+        using var api = new Api(_ => Invoices([Entry(11, 1, buyer: after ? PdfFixture.Buyer : null)]));
+        using var http = new HttpClient(api);
+        var batch = new Batch(store, new NativeRecognizer(pdf), cloud: Cloud(http, pdf));
+        var job = batch.Run(store.AddJob(folder.Files, new("", false, false, "", ClassificationSettings.Legacy)), null, default).Job;
+        var rows = store.Rows(job.Id);
+        Assert.Equal(2, rows.Count);
+        Assert.All(rows, row => Assert.True(row.IsQualified));
+        Assert.True(rows[0].Fields.BuyerTaxIdAbsent);
+        Assert.Null(rows[1].Fields.BuyerTaxId);
+        Assert.Single(api.Requests);
+        after = true;
+        batch.Revalidate(job, PdfFixture.Seller + ", " + PdfFixture.Buyer);
+        rows = store.Rows(job.Id);
+        Assert.Equal(ValidationState.TaxMismatch, rows[0].Validation);
+        Assert.True(rows[1].IsQualified);
+        Assert.Equal(2, api.Requests.Count);
+        batch.Run(job, null, default);
+        Assert.Equal(2, api.Requests.Count);
+
+        var fields = new Fields(PdfFixture.Number(23), new DateOnly(2026, 12, 1), 10m, Type: "电子发票(普通发票)");
+        var engine = new OcrReading("test", "CPU", fields, Cardinality.Single, "", [], [], []);
+        var local = OcrFields.Compare("test", new OcrPage([], 1, 1, 1, 1, 1), null, engine, engine);
+        Assert.Equal(RecognitionState.LocalConsensus, local.State);
+        Assert.True(local.IsTrusted);
+        Assert.Null(local.Fields.BuyerTaxId);
+    }
+
+
+    [Fact]
+    public void RepeatedMalformedNumberKeepsOnePendingObservationAndCanBeCorrected()
+    {
+        using var folder = new TestFolder();
+        folder.Write("票号.png", Raster(false));
+        using var store = new Store(folder.Database);
+        var pdf = new Pdfium();
+        int attempt = 0;
+        using var api = new Api(_ => Invoices([Entry(10, 1, rawNumber: Interlocked.Increment(ref attempt) < 3
+            ? new string('0', 19 + attempt) + "10" : null)]));
+        using var http = new HttpClient(api);
+        var batch = new Batch(store, new NativeRecognizer(pdf), cloud: Cloud(http, pdf, retries: 1));
+        var job = batch.Run(store.AddJob(folder.Files, new("", false, false, "", ClassificationSettings.Legacy)), null, default).Job;
+        Assert.Equal(2, attempt);
+        var pending = Assert.Single(store.Rows(job.Id));
+        Assert.False(pending.IsQualified);
+        Assert.Contains("票号", pending.Message);
+        batch.Run(job, null, default);
+        Assert.Equal(3, attempt);
+        var resolved = Assert.Single(store.Rows(job.Id));
+        Assert.Equal(pending.Id, resolved.Id);
+        Assert.Equal(PdfFixture.Number(10), resolved.Fields.InvoiceNumber);
+        Assert.True(resolved.IsQualified);
+    }
+
+    [Fact]
+    public void BackupModelContinuesAfterTemporaryFailure()
+    {
+        using var folder = new TestFolder();
+        folder.Write("票据.png", Raster(false));
+        using var store = new Store(folder.Database);
+        var pdf = new Pdfium();
+        using var api = new Api(request => request.Body["model"]!.GetValue<string>() == "primary"
+            ? new(HttpStatusCode.ServiceUnavailable) : Invoices([Entry(10, 1)]));
+        using var http = new HttpClient(api);
+        var primary = new CloudModel(BaseUrl: "https://api.example", Model: "primary", Retries: 0, ImageEdge: 800);
+        var cloud = new CloudInvoiceRecognition(new(primary, primary with { Model = "backup" }),
+            new OcrImageReader(pdf, 0), new CloudLlmClient(httpClient: http));
+        var job = new Batch(store, new NativeRecognizer(pdf), cloud: cloud).Run(
+            store.AddJob(folder.Files, new("", false, false, "", ClassificationSettings.Legacy)), null, default).Job;
+        var row = Assert.Single(store.Rows(job.Id));
+        Assert.True(row.IsQualified);
+        Assert.Contains("backup", row.Source);
+        Assert.Equal(2, api.Requests.Count);
+    }
+
+    [Theory]
+    [InlineData(CloudProvider.MiMo, "mimo-v2.6-flash", false, true, true)]
+    [InlineData(CloudProvider.MiMo, "mimo-v2.6-pro", true, false, false)]
+    [InlineData(CloudProvider.DeepSeek, "deepseek-flash", false, true, false)]
+    [InlineData(CloudProvider.DeepSeek, "deepseek-flash", true, false, true)]
+    [InlineData(CloudProvider.DeepSeek, "deepseek-v4-pro", false, true, true)]
+    [InlineData(CloudProvider.DeepSeek, "deepseek-v4-pro", true, false, false)]
+    public async Task AutomaticThinkingUsesProviderSamplingRules(CloudProvider provider, string name, bool complex, bool temperature, bool topP)
+    {
+        using var api = new Api(request =>
+        {
+            Assert.Equal(complex ? "enabled" : "disabled", request.Body["thinking"]!["type"]!.GetValue<string>());
+            Assert.Equal(temperature, request.Body.ContainsKey("temperature"));
+            Assert.Equal(topP, request.Body.ContainsKey("top_p"));
+            Assert.Equal(provider == CloudProvider.DeepSeek && complex, request.Body.ContainsKey("reasoning_effort"));
+            return Answer(new { ok = true });
+        });
+        using var http = new HttpClient(api);
+        var model = new CloudModel(provider, "https://api.example", name, ReasoningEffort: "high", Temperature: .4, TopP: .97);
+        await new CloudLlmClient(httpClient: http).RequestAsync(model, "json", [], complex, default);
+        Assert.Single(api.Requests);
+    }
+
+    [Fact]
+    public void CopiedPdfPagesHonorUpdatedRotation()
+    {
+        var pdf = new Pdfium();
+        byte[] original = PdfFixture.Invoice(pages: 2, rotation: 90);
+        using var output = new MemoryStream();
+        new InvoiceSplitter(pdf).Write(original, true, true, [new(2)], 90, output, default);
+        var copied = pdf.Render(output.ToArray(), 0);
+        Assert.Equal(1, copied.PageCount);
+        Assert.Equal(180, copied.Rotation);
+        Assert.Equal(90, pdf.Render(original, 1).Rotation);
+    }
+
+    private static int[] RequestPages(Input request) => request.Body["messages"]![0]!["content"]!.AsArray()
+        .Where(part => part?["type"]?.GetValue<string>() == "text").Skip(1)
+        .Select(part => int.Parse(part!["text"]!.GetValue<string>().Split(' ')[^1])).ToArray();
+
+    private sealed class CountingLocalClassification : ILocalInvoiceOcr, IInvoiceCategoryModel
+    {
+        public int Calls { get; private set; }
+        public string? Version(CancellationToken token) { Calls++; return null; }
+        public Recognition Recognize(byte[] snapshot, bool pdf, Recognition? native, string version, CancellationToken token) =>
+            throw new InvalidOperationException("云端优先不应启动本地识别。");
+        public string? ClassificationVersion(CancellationToken token) { Calls++; return null; }
+        public CategoryPrediction Classify(byte[] snapshot, bool pdf, ClassificationSettings settings, CategoryEvidence evidence, CancellationToken token) =>
+            throw new InvalidOperationException("云端优先不应启动本地分类。");
+    }
+
+    private static CloudInvoiceRecognition Cloud(HttpClient http, Pdfium pdf, int concurrency = 2, int retries = 0, int pagesPerRequest = 4) => new(
+        new(new CloudModel(BaseUrl: "https://api.example", Model: "vision", Retries: retries, PagesPerRequest: pagesPerRequest, ImageEdge: 800), Concurrency: concurrency),
         new OcrImageReader(pdf, 0), new CloudLlmClient(concurrency, http));
 
-    private static object Entry(int number, int page, string buyer = PdfFixture.Buyer, string? category = null,
-        string[]? items = null, bool missingDate = false, double[]? box = null) => new
+    private static object Entry(int number, int page, string? buyer = PdfFixture.Buyer, string? category = null,
+        string[]? items = null, bool missingDate = false, double[]? box = null, string? issue = null,
+        string amount = "68.90", int[]? additionalPages = null, string? rawNumber = null) => new
         {
-            invoiceNumber = PdfFixture.Number(number), invoiceDate = missingDate ? null : "2026-12-01", totalAmount = "68.90",
-            buyerTaxId = buyer, locations = new[] { new { page, box } }, category, items = items ?? []
+            invoiceNumber = rawNumber ?? PdfFixture.Number(number), invoiceDate = missingDate ? null : "2026-12-01", totalAmount = amount,
+            buyerTaxId = buyer, locations = new[] { new { page, box } }.Concat((additionalPages ?? [])
+                .Select(index => new { page = index, box = (double[]?)null })).ToArray(), category, items = items ?? [], issue
         };
 
     private static HttpResponseMessage Invoices(object[] invoices) => Answer(new { invoices, unresolvedPages = Array.Empty<int>() });

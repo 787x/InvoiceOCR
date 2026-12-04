@@ -146,12 +146,28 @@ public partial class MainWindow : Window
         }
     }
 
-    private LocalInvoiceOcr OpenOcr()
+    private DeferredOcr OpenOcr()
     {
         var settings = preferences.LocalOcr ?? new LocalOcrSettings();
-        if (settings.Enabled) settings = OcrInstallation.Resolve(settings);
-        return new(settings, new OcrImageReader(pdf, settings.Rotate),
-            Path.Combine(AppContext.BaseDirectory, "Ocr", "paddle_worker.py"));
+        return new(() => new(settings.Enabled ? OcrInstallation.Resolve(settings) : settings,
+            new OcrImageReader(pdf, settings.Rotate), Path.Combine(AppContext.BaseDirectory, "Ocr", "paddle_worker.py")));
+    }
+
+    private sealed class DeferredOcr(Func<LocalInvoiceOcr> create) : ILocalInvoiceOcr, IInvoiceCategoryModel, IDisposable
+    {
+        private readonly Lazy<LocalInvoiceOcr> inner = new(create);
+        public bool SupportsPageSequences => true;
+        public string? Version(CancellationToken token) => inner.Value.Version(token);
+        public string? ClassificationVersion(CancellationToken token) => inner.Value.ClassificationVersion(token);
+        public Recognition Recognize(byte[] snapshot, bool pdf, Recognition? native, string version, CancellationToken token) =>
+            inner.Value.Recognize(snapshot, pdf, native, version, token);
+        public Recognition Recognize(byte[] snapshot, bool pdf, Recognition? native, string version, int? rotation, CancellationToken token) =>
+            inner.Value.Recognize(snapshot, pdf, native, version, rotation, token);
+        public CategoryPrediction Classify(byte[] snapshot, bool pdf, ClassificationSettings settings, CategoryEvidence evidence, CancellationToken token) =>
+            inner.Value.Classify(snapshot, pdf, settings, evidence, token);
+        public CategoryPrediction Classify(byte[] snapshot, bool pdf, ClassificationSettings settings, CategoryEvidence evidence, int? rotation, CancellationToken token) =>
+            inner.Value.Classify(snapshot, pdf, settings, evidence, rotation, token);
+        public void Dispose() { if (inner.IsValueCreated) inner.Value.Dispose(); }
     }
 
     private CloudInvoiceRecognition? OpenCloud() => preferences.Cloud is { } cloud
@@ -169,7 +185,8 @@ public partial class MainWindow : Window
     }
 
     private async void OnRetryCloudPending(object sender, RoutedEventArgs e) => await RetryCloud(view.Rows
-        .Where(row => row.Hash is not null && (row.Validation is ValidationState.Pending or ValidationState.Conflict || row.HasUnresolvedMultipleRisk))
+        .Where(row => row.Hash is not null && row.Automatic?.State != RecognitionState.NoInvoice &&
+            (row.Validation is ValidationState.Pending or ValidationState.Conflict || row.HasUnresolvedMultipleRisk))
         .Select(row => row.Id));
 
     private async Task RetryCloud(IEnumerable<long> ids, bool wholeSource = false)
@@ -211,16 +228,19 @@ public partial class MainWindow : Window
                         progress.Report(update);
                     }
                 });
+                var affectedSources = cloudRows is null ? null : store.Rows(active.Id).Where(r => cloudRows.Contains(r.Id)).Select(r => r.SourceId).ToHashSet();
                 var result = cloudRows is null ? batch.Run(active, updates, cancellation.Token, forceOcrRow, rotation)
                     : batch.RetryCloud(active, cloudRows, updates, cancellation.Token, wholeSource);
-                if (cloudRows is null && forceOcrRow is null && result.Job.Finished && active.Settings.AutoRename && !cancellation.IsCancellationRequested)
+                if (forceOcrRow is null && result.Job.Finished && active.Settings.AutoRename && !cancellation.IsCancellationRequested)
                 {
                     progress.Report(new(0, 0, "正在执行设定的自动重命名…"));
                     batch.CheckCurrent(result.Job);
                     try
                     {
-                        var initialPlan = renaming.Plan(result.Job, includePreviouslyRenamed: false);
-                        renaming.Execute(result.Job, initialPlan, cancellation.Token, includePreviouslyRenamed: false);
+                        var initialPlan = renaming.Plan(result.Job);
+                        if (affectedSources is not null)
+                            initialPlan = initialPlan.Where(item => affectedSources.Contains(store.GetRow(item.Id).SourceId)).ToArray();
+                        renaming.Execute(result.Job, initialPlan, cancellation.Token);
                     }
                     catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
                     {
@@ -234,7 +254,8 @@ public partial class MainWindow : Window
             completed = outcome.Job.Finished && view.Finished && !cancellation.IsCancellationRequested;
         }, canPause: true, reloadId: () => id);
         batchCancellation = null;
-        if (completed && !closeRequested)
+        if (completed && !closeRequested && cloudRows is null &&
+            (settings.RecognitionMode == RecognitionMode.LocalOnly || OpenCloud()?.Available != true))
             await ReviewPending(forceOcrRow);
     }
 
@@ -243,17 +264,20 @@ public partial class MainWindow : Window
         if (view.Job is not { } job) return;
         string? tax = Normalize.OptionalTargetTaxIds(TaxBox.Text);
         if (tax is null) { Notice(Normalize.TargetTaxIdHint); return; }
+        using var cancellation = new CancellationTokenSource();
+        batchCancellation = cancellation;
         await Operation("正在重新校验…", async () =>
         {
             await WithStore(store =>
             {
-                new Batch(store, new NativeRecognizer(pdf)).Revalidate(job, tax);
+                new Batch(store, new NativeRecognizer(pdf), cloud: OpenCloud()).Revalidate(job, tax, cancellation.Token);
                 return true;
             });
             await Reload(job.Id, loadSettings: true);
-            view.Status(tax.Length > 0 ? "已按当前税号重新校验。旧工作簿可重新导出。" :
+            view.Status(cancellation.IsCancellationRequested ? "已保存目标税号及已完成的结果，剩余发票可继续复核。" : tax.Length > 0 ? "已按当前税号重新校验。旧工作簿可重新导出。" :
                 "已清除目标购买方税号并重新校验。旧工作簿可重新导出。");
-        });
+        }, canPause: true);
+        batchCancellation = null;
     }
 
     private async void OnHistory(object sender, SelectionChangedEventArgs e)

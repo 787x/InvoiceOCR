@@ -79,7 +79,7 @@ public record LocalOcrSettings(
 public sealed class LocalInvoiceOcr(LocalOcrSettings settings, IOcrImageReader reader, string worker)
     : ILocalInvoiceOcr, IInvoiceCategoryModel, IDisposable
 {
-    internal const string RulesVersion = "local-ocr-7";
+    internal const string RulesVersion = "local-ocr-8";
     private LlamaOcr? llama;
     private PaddleOcr? paddle;
     private string? version;

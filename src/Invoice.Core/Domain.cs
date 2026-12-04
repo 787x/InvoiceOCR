@@ -16,7 +16,7 @@ public enum ConfirmedFields { None = 0, Identity = 1, Date = 2, Amount = 4, Buye
 public record Fields(
     string? InvoiceNumber = null, DateOnly? InvoiceDate = null, decimal? TotalAmount = null,
     string? BuyerTaxId = null, string? Type = null, string? Code = null, string? BuyerName = null,
-    string? SellerTaxId = null, decimal? NetAmount = null, decimal? TaxAmount = null, string? UpperTotal = null);
+    string? SellerTaxId = null, decimal? NetAmount = null, decimal? TaxAmount = null, string? UpperTotal = null, bool BuyerTaxIdAbsent = false);
 
 public record Evidence(string Field, int Page, double Left, double Bottom, double Right, double Top, string Raw);
 
@@ -64,11 +64,13 @@ public record DuplicateEvidence(Fields Fields, ConfirmedFields Confirmed, bool B
 public record Recognition(RecognitionState State, string Source, string Version, Cardinality Cardinality,
     Fields Fields, Evidence[] Evidence, string[] Reasons, ConfirmedFields? Confirmed = null, LocalOcrDetails? Local = null, bool ForcedOcr = false, bool ModelMultipleRisk = false, string? OcrRulesVersion = null, bool StoredConflictOnly = false, DuplicateEvidence? RetainedDuplicateEvidence = null,
     ConfirmedFields RetainedNativeConflicts = ConfirmedFields.None, bool RetainedDefiniteMultipleRisk = false,
-    CategoryEvidence? ClassificationEvidence = null, int? OcrRotation = null, string? CloudDiagnostic = null)
+    CategoryEvidence? ClassificationEvidence = null, int? OcrRotation = null, string? CloudDiagnostic = null, bool BuyerTaxIdUncertain = false)
 {
     [JsonIgnore] public bool IsTrusted => State is RecognitionState.Native or RecognitionState.Cloud ||
-        State == RecognitionState.LocalConsensus && Cardinality == Cardinality.Single &&
-        HasConfirmed(ConfirmedFields.Identity | ConfirmedFields.Date | ConfirmedFields.Amount | ConfirmedFields.BuyerTaxId);
+        (State == RecognitionState.LocalConsensus || State == RecognitionState.Review && BuyerTaxIdUncertain) &&
+        Cardinality == Cardinality.Single && HasConfirmed(InvoiceRules.CoreFields);
+    [JsonIgnore] public bool HasUsableCore => IsTrusted || State == RecognitionState.LocalDisputed && BuyerTaxIdUncertain &&
+        Cardinality == Cardinality.Single && HasConfirmed(InvoiceRules.CoreFields);
     [JsonIgnore] public bool HasModelMultipleRisk => State is not (RecognitionState.Cloud or RecognitionState.CloudFailed or RecognitionState.NoInvoice) && (ModelMultipleRisk ||
         Local?.Xiaomi?.Cardinality == Cardinality.Multiple || Local?.Paddle?.Cardinality == Cardinality.Multiple);
     [JsonIgnore] public bool IsDefiniteMultiple => State is not (RecognitionState.Cloud or RecognitionState.CloudFailed or RecognitionState.NoInvoice) &&
@@ -108,7 +110,7 @@ public record InvoiceRow(long Id, long JobId, string OriginalPath, string Curren
     MoveState Move, ExportState Export, string FileMessage, long? DuplicateContentOf = null, DateTimeOffset? ReadAt = null,
     ClassificationResult? Classification = null, long? ParentSourceId = null, InvoiceLocation[]? Locations = null,
     int SourceInvoiceCount = 1, int SourcePageCount = 1, bool Superseded = false, CloudClassification? SuggestedClassification = null,
-    bool SourceIncomplete = false)
+    bool SourceIncomplete = false, bool CloudNeedsContext = false, bool CloudPageProblem = false)
 {
     [JsonIgnore] public long SourceId => ParentSourceId ?? Id;
     [JsonIgnore] public string SourcePages => Locations is { Length: > 0 }
@@ -204,7 +206,8 @@ public record InvoiceRow(long Id, long JobId, string OriginalPath, string Curren
         HasUnresolvedMultipleRisk ? "疑似多票，待核实" : Validation switch
     {
         ValidationState.Qualified => Review is not null ? "人工复核通过" :
-            Automatic?.State switch { RecognitionState.Cloud => "云端识别通过", RecognitionState.LocalConsensus => "本地双模型一致", _ => "原生解析通过" },
+            Automatic?.State switch { RecognitionState.Cloud => "云端识别通过", RecognitionState.LocalConsensus => "本地双模型一致",
+                RecognitionState.LocalDisputed => "本地主要字段通过", _ => "原生解析通过" },
         ValidationState.TaxMismatch => "购买方税号不匹配",
         ValidationState.DuplicateFile => "文件内容重复",
         ValidationState.DuplicateInvoice => "重复发票",
@@ -373,10 +376,12 @@ public static class InvoiceRules
             }
             // Native observations only protect the group. Only final confirmed rows may represent a duplicate.
             var comparable = group.Where(x => x.IsFinal && result[x.Index].Validation is
-                ValidationState.Qualified or ValidationState.TaxMismatch).Select(x => x.Index).OrderBy(index => result[index].Id).ToArray();
-            foreach (int index in comparable.Skip(1))
+                ValidationState.Qualified or ValidationState.TaxMismatch).Select(x => x.Index).OrderBy(index => result[index].Id)
+                .GroupBy(index => result[index].Validation);
+            foreach (var eligible in comparable)
+            foreach (int index in eligible.Skip(1))
             {
-                var first = result[comparable[0]];
+                var first = result[eligible.First()];
                 var row = result[index];
                 result[index] = row with
                 {
@@ -445,7 +450,7 @@ public static class InvoiceRules
             return row with { Validation = ValidationState.Pending, Message = automatic!.IsDefiniteMultiple
                 ? "文件含多页或多张发票，仍需确认每张票的字段和来源。"
                 : "识别引擎报告可能含多张发票，请核对整个原件的单票条件。" };
-        if (row.Review is null && automatic?.IsTrusted != true || row.Hash is null)
+        if (row.Review is null && automatic?.HasUsableCore != true || row.Hash is null)
             return row with { Validation = ValidationState.Pending, Message = automatic is null ? "尚未处理。" : string.Join(" ", automatic.Reasons) };
         if (FieldProblem(fields) is { } reason)
             return row with { Validation = ValidationState.Pending, Message = reason };
@@ -453,18 +458,29 @@ public static class InvoiceRules
             return row with { Validation = ValidationState.Pending, Message = Normalize.TargetTaxIdHint };
         if (targets.Count == 0)
             return row with { Validation = ValidationState.Qualified, Message = "可执行的金额校验通过。任务未设置目标购买方税号。" };
-        return targets.Contains(fields.BuyerTaxId!)
+        if (fields.BuyerTaxId is null)
+            return row with
+            {
+                Validation = fields.BuyerTaxIdAbsent ? ValidationState.TaxMismatch : ValidationState.Pending,
+                Message = fields.BuyerTaxIdAbsent ? $"票面没有购买方税号，目标税号 {target}。" : "购买方税号尚未确认。"
+            };
+        return targets.Contains(fields.BuyerTaxId)
             ? row with { Validation = ValidationState.Qualified, Message = "购买方税号及可执行的金额校验通过。" }
             : row with { Validation = ValidationState.TaxMismatch, Message = $"实际税号 {fields.BuyerTaxId}，目标税号 {target}。" };
     }
+
+    internal const ConfirmedFields CoreFields = ConfirmedFields.Identity | ConfirmedFields.Date | ConfirmedFields.Amount;
+
+    internal static bool NeedsBuyerTaxId(Recognition result, Job job) => job.Settings.BuyerTaxId.Length > 0 &&
+        result.Fields.BuyerTaxId is null && !result.Fields.BuyerTaxIdAbsent;
 
     internal static string? FieldProblem(Fields fields)
     {
         if (Identity(fields) is null || Normalize.Number(fields.InvoiceNumber) != fields.InvoiceNumber ||
             fields.InvoiceDate is not { Year: >= 1900 } || fields.TotalAmount is not decimal total ||
             Math.Abs(total) > 9_999_999_999_999.99m || decimal.Round(total, 2) != total ||
-            fields.BuyerTaxId is null || Normalize.TaxId(fields.BuyerTaxId) != fields.BuyerTaxId)
-            return "发票号码、开票日期、金额或购买方税号无法确认，传统票还需要发票代码。";
+            fields.BuyerTaxId is not null && Normalize.TaxId(fields.BuyerTaxId) != fields.BuyerTaxId)
+            return "发票号码、开票日期、金额或已填写的购买方税号无效，传统票还需要发票代码。";
         return AmountProblem(fields);
     }
 }

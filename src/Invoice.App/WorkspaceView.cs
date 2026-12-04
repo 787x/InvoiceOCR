@@ -43,7 +43,8 @@ public sealed class WorkspaceView : INotifyPropertyChanged
         CanReview(row) && (row.HasUnresolvedMultipleRisk || row.Validation == ValidationState.Conflict ||
             row.Validation == ValidationState.Pending && (row.Review is not null ||
                 row.Automatic?.State is RecognitionState.Review or RecognitionState.NeedsOcr or RecognitionState.LocalDisputed or
-                    RecognitionState.OcrUnavailable or RecognitionState.OcrFailed or RecognitionState.CloudFailed));
+                    RecognitionState.OcrUnavailable or RecognitionState.OcrFailed or RecognitionState.CloudFailed ||
+                row.Automatic?.HasUsableCore == true && row.Fields.BuyerTaxId is null && !row.Fields.BuyerTaxIdAbsent));
     public string BriefSummary { get; private set; } = "选择文件夹即可开始整理。可按需设置购方税号。";
     public string Summary { get; private set; } = "";
     public string RecoveryDetails => Job?.RecoveryDeferredPaths is { Length: > 0 } paths

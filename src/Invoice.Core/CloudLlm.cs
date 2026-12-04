@@ -56,7 +56,7 @@ public record CloudModel(CloudProvider Provider = CloudProvider.Compatible, stri
 }
 
 public record CloudSettings(CloudModel? Primary = null, CloudModel? Backup = null, int Concurrency = 2);
-public record InvoiceLocation(int Page, double[]? Box = null)
+public record InvoiceLocation(int Page, double[]? Box = null, bool Attachment = false)
 {
     [JsonIgnore] public bool HasRegion => Box is { Length: 4 } b && b.All(x => double.IsFinite(x) && x is >= 0 and <= 1) &&
         b[0] < b[2] && b[1] < b[3];
@@ -157,7 +157,16 @@ public sealed class CloudLlmClient
                     if (truncated)
                     {
                         if (attempt >= model.Retries) throw new CloudRequestException("云端输出被截断。", split: true);
-                        output = (int)Math.Min(int.MaxValue, 2L * (output ?? 4096));
+                        string tokenParameter = TokenParameter(model);
+                        var overrides = model.Overrides();
+                        if (overrides.ContainsKey(tokenParameter) || overrides.ContainsKey("max_tokens") ||
+                            overrides.ContainsKey("max_completion_tokens"))
+                            throw new CloudRequestException("云端输出被截断，当前输出长度由自定义参数固定。", split: true);
+                        int limit = ProviderOutputLimit(endpoint, model);
+                        int next = (int)Math.Min(limit, 2L * (output ?? 4096));
+                        if (output is int current && next <= current)
+                            throw new CloudRequestException("云端输出达到接口长度上限。", split: true);
+                        output = next;
                         continue;
                     }
                     answer = answer.Trim();
@@ -188,6 +197,16 @@ public sealed class CloudLlmClient
 
     private static TimeSpan Backoff(int attempt) => TimeSpan.FromMilliseconds(500 * Math.Pow(2, Math.Min(attempt, 6)) + Random.Shared.Next(250));
 
+    private static string TokenParameter(CloudModel model) =>
+        model.TokenParameter ?? (model.Provider == CloudProvider.MiMo ? "max_completion_tokens" : "max_tokens");
+
+    private static int ProviderOutputLimit(Uri endpoint, CloudModel model) => (endpoint.Host, model.Provider) switch
+    {
+        ("api.xiaomimimo.com", CloudProvider.MiMo) => 131_072,
+        ("api.deepseek.com", CloudProvider.DeepSeek) => 393_216,
+        _ => int.MaxValue
+    };
+
     private static JsonObject Build(CloudModel model, string prompt, IReadOnlyList<OcrPage> pages, bool complex, int? output)
     {
         var content = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = prompt });
@@ -203,18 +222,30 @@ public sealed class CloudLlmClient
             ["messages"] = new JsonArray(new JsonObject { ["role"] = "user", ["content"] = content })
         };
         bool thinking = model.Thinking == CloudThinking.On || model.Thinking == CloudThinking.Automatic && complex;
+        var overrides = model.Overrides();
+        bool providerThinking = overrides["thinking"] is JsonObject option && option["type"] is JsonValue type &&
+            type.TryGetValue<string>(out string? label) && label is "enabled" or "disabled"
+            ? label == "enabled" : thinking || model.Thinking == CloudThinking.ProviderDefault;
         if (model.Provider != CloudProvider.Compatible && model.Thinking != CloudThinking.ProviderDefault)
             body["thinking"] = new JsonObject { ["type"] = thinking ? "enabled" : "disabled" };
         if (model.ReasoningEffort is { Length: > 0 } effort && model.Provider != CloudProvider.MiMo &&
-            (model.Provider == CloudProvider.Compatible || thinking || model.Thinking == CloudThinking.ProviderDefault))
+            (model.Provider == CloudProvider.Compatible || providerThinking))
             body["reasoning_effort"] = effort;
-        bool deepThinking = model.Provider == CloudProvider.DeepSeek && (thinking || model.Thinking == CloudThinking.ProviderDefault);
-        if (model.Temperature is double temperature && !deepThinking) body["temperature"] = temperature;
-        if (model.TopP is double topP && (model.Provider != CloudProvider.DeepSeek || deepThinking || model.Model != "deepseek-flash")) body["top_p"] = topP;
-        if (output is int max) body[model.TokenParameter ?? (model.Provider == CloudProvider.MiMo ? "max_completion_tokens" : "max_tokens")] = max;
+        bool temperatureActive = model.Provider == CloudProvider.Compatible || !providerThinking;
+        string modelId = model.Model.Trim();
+        bool topPActive = model.Provider switch
+        {
+            CloudProvider.MiMo => !providerThinking,
+            CloudProvider.DeepSeek when modelId is "deepseek-flash" or "deepseek-v4-flash-vision-exp" => providerThinking,
+            CloudProvider.DeepSeek when modelId == "deepseek-v4-pro" => !providerThinking,
+            _ => true
+        };
+        if (model.Temperature is double temperature && temperatureActive) body["temperature"] = temperature;
+        if (model.TopP is double topP && topPActive) body["top_p"] = topP;
+        if (output is int max) body[TokenParameter(model)] = max;
         if (model.JsonMode ?? model.Provider != CloudProvider.Compatible)
             body["response_format"] = new JsonObject { ["type"] = "json_object" };
-        foreach (var (name, value) in model.Overrides()) body[name] = value?.DeepClone();
+        foreach (var (name, value) in overrides) body[name] = value?.DeepClone();
         return body;
     }
 

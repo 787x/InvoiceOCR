@@ -4,7 +4,7 @@ namespace Invoice.Core;
 
 public sealed class NativeRecognizer(Pdfium pdf) : IInvoiceRecognizer
 {
-    public string Version => "pdfium-157.0.8100/spatial-5";
+    public string Version => "pdfium-157.0.8100/spatial-6";
 
     public Recognition Recognize(ReadOnlyMemory<byte> document, CancellationToken cancellationToken)
     {
@@ -69,9 +69,16 @@ public sealed class NativeRecognizer(Pdfium pdf) : IInvoiceRecognizer
         bool sideBySide = sellerMarker is not null && parties[0].Left < parties[1].Left - 8 * unit &&
             Math.Abs(parties[0].Line.Y - parties[1].Line.Y) <= 2 * unit &&
             PartyMarker(parties[0], "购", "买") is not null;
+        bool buyerTaxIdAbsent = false;
         if (sideBySide)
         {
-            buyer = Normalize.TaxId(ReadValues("购买方税号", [parties[0]], sellerMarker!.Left, parties[1]));
+            var label = parties[0].Glyphs(parties[0].Match).ToArray();
+            var last = label[^1];
+            buyerTaxIdAbsent = IsRegionLabel(parties[0]) && !glyphs.Except(label).Any(g =>
+                g.Left >= last.Right - 0.45 * unit && g.Left < sellerMarker!.Left &&
+                Math.Abs(g.CenterY - last.CenterY) < 0.6 * unit);
+            if (!buyerTaxIdAbsent)
+                buyer = Normalize.TaxId(ReadValues("购买方税号", [parties[0]], sellerMarker!.Left, parties[1]));
             seller = Normalize.TaxId(ReadValues("销售方税号", [parties[1]]));
             var nameHits = Find(lines.Where(l => l.Y > parties[0].Line.Y &&
                 l.Y < parties[0].Line.Y + 6 * unit), @"名称:?(?<value>[^:]+?)(?=销?名称:|$)")
@@ -98,13 +105,13 @@ public sealed class NativeRecognizer(Pdfium pdf) : IInvoiceRecognizer
             totalLabels[0].Line == smallLabels[0].Line && smallLabels[0].Left > totalLabels[0].Left &&
             (!sideBySide || smallLabels[0].Line.Y < parties.Min(p => p.Line.Y) - unit);
         var fields = new Fields(numberInHeader ? number : null, dateInHeader ? date : null, inTotalArea ? total : null,
-            buyer, type, BuyerName: buyerName, SellerTaxId: seller, NetAmount: net, TaxAmount: tax, UpperTotal: upper);
+            buyer, type, BuyerName: buyerName, SellerTaxId: seller, NetAmount: net, TaxAmount: tax, UpperTotal: upper, BuyerTaxIdAbsent: buyerTaxIdAbsent);
         if (cardinality == Cardinality.Multiple) reasons.Add("多页或重复出现发票标题/号码标签，无法确认整份文件仅有一张发票。");
         if (titles.Length != 1) reasons.Add("未确认受支持的数电发票版式。");
         if (fields.InvoiceNumber?.Length != 20) reasons.Add("未从发票表头的号码标签确认唯一的 20 位号码。");
         if (fields.InvoiceDate is null) reasons.Add("未从发票表头的日期标签确认有效日期。");
         if (fields.TotalAmount is null) reasons.Add("未从价税合计小写区域确认唯一金额。");
-        if (buyer is null || !sideBySide) reasons.Add("未能明确定位购买方税号及独立的销售方区域。");
+
         if (InvoiceRules.AmountProblem(fields) is { } amountProblem) reasons.Add(amountProblem);
         bool suspicious = page.Glyphs.Any(g => g.Suspicious);
         if (suspicious)
@@ -118,12 +125,15 @@ public sealed class NativeRecognizer(Pdfium pdf) : IInvoiceRecognizer
             if (fields.InvoiceNumber?.Length == 20) confirmed |= ConfirmedFields.Identity;
             if (fields.InvoiceDate is not null) confirmed |= ConfirmedFields.Date;
             if (fields.TotalAmount is not null) confirmed |= ConfirmedFields.Amount;
-            if (fields.BuyerTaxId is not null) confirmed |= ConfirmedFields.BuyerTaxId;
+            if (fields.BuyerTaxId is not null || fields.BuyerTaxIdAbsent) confirmed |= ConfirmedFields.BuyerTaxId;
         }
+        bool taxUncertain = reasons.Count == 0 && buyer is null && !buyerTaxIdAbsent && sideBySide;
+        if (taxUncertain) reasons.Add("购买方税号无法从原生文本确认。");
         var state = reasons.Count == 0 ? RecognitionState.Native :
             (glyphs.Length < 12 && cardinality != Cardinality.Multiple ? RecognitionState.NeedsOcr : RecognitionState.Review);
         return new(state, "PDFium 原生文本", Version, cardinality, fields, [.. evidence], [.. reasons], confirmed,
-            ClassificationEvidence: state == RecognitionState.Native ? ReadCategoryEvidence() : null);
+            ClassificationEvidence: state == RecognitionState.Native || taxUncertain ? ReadCategoryEvidence() : null,
+            BuyerTaxIdUncertain: taxUncertain);
 
         CategoryEvidence ReadCategoryEvidence()
         {

@@ -90,7 +90,7 @@ public record ClassificationResult(string? Category, string? Evidence, Classific
     string Configuration, string Algorithm, string? EvidenceVersion = null, string? ModelVersion = null,
     string? Failure = null, bool NeedsSelection = false, long? ElapsedMs = null, OcrExecution? Execution = null,
     ClassificationSupport Support = ClassificationSupport.None, CategoryEvidence? Observation = null,
-    string[]? ItemEvidence = null);
+    string[]? ItemEvidence = null, string? SourceScope = null);
 
 public record CategoryPrediction(string? Category, string? Evidence, string? Failure = null,
     long? ElapsedMs = null, OcrExecution? Execution = null, bool RuntimeFailure = false, string[]? ItemEvidence = null);
