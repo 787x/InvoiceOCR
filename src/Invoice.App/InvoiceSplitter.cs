@@ -11,14 +11,16 @@ internal sealed class InvoiceSplitter(Pdfium pdf) : IInvoiceSplitter
     {
         if (fullPdfPages)
         {
-            pdf.CopyPages(snapshot, locations.Select(l => l.Page).Distinct().Order().ToArray(), output, token, rotation ?? 0);
+            var pages = locations.GroupBy(l => l.Page).ToDictionary(group => group.Key,
+                group => group.Last().Rotation ?? rotation ?? 0);
+            pdf.CopyPages(snapshot, pages.Keys.Order().ToArray(), output, token, rotation ?? 0, pages);
             return;
         }
-        var reader = new OcrImageReader(pdf, rotation ?? 0);
         BitmapEncoder encoder = locations.Length > 1 ? new TiffBitmapEncoder { Compression = TiffCompressOption.Zip } : new PngBitmapEncoder();
         foreach (var location in locations.OrderBy(l => l.Page))
         {
             token.ThrowIfCancellationRequested();
+            var reader = new OcrImageReader(pdf, location.Rotation ?? rotation ?? 0);
             var page = reader.ReadPage(snapshot, isPdf, 3600, location.Page - 1, token);
             encoder.Frames.Add(BitmapFrame.Create(OcrImageReader.ReadRegionBitmap(page, location)));
         }

@@ -16,7 +16,8 @@ public record DerivedInvoiceFile(long JobId, long RowId, string SourcePath, stri
 
 public interface IInvoiceSplitter
 {
-    string Version => "invoice-split-1";
+    const string CurrentVersion = "invoice-split-2";
+    string Version => CurrentVersion;
     void Write(byte[] snapshot, bool pdf, bool fullPdfPages, InvoiceLocation[] locations, int? rotation,
         Stream output, CancellationToken token);
 }
@@ -196,7 +197,7 @@ public sealed class Renaming(Store store, IInvoiceSplitter? splitter = null)
             if (!SharedPage(row, location.Page, siblings)) continue;
             if (!location.HasRegion || location.Box!.SequenceEqual(new double[] { 0, 0, 1, 1 })) return false;
             bool sameRegion = siblings.Where(other => other.Id != row.Id).SelectMany(other => other.Locations ?? [])
-                .Any(other => other.Page == location.Page && other.HasRegion && location.Box.SequenceEqual(other.Box!));
+                .Any(other => other.Page == location.Page && other.HasRegion && location.RotateTo(0).Box!.SequenceEqual(other.RotateTo(0).Box!));
             if (sameRegion) return false;
         }
         return true;
@@ -214,7 +215,7 @@ public sealed class Renaming(Store store, IInvoiceSplitter? splitter = null)
     private string Generation(InvoiceRow row, string extension) => InvoiceClassification.Digest(new
     {
         row.Hash, Identity = InvoiceRules.Identity(row.Fields), Name = Normalize.Money(row.Fields.TotalAmount!.Value),
-        Extension = extension, Rotation = Rotation(row), Splitter = splitter?.Version ?? "invoice-split-1",
+        Extension = extension, Rotation = Rotation(row), Splitter = splitter?.Version ?? IInvoiceSplitter.CurrentVersion,
         Locations = LocationsFor(row).OrderBy(l => l.Page).ThenBy(Store.Pack)
     });
 

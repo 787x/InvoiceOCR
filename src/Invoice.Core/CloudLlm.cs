@@ -56,10 +56,27 @@ public record CloudModel(CloudProvider Provider = CloudProvider.Compatible, stri
 }
 
 public record CloudSettings(CloudModel? Primary = null, CloudModel? Backup = null, int Concurrency = 2);
-public record InvoiceLocation(int Page, double[]? Box = null, bool Attachment = false)
+public record InvoiceLocation(int Page, double[]? Box = null, bool Attachment = false, int? Rotation = null)
 {
     [JsonIgnore] public bool HasRegion => Box is { Length: 4 } b && b.All(x => double.IsFinite(x) && x is >= 0 and <= 1) &&
         b[0] < b[2] && b[1] < b[3];
+
+    // Angles are additional clockwise turns after PDFium /Rotate or normalized EXIF orientation.
+    public InvoiceLocation RotateTo(int degrees)
+    {
+        int target = (degrees % 360 + 360) % 360;
+        int delta = ((target - (Rotation ?? 0)) % 360 + 360) % 360;
+        if (!HasRegion || delta == 0) return this with { Rotation = target };
+        var b = Box!;
+        return this with { Rotation = target, Box = delta switch
+        {
+            90 => [1 - b[3], b[0], 1 - b[1], b[2]],
+            180 => [1 - b[2], 1 - b[3], 1 - b[0], 1 - b[1]],
+            270 => [b[1], 1 - b[2], b[3], 1 - b[0]],
+            _ => throw new ArgumentException("发票区域仅支持按 90 度旋转。", nameof(degrees))
+        } };
+    }
+
 }
 
 internal sealed class CloudRequestException(string message, bool configuration = false, bool split = false) : IOException(message)

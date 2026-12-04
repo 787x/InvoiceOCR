@@ -46,7 +46,8 @@ public sealed class Pdfium : IPdfPageRenderer
         };
     }
 
-    public void CopyPages(ReadOnlyMemory<byte> document, IReadOnlyList<int> pages, Stream output, CancellationToken token, int rotation = 0)
+    public void CopyPages(ReadOnlyMemory<byte> document, IReadOnlyList<int> pages, Stream output, CancellationToken token, int rotation = 0,
+        IReadOnlyDictionary<int, int>? pageRotations = null)
     {
         lock (Gate)
         {
@@ -57,15 +58,16 @@ public sealed class Pdfium : IPdfPageRenderer
             if (indices.Any(index => index < 0 || index >= Native.FPDF_GetPageCount(source.Handle)) ||
                 Native.FPDF_ImportPagesByIndex(target.Handle, source.Handle, indices, (uint)indices.Length, 0) == 0)
                 throw new InvalidDataException("无法复制发票对应的 PDF 页面。");
-            int turns = (rotation % 360 + 360) % 360 / 90;
-            if (turns != 0)
-                for (int index = 0; index < indices.Length; index++)
-                {
-                    token.ThrowIfCancellationRequested();
-                    using var page = new Resource(Native.FPDF_LoadPage(target.Handle, index),
-                        Native.FPDF_ClosePage, "无法打开拆分 PDF 页面。");
-                    Native.FPDFPage_SetRotation(page.Handle, (Native.FPDFPage_GetRotation(page.Handle) + turns) % 4);
-                }
+            for (int index = 0; index < indices.Length; index++)
+            {
+                int degrees = pageRotations?.GetValueOrDefault(pages[index], rotation) ?? rotation;
+                int turns = (degrees % 360 + 360) % 360 / 90;
+                if (turns == 0) continue;
+                token.ThrowIfCancellationRequested();
+                using var page = new Resource(Native.FPDF_LoadPage(target.Handle, index),
+                    Native.FPDF_ClosePage, "无法打开拆分 PDF 页面。");
+                Native.FPDFPage_SetRotation(page.Handle, (Native.FPDFPage_GetRotation(page.Handle) + turns) % 4);
+            }
             Exception? failure = null;
             Native.WriteBlock callback = (_, data, size) =>
             {

@@ -116,7 +116,9 @@ public partial class MainWindow : Window
     private async Task RetryOcr(bool rotate)
     {
         if (view.Selected is not { } row || view.Job is not { } job) return;
-        if (preferences.LocalOcr?.Enabled == false) { Notice("请先在设置中启用本地 OCR。"); return; }
+        if (preferences.LocalOcr?.Enabled == false &&
+            !(rotate && job.Settings.RecognitionMode != RecognitionMode.LocalOnly && OpenCloud()?.Available == true))
+        { Notice("请先在设置中启用本地 OCR。"); return; }
         if (row.FileOperationPending || row.Automatic?.State == RecognitionState.Error)
         {
             Notice("当前文件不符合本地 OCR 条件。");
@@ -136,7 +138,7 @@ public partial class MainWindow : Window
     {
         public int Degrees { get; private set; }
 
-        public OcrRotationDialog(int current) : base("旋转后重跑本地 OCR", 420, 260)
+        public OcrRotationDialog(int current) : base("旋转后重新识别", 420, 260)
         {
             var rotation = new ComboBox { ItemsSource = new[] { 0, 90, 180, 270 }, SelectedItem = (current % 360 + 360) % 360 };
             Form.Children.Add(new TextBlock { Text = "对这份文件应用 EXIF/PDF 方向后，再顺时针旋转。原文件保持原样。",
@@ -359,7 +361,7 @@ public partial class MainWindow : Window
         try
         {
             if (classicActive) await Task.Delay(75, request.Token);
-            var preview = await Task.Run(() => new PreviewReader(pdf).Read(row.CurrentPath, index, request.Token, reviewRotation: row.Automatic?.OcrRotation), request.Token);
+            var preview = await Task.Run(() => new PreviewReader(pdf).Read(row.CurrentPath, index, request.Token, reviewRotation: row.Locations?.FirstOrDefault(location => location.Page == index + 1)?.Rotation ?? row.Automatic?.OcrRotation), request.Token);
             if (!request.IsCancellationRequested)
                 view.ShowPage(preview.Image, "", Math.Clamp(index, 0, preview.Count - 1), preview.Count);
         }

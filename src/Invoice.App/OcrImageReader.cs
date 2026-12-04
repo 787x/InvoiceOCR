@@ -21,7 +21,8 @@ internal sealed class OcrImageReader(IPdfPageRenderer pdf, int rotate) : IOcrIma
 
     public OcrPage ReadRegion(byte[] snapshot, bool isPdf, int maxEdge, InvoiceLocation location, CancellationToken token)
     {
-        var page = ReadPage(snapshot, isPdf, maxEdge, location.Page - 1, token);
+        var input = location.Rotation is int angle ? new OcrImageReader(pdf, angle) : this;
+        var page = input.ReadPage(snapshot, isPdf, maxEdge, location.Page - 1, token);
         if (!location.HasRegion) return page;
         var image = ReadRegionBitmap(page, location);
         using var output = new CancellableBuffer(token);
@@ -36,7 +37,7 @@ internal sealed class OcrImageReader(IPdfPageRenderer pdf, int rotate) : IOcrIma
         using var png = new MemoryStream(page.Png, writable: false);
         BitmapSource image = BitmapFrame.Create(png, BitmapCreateOptions.None, BitmapCacheOption.OnLoad);
         if (!location.HasRegion) return image;
-        var box = location.Box!;
+        var box = location.Rotation is null ? location.Box! : location.RotateTo(page.ExtraRotation).Box!;
         int left = (int)Math.Floor(box[0] * image.PixelWidth), top = (int)Math.Floor(box[1] * image.PixelHeight);
         int right = (int)Math.Ceiling(box[2] * image.PixelWidth), bottom = (int)Math.Ceiling(box[3] * image.PixelHeight);
         return new CroppedBitmap(image, new Int32Rect(left, top, right - left, bottom - top));

@@ -994,6 +994,249 @@ public sealed class CloudWorkflowTests
         Assert.Equal(2, request);
     }
 
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ScopedWholePageCorrectionUpdatesOneRecordAndPreservesTaskLocalReview(bool manual)
+    {
+        using var folder = new TestFolder();
+        folder.Write("两页整票.pdf", PdfFixture.Invoice(pages: 2));
+        using var store = new Store(folder.Database);
+        var pdf = new Pdfium();
+        bool corrected = false;
+        using var api = new Api(request =>
+        {
+            if (corrected)
+            {
+                Assert.Equal(new[] { 1 }, RequestPages(request));
+                return Invoices([Entry(20, 1, amount: "668.90")]);
+            }
+            return Invoices([Entry(10, 1, amount: "668.00"), Entry(30, 2, amount: "100.00")]);
+        });
+        using var http = new HttpClient(api);
+        var batch = new Batch(store, new NativeRecognizer(pdf), cloud: Cloud(http, pdf));
+        var settings = new JobSettings("", false, false, "", ClassificationSettings.Legacy);
+        var job = batch.Run(store.AddJob(folder.Files, settings), null, default).Job;
+        var a = Assert.Single(store.Rows(job.Id), row => row.SourcePages == "1");
+        var b = Assert.Single(store.Rows(job.Id), row => row.SourcePages == "2");
+        if (manual)
+            batch.CompleteReview(job, a.Id, a.Fields with { InvoiceNumber = PdfFixture.Number(15), TotalAmount = 660m }, "人工核对", categoryChoice: "餐饮");
+        corrected = true;
+        batch.RetryCloud(job, new HashSet<long> { a.Id }, null, default);
+        var rows = store.Rows(job.Id);
+        Assert.Equal(2, rows.Count);
+        var after = Assert.Single(rows, row => row.Id == a.Id);
+        Assert.Equal(PdfFixture.Number(20), after.Automatic!.Fields.InvoiceNumber);
+        Assert.Equal(668.90m, after.Automatic.Fields.TotalAmount);
+        Assert.Equal(b.Fields, Assert.Single(rows, row => row.Id == b.Id).Fields);
+        Assert.Equal(manual ? PdfFixture.Number(15) : PdfFixture.Number(20), after.Fields.InvoiceNumber);
+        if (manual) Assert.Equal("餐饮", after.Category);
+        CheckSheet(store, job, Path.Combine(folder.Root, "纠正后.xlsx"), manual ? 760.00 : 768.90, manual ? 15 : 20, 30);
+
+        var other = batch.Run(store.AddJob(folder.Files, settings), null, default).Job;
+        Assert.All(store.Rows(other.Id), row => Assert.Null(row.Review));
+        CheckSheet(store, other, Path.Combine(folder.Root, "新任务.xlsx"), 768.90, 20, 30);
+        batch.Run(job, null, default);
+        Assert.Equal(2, api.Requests.Count);
+        Assert.Equal(manual ? PdfFixture.Number(15) : PdfFixture.Number(20), store.GetRow(a.Id).Fields.InvoiceNumber);
+    }
+
+    [Theory]
+    [InlineData(90)]
+    [InlineData(180)]
+    [InlineData(270)]
+    public void RotatedCropFollowsTheInvoiceInClassificationAndDerivedFiles(int angle)
+    {
+        using var folder = new TestFolder();
+        folder.Write("左右两票.png", AsymmetricInvoices());
+        using var store = new Store(folder.Database);
+        var pdf = new Pdfium();
+        bool rotated = false;
+        var seen = new List<(int Rotation, bool Left)>();
+        double[] newLeft = angle switch { 90 => [0, 0, 1, .4], 180 => [.6, 0, 1, 1], _ => [0, .6, 1, 1] };
+        using var api = new Api(request =>
+        {
+            var content = request.Body["messages"]![0]!["content"]!.AsArray();
+            string prompt = content[0]!["text"]!.GetValue<string>();
+            if (!prompt.StartsWith("只分类", StringComparison.Ordinal))
+                return Invoices(rotated ? [Entry(20, 1, box: newLeft, amount: "120.00")] :
+                    [Entry(10, 1, box: [0, 0, .4, 1], amount: "100.00"), Entry(30, 1, box: [.6, 0, 1, 1])]);
+            string url = content[2]!["image_url"]!["url"]!.GetValue<string>();
+            byte[] png = Convert.FromBase64String(url[(url.IndexOf(',') + 1)..]);
+            bool left = prompt.Contains(PdfFixture.Number(10), StringComparison.Ordinal) ||
+                prompt.Contains(PdfFixture.Number(15), StringComparison.Ordinal);
+            using var stream = new MemoryStream(png);
+            AssertInvoicePixels(stream, left, rotated ? angle : 0);
+            seen.Add((rotated ? angle : 0, left));
+            return Answer(new { category = left ? "餐饮" : "住宿", items = new[] { left ? "餐费" : "房费" } });
+        });
+        using var http = new HttpClient(api);
+        var batch = new Batch(store, new NativeRecognizer(pdf), cloud: Cloud(http, pdf));
+        var job = batch.Run(store.AddJob(folder.Files, new("", false, false, "")), null, default).Job;
+        var initial = store.Rows(job.Id);
+        var leftRow = Assert.Single(initial, row => row.Category == "餐饮");
+        var rightRow = Assert.Single(initial, row => row.Category == "住宿");
+        batch.CompleteReview(job, leftRow.Id, leftRow.Fields with { InvoiceNumber = PdfFixture.Number(15) }, "人工票号");
+        var renaming = new Renaming(store, new InvoiceSplitter(pdf));
+        var initialPlan = renaming.Plan(job);
+        renaming.Execute(job, initialPlan);
+
+        rotated = true;
+        batch.Run(job, null, default, forceOcrRow: leftRow.Id, forceOcrRotation: angle);
+        var rows = store.Rows(job.Id);
+        Assert.Equal(2, rows.Count);
+        Assert.Equal(PdfFixture.Number(15), store.GetRow(leftRow.Id).Fields.InvoiceNumber);
+        Assert.Equal(PdfFixture.Number(20), store.GetRow(leftRow.Id).Automatic!.Fields.InvoiceNumber);
+        Assert.Equal(PdfFixture.Number(30), store.GetRow(rightRow.Id).Fields.InvoiceNumber);
+        Assert.All(rows, row => Assert.Equal(angle, Assert.Single(row.Locations!).Rotation));
+        Assert.Contains((angle, true), seen);
+        Assert.Contains((angle, false), seen);
+        var after = renaming.Plan(job);
+        renaming.Execute(job, after);
+        Assert.All(initialPlan, old => Assert.False(File.Exists(old.Target)));
+        foreach (var operation in after)
+        {
+            using var stream = File.OpenRead(operation.Target);
+            AssertInvoicePixels(stream, operation.Id == leftRow.Id, angle);
+        }
+        CheckSheet(store, job, Path.Combine(folder.Root, "旋转.xlsx"), 168.90, 15, 30);
+        int requests = api.Requests.Count;
+        batch.Run(job, null, default);
+        Assert.Equal(requests, api.Requests.Count);
+    }
+
+    [Fact]
+    public void OlderCompleteCloudCacheAndHistoricalGuessesAreRefreshedTogether()
+    {
+        using var folder = new TestFolder();
+        byte[] image = AsymmetricInvoices();
+        string path = folder.Write("旧任务.png", image);
+        string hash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(image));
+        using var store = new Store(folder.Database);
+        var pdf = new Pdfium();
+        using var api = new Api(_ => Invoices([Entry(20, 1, box: [0, 0, .4, 1], amount: "668.90")]));
+        using var http = new HttpClient(api);
+        var cloud = Cloud(http, pdf);
+        var batch = new Batch(store, new NativeRecognizer(pdf), cloud: cloud);
+        var job = store.AddJob(folder.Files, new("", false, false, "", ClassificationSettings.Legacy));
+        var a = store.AddRow(job.Id, path);
+        var b = store.AddRow(job.Id, path);
+        InvoiceReading Legacy(int number, decimal amount, double[] box) => new(new(RecognitionState.Cloud, "旧模型", "old-model",
+            Cardinality.Single, new(PdfFixture.Number(number), new DateOnly(2026, 12, 1), amount, PdfFixture.Buyer),
+            [], [], DuplicateEvidence.AllFields), [new(1, box)]);
+        var known = Legacy(10, 668m, [0, 0, .4, 1]);
+        var mistake = Legacy(11, 100m, [.6, 0, 1, 1]);
+        store.SaveCloud(hash, cloud.Version.Replace("cloud-invoice-3/", "cloud-invoice-2/") + "//normal",
+            new([known, mistake], 1, [1], []));
+        store.SaveRow(a with { Hash = hash, Automatic = known.Result, Locations = known.Locations, SourceInvoiceCount = 2,
+            Validation = ValidationState.Qualified });
+        store.SaveRow(b with { Hash = hash, ParentSourceId = a.Id, Automatic = mistake.Result, Locations = mistake.Locations, SourceInvoiceCount = 2,
+            Validation = ValidationState.Qualified });
+        store.SaveJob(job with { Finished = true });
+        batch.CompleteReview(job, a.Id, known.Result.Fields with { InvoiceNumber = PdfFixture.Number(15), TotalAmount = 660m }, "保留人工", categoryChoice: "餐饮");
+        batch.Run(job, null, default);
+        var row = Assert.Single(store.Rows(job.Id));
+        Assert.Equal(a.Id, row.Id);
+        Assert.Equal(PdfFixture.Number(20), row.Automatic!.Fields.InvoiceNumber);
+        Assert.Equal(PdfFixture.Number(15), row.Fields.InvoiceNumber);
+        Assert.Equal("餐饮", row.Category);
+        Assert.True(store.GetRow(b.Id).Superseded);
+        CheckSheet(store, job, Path.Combine(folder.Root, "保留人工.xlsx"), 660.00, 15);
+        batch.Run(job, null, default);
+        var another = batch.Run(store.AddJob(folder.Files, job.Settings), null, default).Job;
+        CheckSheet(store, another, Path.Combine(folder.Root, "升级缓存.xlsx"), 668.90, 20);
+        Assert.Single(api.Requests);
+    }
+
+
+    [Fact]
+    public void AmbiguousWholePageCorrectionAsksModelToLinkTheObservations()
+    {
+        using var folder = new TestFolder();
+        folder.Write("同页两票.png", AsymmetricInvoices());
+        using var store = new Store(folder.Database);
+        var pdf = new Pdfium();
+        bool revised = false;
+        string? reference = null;
+        bool reviewed = false;
+        using var api = new Api(input =>
+        {
+            if (!revised) return Invoices([Entry(10, 1, amount: "100.00"), Entry(30, 1)]);
+            string prompt = input.Body["messages"]![0]!["content"]![0]!["text"]!.GetValue<string>();
+            if (!prompt.Contains("请解决新旧票据", StringComparison.Ordinal))
+                return Invoices([Entry(20, 1, amount: "120.00"), Entry(30, 1)]);
+            reviewed = true;
+            return Invoices([new
+            {
+                invoiceNumber = PdfFixture.Number(20), invoiceDate = "2026-12-01", totalAmount = "120.00",
+                buyerTaxId = PdfFixture.Buyer, locations = new[] { new { page = 1 } }, previousReference = reference
+            }, Entry(30, 1)]);
+        });
+        using var http = new HttpClient(api);
+        var batch = new Batch(store, new NativeRecognizer(pdf), cloud: Cloud(http, pdf, retries: 1));
+        var job = batch.Run(store.AddJob(folder.Files, new("", false, false, "", ClassificationSettings.Legacy)), null, default).Job;
+        var a = Assert.Single(store.Rows(job.Id), row => row.Fields.InvoiceNumber == PdfFixture.Number(10));
+        reference = CloudInvoiceRecognition.ReviewReference(new(a.Automatic!, a.Locations!));
+        revised = true;
+        batch.RetryCloud(job, new HashSet<long> { a.Id }, null, default);
+        Assert.True(reviewed);
+        CheckSheet(store, job, Path.Combine(folder.Root, "关联复核.xlsx"), 188.90, 20, 30);
+        Assert.Equal(PdfFixture.Number(20), store.GetRow(a.Id).Fields.InvoiceNumber);
+    }
+
+    [Fact]
+    public void PdfSplitterKeepsIndependentPageTurnsAfterThePdfNativeDirection()
+    {
+        var pdf = new Pdfium();
+        byte[] original = PdfFixture.Invoice(pages: 2, rotation: 90);
+        using var output = new MemoryStream();
+        new InvoiceSplitter(pdf).Write(original, true, true,
+            [new(1, Rotation: 0), new(2, Rotation: 180)], 90, output, default);
+        Assert.Equal(90, pdf.Render(output.ToArray(), 0).Rotation);
+        Assert.Equal(270, pdf.Render(output.ToArray(), 1).Rotation);
+        Assert.Equal(90, pdf.Render(original, 1).Rotation);
+    }
+
+    private static byte[] AsymmetricInvoices()
+    {
+        const int width = 60, height = 40;
+        var pixels = new byte[width * height * 3];
+        for (int y = 0; y < height; y++)
+        for (int x = 0; x < width; x++)
+        {
+            int index = (y * width + x) * 3;
+            pixels[index] = (byte)(x < 30 ? 220 : 40);
+            pixels[index + 1] = (byte)(y < 20 ? 30 : 180);
+            pixels[index + 2] = (byte)(x < 30 ? x < 12 ? 35 : 200 : x < 48 ? 35 : 200);
+        }
+        var image = BitmapSource.Create(width, height, 96, 96, PixelFormats.Rgb24, null, pixels, width * 3);
+        var encoder = new PngBitmapEncoder();
+        encoder.Frames.Add(BitmapFrame.Create(image));
+        using var stream = new MemoryStream();
+        encoder.Save(stream);
+        return stream.ToArray();
+    }
+
+    private static void AssertInvoicePixels(Stream png, bool left, int angle)
+    {
+        var frame = BitmapFrame.Create(png, BitmapCreateOptions.None, BitmapCacheOption.OnLoad);
+        var rgb = new FormatConvertedBitmap(frame, PixelFormats.Rgb24, null, 0);
+        Assert.Equal(angle is 90 or 270 ? 40 : 24, rgb.PixelWidth);
+        Assert.Equal(angle is 90 or 270 ? 24 : 40, rgb.PixelHeight);
+        var before = new (byte Green, byte Blue)[] { (30, 35), (30, 200), (180, 35), (180, 200) };
+        int[] order = angle switch { 90 => [2, 0, 3, 1], 180 => [3, 2, 1, 0], 270 => [1, 3, 0, 2], _ => [0, 1, 2, 3] };
+        for (int i = 0; i < order.Length; i++)
+        {
+            var pixel = new byte[3];
+            int x = i % 2 == 0 ? 3 : rgb.PixelWidth - 4;
+            int y = i < 2 ? 3 : rgb.PixelHeight - 4;
+            rgb.CopyPixels(new System.Windows.Int32Rect(x, y, 1, 1), pixel, 3, 0);
+            var expected = before[order[i]];
+            Assert.Equal(new byte[] { left ? (byte)220 : (byte)40, expected.Green, expected.Blue }, pixel);
+        }
+    }
+
     private static int[] RequestPages(Input request) => request.Body["messages"]![0]!["content"]!.AsArray()
         .Where(part => part?["type"]?.GetValue<string>() == "text").Skip(1)
         .Select(part => int.Parse(part!["text"]!.GetValue<string>().Split(' ')[^1])).ToArray();

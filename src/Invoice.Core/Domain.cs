@@ -64,7 +64,7 @@ public record DuplicateEvidence(Fields Fields, ConfirmedFields Confirmed, bool B
 public record Recognition(RecognitionState State, string Source, string Version, Cardinality Cardinality,
     Fields Fields, Evidence[] Evidence, string[] Reasons, ConfirmedFields? Confirmed = null, LocalOcrDetails? Local = null, bool ForcedOcr = false, bool ModelMultipleRisk = false, string? OcrRulesVersion = null, bool StoredConflictOnly = false, DuplicateEvidence? RetainedDuplicateEvidence = null,
     ConfirmedFields RetainedNativeConflicts = ConfirmedFields.None, bool RetainedDefiniteMultipleRisk = false,
-    CategoryEvidence? ClassificationEvidence = null, int? OcrRotation = null, string? CloudDiagnostic = null, bool BuyerTaxIdUncertain = false)
+    CategoryEvidence? ClassificationEvidence = null, int? OcrRotation = null, string? CloudDiagnostic = null, bool BuyerTaxIdUncertain = false, string? CloudRulesVersion = null)
 {
     [JsonIgnore] public bool IsTrusted => State is RecognitionState.Native or RecognitionState.Cloud ||
         (State == RecognitionState.LocalConsensus || State == RecognitionState.Review && BuyerTaxIdUncertain) &&
@@ -110,7 +110,7 @@ public record InvoiceRow(long Id, long JobId, string OriginalPath, string Curren
     MoveState Move, ExportState Export, string FileMessage, long? DuplicateContentOf = null, DateTimeOffset? ReadAt = null,
     ClassificationResult? Classification = null, long? ParentSourceId = null, InvoiceLocation[]? Locations = null,
     int SourceInvoiceCount = 1, int SourcePageCount = 1, bool Superseded = false, CloudClassification? SuggestedClassification = null,
-    bool SourceIncomplete = false, bool CloudNeedsContext = false, bool CloudPageProblem = false, ConfirmedFields CloudUncertainFields = ConfirmedFields.None)
+    bool SourceIncomplete = false, bool CloudNeedsContext = false, bool CloudPageProblem = false, ConfirmedFields CloudUncertainFields = ConfirmedFields.None, bool ManualAssociationPending = false, bool CloudMatchPending = false)
 {
     [JsonIgnore] public long SourceId => ParentSourceId ?? Id;
     [JsonIgnore] public string SourcePages => Locations is { Length: > 0 }
@@ -400,7 +400,7 @@ public static class InvoiceRules
 
     private static IEnumerable<DuplicateObservation> DuplicateObservations(InvoiceRow row, int index)
     {
-        if (!row.HasCurrentSource || row.HasUnresolvedMultipleRisk) yield break;
+        if (!row.HasCurrentSource || row.ManualAssociationPending || row.HasUnresolvedMultipleRisk) yield break;
         if (row.HasConfirmed(ConfirmedFields.Identity) && Identity(row.Fields) is { } identity)
         {
             var evidence = row.Review is not null
@@ -450,6 +450,8 @@ public static class InvoiceRules
             return row with { Validation = ValidationState.Pending, Message = automatic!.IsDefiniteMultiple
                 ? "文件含多页或多张发票，仍需确认每张票的字段和来源。"
                 : "识别引擎报告可能含多张发票，请核对整个原件的单票条件。" };
+        if (row.ManualAssociationPending)
+            return row with { Validation = ValidationState.Pending, Message = "人工复核记录与当前页面上的发票尚未明确关联。" };
         if (row.Review is null && automatic?.HasUsableCore != true || row.Hash is null)
             return row with { Validation = ValidationState.Pending, Message = automatic is null ? "尚未处理。" : string.Join(" ", automatic.Reasons) };
         if (FieldProblem(fields) is { } reason)
