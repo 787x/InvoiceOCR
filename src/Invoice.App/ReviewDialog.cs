@@ -8,7 +8,7 @@ namespace Invoice.App;
 
 internal sealed class ReviewDialog : FormDialog
 {
-    private bool singlePageLoaded;
+    private bool canReviewOriginal;
     public Fields? Reviewed { get; private set; }
     public string Note { get; private set; } = "";
     public bool ConfirmedWholeDocument { get; private set; }
@@ -170,7 +170,7 @@ internal sealed class ReviewDialog : FormDialog
         };
         save.Click += (_, _) =>
         {
-            if (!singlePageLoaded)
+            if (!canReviewOriginal)
             {
                 Error("请等待原件加载，并核对发票对应的来源页。");
                 return;
@@ -243,10 +243,15 @@ internal sealed class ReviewDialog : FormDialog
         {
             int page = row.Locations is { Length: > 0 } locations ? locations.Min(location => location.Page) - 1 : 0;
             var render = new PreviewReader(pdf).ForPage(row, page, row.Automatic?.Local?.Image?.ExtraRotation ?? 0);
-            if (await preview.OpenPage(render, page) is not int count) return;
-            singlePageLoaded = count == 1 || row.Locations is { Length: > 0 } &&
+            if (await preview.OpenPage(render, page) is not { } original) return;
+            if (original.IsPartial)
+            {
+                sourcePage.Text = "此原件仅预览首帧，无法完成复核。";
+                return;
+            }
+            canReviewOriginal = original.Count == 1 || row.Locations is { Length: > 0 } &&
                 (!row.CloudPageProblem || row.Locations.Select(location => location.Page).Distinct().Count() == 1);
-            if (count > 1) sourcePage.Text = $"当前来源页 {preview.PageLabel}。完整原件可在结果详情中查看。";
+            if (original.Count > 1) sourcePage.Text = $"当前来源页 {preview.PageLabel}。完整原件可在结果详情中查看。";
         };
         Closed += (_, _) => preview.ClearPage();
         return pane;

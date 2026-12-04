@@ -27,7 +27,7 @@ public partial class PreviewWindow : Window
         row.Locations is { Length: > 0 } pages ? pages.Min(page => page.Page) - 1 : 0);
     private async void OnPreviousPage(object sender, RoutedEventArgs e) => await LoadPage(OriginalPreview.PageIndex - 1);
     private async void OnNextPage(object sender, RoutedEventArgs e) => await LoadPage(OriginalPreview.PageIndex + 1);
-    private Task<int?> LoadPage(int index) => OriginalPreview.OpenPage(reader.ForPage(row, index), index);
+    private Task<PreviewBitmap?> LoadPage(int index) => OriginalPreview.OpenPage(reader.ForPage(row, index), index);
 
     private async void OnSavePage(object sender, RoutedEventArgs e)
     {

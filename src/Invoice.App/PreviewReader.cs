@@ -3,11 +3,13 @@ using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using Invoice.Core;
 using PhotoSauce.MagicScaler;
+using PhotoSauce.NativeCodecs.Libwebp;
 using PixelFormats = System.Windows.Media.PixelFormats;
 
 namespace Invoice.App;
 
-internal sealed record PreviewBitmap(BitmapSource Image, int Count, int? OriginalEdge = null)
+// Count describes the pages that can be navigated, including a lone fallback image for an animation.
+internal sealed record PreviewBitmap(BitmapSource Image, int Count, int? OriginalEdge = null, bool IsPartial = false)
 {
     public int Edge => Math.Max(Image.PixelWidth, Image.PixelHeight);
 }
@@ -38,21 +40,26 @@ internal sealed class PreviewReader(IPdfPageRenderer renderer)
         BitmapSource image;
         int count;
         int? originalEdge = null;
+        bool isPartial = false;
         if (extension.Equals(".pdf", StringComparison.OrdinalIgnoreCase))
         {
             var page = renderer.Render(bytes, index, maxEdge, token);
+            token.ThrowIfCancellationRequested();
             count = page.PageCount;
             image = BitmapSource.Create(page.Width, page.Height, 96, 96, PixelFormats.Bgr32, null, page.Bgra, page.Width * 4);
         }
         else
         {
+            isPartial = OcrImageReader.IsAnimated(bytes);
             bool webp = extension.Equals(".webp", StringComparison.OrdinalIgnoreCase);
             bool tiff = extension.Equals(".tif", StringComparison.OrdinalIgnoreCase) ||
                 extension.Equals(".tiff", StringComparison.OrdinalIgnoreCase);
             if (rotation.HasValue || webp || tiff)
             {
-                var info = ImageFileInfo.Load(bytes);
-                count = tiff ? info.Frames.Count : 1;
+                using var input = new OcrImageReader.CancellableBuffer(bytes, token);
+                var info = ImageFileInfo.Load(input);
+                isPartial |= !tiff && info.Frames.Count > 1;
+                count = isPartial ? 1 : info.Frames.Count;
                 if (rotation.HasValue && (uint)index >= (uint)count)
                     throw new InvalidDataException("无法读取指定图像帧。");
                 int frameIndex = Math.Clamp(index, 0, count - 1);
@@ -64,14 +71,17 @@ internal sealed class PreviewReader(IPdfPageRenderer renderer)
                     Height = Math.Min(maxEdge, originalEdge.Value),
                     ResizeMode = CropScaleMode.Max,
                     OrientationMode = rotation.HasValue || webp ? OrientationMode.Normalize : OrientationMode.Ignore,
-                    DecoderOptions = tiff ? new TiffDecoderOptions(frameIndex..(frameIndex + 1)) : null
+                    DecoderOptions = tiff ? new TiffDecoderOptions(frameIndex..(frameIndex + 1)) :
+                        webp && isPartial ? WebpDecoderOptions.Default with { FrameRange = 0..1 } : null
                 };
-                if (rotation.HasValue) settings.MatteColor = System.Drawing.Color.White;
-                using var input = new MemoryStream(bytes, writable: false);
+                if (rotation.HasValue && !isPartial) settings.MatteColor = System.Drawing.Color.White;
+                token.ThrowIfCancellationRequested();
+                input.Position = 0;
                 using var pipeline = MagicImageProcessor.BuildPipeline(input, settings);
                 pipeline.AddTransform(new PhotoSauce.MagicScaler.Transforms.FormatConversionTransform(
                     PhotoSauce.MagicScaler.PixelFormats.Bgra32bpp));
                 var pixels = pipeline.PixelSource;
+                token.ThrowIfCancellationRequested();
                 int stride = checked(pixels.Width * 4);
                 var buffer = new byte[checked(stride * pixels.Height)];
                 const int rowsPerCopy = 128;
@@ -87,9 +97,12 @@ internal sealed class PreviewReader(IPdfPageRenderer renderer)
             else
             {
                 count = 1;
-                using var input = new MemoryStream(bytes, writable: false);
-                var frame = BitmapDecoder.Create(input, BitmapCreateOptions.DelayCreation, BitmapCacheOption.OnDemand).Frames[0];
+                using var input = new OcrImageReader.CancellableBuffer(bytes, token);
+                var frames = BitmapDecoder.Create(input, BitmapCreateOptions.DelayCreation, BitmapCacheOption.OnDemand).Frames;
+                isPartial |= frames.Count > 1;
+                var frame = frames[0];
                 originalEdge = Math.Max(frame.PixelWidth, frame.PixelHeight);
+                token.ThrowIfCancellationRequested();
                 input.Position = 0;
                 var bitmap = new BitmapImage();
                 bitmap.BeginInit();
@@ -107,6 +120,6 @@ internal sealed class PreviewReader(IPdfPageRenderer renderer)
         token.ThrowIfCancellationRequested();
         if (rotation is int extra && extra % 360 != 0) image = new TransformedBitmap(image, new RotateTransform(extra));
         image.Freeze();
-        return new PreviewBitmap(image, count, originalEdge);
+        return new PreviewBitmap(image, count, originalEdge, isPartial);
     }
 }

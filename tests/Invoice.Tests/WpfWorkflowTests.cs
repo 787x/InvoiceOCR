@@ -3,6 +3,7 @@ using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
@@ -15,6 +16,7 @@ using PixelFormats = System.Windows.Media.PixelFormats;
 
 namespace Invoice.Tests;
 
+[Collection("WPF preview")]
 public sealed class WpfWorkflowTests
 {
     [InteractiveWindows]
@@ -132,6 +134,7 @@ public sealed class WpfWorkflowTests
                     CaptureIfRequested(window);
                     await OpenPreview(vm.Rows.Single(r => r.Name.EndsWith(".webp")), false);
                     await OpenPreview(vm.Rows[0], true);
+                    await CheckAnimationReview();
 
                     grid.SelectedItem = vm.Rows[1];
                     Task review = InDialog(app, "人工复核", async dialog =>
@@ -566,6 +569,35 @@ public sealed class WpfWorkflowTests
                         Assert.Equal(classicBounds, classicPreview.ImageBounds);
                         Click(window, "适合窗口");
                     }
+
+                    async Task CheckAnimationReview()
+                    {
+                        using var images = new TestFolder();
+                        string apng = images.Write("animation.png", Convert.FromBase64String(PreviewTests.AnimatedPng));
+                        string webp = images.Write("animation.webp", Convert.FromBase64String(PreviewTests.AnimatedWebp));
+                        string still = vm.Rows.Single(row => row.Name.EndsWith(".webp")).CurrentPath;
+                        foreach (var (path, partial) in new[] { (apng, true), (webp, true), (still, false) })
+                        {
+                            var row = vm.Rows[0] with { CurrentPath = path, Locations = [new InvoiceLocation(1)] };
+                            var review = new ReviewDialog(row, new Pdfium()) { Owner = window };
+                            var check = InDialog(app, review.Title, async dialog =>
+                            {
+                                await WaitFor(() => ReviewPreview(dialog).Source is not null && (!partial ||
+                                    Children<TextBlock>(dialog).Any(text => text.Text.Contains("仅预览首帧"))));
+                                var owner = new WindowInteropHelper(dialog).Handle;
+                                using var cancel = new CancellationTokenSource();
+                                var dismiss = DismissReviewWarning(owner, cancel.Token);
+                                try { Click(dialog, "保存并重新校验"); }
+                                finally { cancel.Cancel(); }
+                                Assert.Equal(partial, await dismiss);
+                                Assert.Equal(!partial, review.ConfirmedWholeDocument);
+                                Assert.Equal(partial, review.Reviewed is null);
+                                if (partial) dialog.Close();
+                            });
+                            review.ShowDialog();
+                            await check;
+                        }
+                    }
                 }
                 catch (Exception ex) { completed.SetException(ex); }
                 finally
@@ -690,6 +722,38 @@ public sealed class WpfWorkflowTests
 
     [DllImport("user32.dll", EntryPoint = "mouse_event")]
     private static extern void MouseEvent(uint flags, uint x, uint y, uint data, nuint extraInfo);
+
+    private static Task<bool> DismissReviewWarning(nint owner, CancellationToken token) => Task.Run(async () =>
+    {
+        const uint enabledPopup = 6, buttonClick = 0x00F5;
+        const int ok = 1, cancel = 2;
+        try
+        {
+            while (!token.IsCancellationRequested)
+            {
+                var popup = GetWindow(owner, enabledPopup);
+                if (popup != 0 && popup != owner)
+                {
+                    var button = GetDlgItem(popup, ok);
+                    if (button == 0) button = GetDlgItem(popup, cancel);
+                    if (button != 0 && PostMessage(button, buttonClick, 0, 0)) return true;
+                }
+                await Task.Delay(20, token);
+            }
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        return false;
+    });
+
+    [DllImport("user32.dll")]
+    private static extern nint GetWindow(nint window, uint command);
+
+    [DllImport("user32.dll")]
+    private static extern nint GetDlgItem(nint window, int id);
+
+    [DllImport("user32.dll", EntryPoint = "PostMessageW")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool PostMessage(nint window, uint message, nuint wParam, nint lParam);
 
     private static void SetText(Window window, string name, string text) =>
         ((TextBox)window.FindName(name)).Text = text;

@@ -1,4 +1,6 @@
 using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
@@ -10,8 +12,13 @@ using PixelFormats = System.Windows.Media.PixelFormats;
 
 namespace Invoice.Tests;
 
+[Collection("WPF preview")]
 public sealed class PreviewTests
 {
+    // Two 16 x 12 lossless frames, red followed by blue, generated with Pillow.
+    internal const string AnimatedPng = "iVBORw0KGgoAAAANSUhEUgAAABAAAAAMCAIAAADkharWAAAACGFjVEwAAAACAAAAAPONk3AAAAAaZmNUTAAAAAAAAAAQAAAADAAAAAAAAAAAAAEACgAAYtH5jgAAABpJREFUeJxjfMYlwkAKYCJJNcOoBuLAcAhWAHH0ARwe+CtQAAAAGmZjVEwAAAABAAAAEAAAAAwAAAAAAAAAAAABAAoAAPmiE1oAAAAeZmRBVAAAAAJ4nGPkEvnAQApgIkk1w6gG4sBwCFYAhyABJpGFao8AAAAASUVORK5CYII=";
+    internal const string AnimatedWebp = "UklGRogAAABXRUJQVlA4WAoAAAACAAAADwAACwAAQU5JTQYAAAAAAAAAAABBTk1GKgAAAAAAAAAAAA8AAAsAAGQAAAJWUDhMEQAAAC8PwAIAB1CFmpei/4GI6H8AAEFOTUYqAAAAAAAAAAAADwAACwAAZAAAAFZQOEwRAAAALw/AAgAHUIoqFL7/gYjofwAA";
+
     [Theory]
     [InlineData(1000, 600)]
     [InlineData(600, 1000)]
@@ -95,7 +102,7 @@ public sealed class PreviewTests
             Assert.Null(await old);
             Assert.Null(preview.Source);
             newFinish.Set();
-            Assert.Equal(2, await newer);
+            Assert.Equal(2, (await newer)?.Count);
             Assert.Same(current, preview.Source);
             Assert.Equal("2 / 2", preview.PageLabel);
             Assert.Equal(1, preview.Zoom);
@@ -103,6 +110,144 @@ public sealed class PreviewTests
             Assert.Null(preview.Source);
             Assert.Equal("", preview.PageLabel);
         });
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public Task AStaleUpgradeCannotPublishAfterSelectionOrDetachment(bool unload) =>
+        WithLoadedPreview(async (preview, root) =>
+        {
+            var initial = new PreviewBitmap(Bitmap(256, 128), 3);
+            var upgrade = new PreviewBitmap(Bitmap(512, 256), 3);
+            var original = new ControlledUpgrade(initial);
+            Assert.Same(initial, await preview.OpenPage(original.Render, 0));
+            preview.ScrollAt(new Point(210, 120), 1200);
+            var oldToken = await original.Started;
+
+            var latest = new ControlledUpgrade(initial with { Image = Bitmap(256, 128) });
+            var selectionDelay = TimeSpan.FromMilliseconds(75);
+            int skipped = 0;
+            var transient = preview.OpenPage((_, _) =>
+            {
+                Interlocked.Increment(ref skipped);
+                return initial;
+            }, 1, selectionDelay);
+            var selected = preview.OpenPage(latest.Render, 2, selectionDelay);
+            Assert.True(oldToken.IsCancellationRequested);
+            Assert.Null(await transient);
+            Assert.Null(preview.Source);
+            Assert.Equal("正在载入预览…", preview.Status);
+            original.Complete(upgrade); // This renderer deliberately ignores cancellation.
+            Assert.Same(latest.Initial, await selected);
+            Assert.Equal(0, skipped);
+            Assert.Same(latest.Initial.Image, preview.Source);
+            Assert.Equal("3 / 3", preview.PageLabel);
+            Assert.Empty(preview.Status);
+            Assert.Equal(1, preview.Zoom);
+
+            preview.ScrollAt(new Point(210, 120), 1200);
+            var latestToken = await latest.Started;
+            var bounds = preview.ImageBounds;
+            var zoom = preview.Zoom;
+            if (unload)
+            {
+                root.Children.Remove(preview);
+                await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+                Assert.False(preview.IsLoaded);
+            }
+            else preview.ClearPage("选择文件以查看预览");
+            Assert.True(latestToken.IsCancellationRequested);
+            latest.Complete(upgrade);
+            await WaitForRenderSlot();
+
+            Assert.Same(unload ? latest.Initial.Image : null, preview.Source);
+            Assert.Equal(unload ? "3 / 3" : "", preview.PageLabel);
+            Assert.Equal(unload ? "" : "选择文件以查看预览", preview.Status);
+            Assert.Equal(unload ? zoom : 1, preview.Zoom);
+            Assert.Equal(unload ? bounds : Rect.Empty, preview.ImageBounds);
+        });
+
+    [Fact]
+    public Task PendingSelectionLeavesTheRenderSlotFree() => OnSta(async () =>
+    {
+        var preview = new InvoicePreviewControl();
+        var initial = new PreviewBitmap(Bitmap(24, 24), 1);
+        int reads = 0;
+        var pending = preview.OpenPage((_, _) =>
+        {
+            Interlocked.Increment(ref reads);
+            return initial;
+        }, 0, TimeSpan.FromSeconds(30));
+        await WaitForRenderSlot();
+        Assert.False(pending.IsCompleted);
+        Assert.Equal(0, reads);
+        Assert.Same(initial, await preview.OpenPage((_, _) => initial, 0));
+        Assert.Null(await pending);
+    });
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public Task WheelBurstCoalescesAndUpgradeKeepsTheViewUsable(bool fails) =>
+        WithLoadedPreview(async (preview, _) =>
+        {
+            var initial = new PreviewBitmap(Bitmap(256, 128), 3);
+            var upgrade = new PreviewBitmap(Bitmap(2048, 1024), 3);
+            var renderer = new ControlledUpgrade(initial);
+            await preview.OpenPage(renderer.Render, 1);
+            var anchor = new Point(210, 120);
+            for (int i = 0; i < 10; i++) preview.ScrollAt(anchor, 120);
+            Assert.Equal(0, renderer.Upgrades);
+            await renderer.Started;
+
+            preview.PanBy(new Vector(-20, -18));
+            var bounds = preview.ImageBounds;
+            var zoom = preview.Zoom;
+            if (fails) renderer.Fail();
+            else renderer.Complete(upgrade);
+            await WaitForRenderSlot();
+            Assert.Same(fails ? initial.Image : upgrade.Image, preview.Source);
+            Assert.Equal("2 / 3", preview.PageLabel);
+            Assert.Empty(preview.Status);
+            Assert.Equal(zoom, preview.Zoom);
+            Assert.Equal(bounds, preview.ImageBounds);
+            Assert.Equal(1, renderer.Upgrades);
+
+            preview.ScrollAt(anchor, -120);
+            Assert.True(preview.Zoom < zoom);
+            var beforePan = preview.ImageBounds;
+            preview.PanBy(new Vector(22, 16));
+            Assert.NotEqual(beforePan.Location, preview.ImageBounds.Location);
+            preview.Fit();
+            Assert.Equal(1, preview.Zoom);
+            await preview.OpenPage((_, _) => initial, 0);
+            Assert.Equal("1 / 3", preview.PageLabel);
+            Assert.Equal(1, renderer.Upgrades);
+        });
+
+    [Theory]
+    [InlineData("animation.png", AnimatedPng)]
+    [InlineData("animation.webp", AnimatedWebp)]
+    public void FirstAnimationFrameCanBePreviewedButIsNotACompleteOriginal(string name, string base64)
+    {
+        using var folder = new TestFolder();
+        CodecManager.Configure(codecs => codecs.UseLibwebp());
+        var bytes = Convert.FromBase64String(base64);
+        string path = folder.Write(name, bytes);
+        var pdf = new Pdfium();
+        var reader = new PreviewReader(pdf);
+        foreach (int? rotation in new int?[] { null, 0 })
+        {
+            var result = reader.Read(path, 0, default, reviewRotation: rotation);
+            Assert.Equal((1, true), (result.Count, result.IsPartial));
+            Assert.Equal((16, 12), (result.Image.PixelWidth, result.Image.PixelHeight));
+            byte[] pixel = new byte[4];
+            var converted = new FormatConvertedBitmap(result.Image, PixelFormats.Bgra32, null, 0);
+            converted.CopyPixels(new Int32Rect(0, 0, 1, 1), pixel, 4, 0);
+            Assert.Equal(new byte[] { 20, 10, 230, 255 }, pixel);
+        }
+        Assert.Throws<MultipleOcrPagesException>(() => new OcrImageReader(pdf, 0).ReadPage(bytes, false, 1600, 0, default));
     }
 
     [Fact]
@@ -152,6 +297,8 @@ public sealed class PreviewTests
             var upgrade = reader.Read(path, index, default, 3200, rotation);
             Assert.Equal(count, initial.Count);
             Assert.Equal(count, upgrade.Count);
+            Assert.False(initial.IsPartial);
+            Assert.False(upgrade.IsPartial);
             Assert.Equal(low, (initial.Image.PixelWidth, initial.Image.PixelHeight));
             Assert.Equal(high, (upgrade.Image.PixelWidth, upgrade.Image.PixelHeight));
             Assert.Equal(3000, upgrade.OriginalEdge);
@@ -183,7 +330,53 @@ public sealed class PreviewTests
         return output.ToArray();
     }
 
-    private static Task OnSta(Func<Task> action)
+    private static Task WithLoadedPreview(Func<InvoicePreviewControl, Grid, Task> test) => OnSta(async () =>
+    {
+        using var hwnd = new HwndSource(new HwndSourceParameters("Preview test")
+        {
+            Width = 480, Height = 360, WindowStyle = unchecked((int)0x80000000)
+        });
+        var preview = new InvoicePreviewControl();
+        var root = new Grid { Children = { preview } };
+        hwnd.RootVisual = root;
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        Assert.True(preview.IsLoaded);
+        Assert.True(preview.Viewport.ActualWidth > 0);
+        try { await test(preview, root); }
+        finally
+        {
+            preview.ClearPage();
+            hwnd.RootVisual = null;
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        }
+    });
+
+    // A later render completing guarantees the previous worker released the slot and its UI continuation ran.
+    private static Task WaitForRenderSlot() =>
+        new InvoicePreviewControl().OpenPage((_, _) => new PreviewBitmap(Bitmap(12, 12), 1), 0);
+
+    private sealed class ControlledUpgrade(PreviewBitmap initial)
+    {
+        private readonly TaskCompletionSource<CancellationToken> started = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource<PreviewBitmap> result = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int renders;
+
+        public PreviewBitmap Initial => initial;
+        public int Upgrades => Volatile.Read(ref renders) - 1;
+        public Task<CancellationToken> Started => started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        public PreviewBitmap Render(int edge, CancellationToken token)
+        {
+            if (Interlocked.Increment(ref renders) == 1) return initial;
+            started.TrySetResult(token);
+            return result.Task.WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
+        }
+
+        public void Complete(PreviewBitmap bitmap) => result.SetResult(bitmap);
+        public void Fail() => result.SetException(new IOException("高清解码失败"));
+    }
+
+    private static async Task OnSta(Func<Task> action)
     {
         var completed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var thread = new Thread(() =>
@@ -199,6 +392,7 @@ public sealed class PreviewTests
         }) { IsBackground = true };
         thread.SetApartmentState(ApartmentState.STA);
         thread.Start();
-        return completed.Task.WaitAsync(TimeSpan.FromSeconds(15));
+        try { await completed.Task.WaitAsync(TimeSpan.FromSeconds(15)); }
+        finally { Assert.True(thread.Join(TimeSpan.FromSeconds(5))); }
     }
 }

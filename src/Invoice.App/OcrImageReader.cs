@@ -15,7 +15,7 @@ internal sealed class OcrImageReader(IPdfPageRenderer pdf, int rotate) : IOcrIma
     {
         token.ThrowIfCancellationRequested();
         if (isPdf) return pdf.PageCount(snapshot, token);
-        if (Animated(snapshot)) throw new MultipleOcrPagesException();
+        if (IsAnimated(snapshot)) throw new MultipleOcrPagesException();
         return ImageFileInfo.Load(snapshot).Frames.Count;
     }
 
@@ -70,7 +70,7 @@ internal sealed class OcrImageReader(IPdfPageRenderer pdf, int rotate) : IOcrIma
         else
         {
             var info = ImageFileInfo.Load(snapshot);
-            if (Animated(snapshot)) throw new MultipleOcrPagesException();
+            if (IsAnimated(snapshot)) throw new MultipleOcrPagesException();
             pageCount = info.Frames.Count;
             if ((uint)index >= (uint)pageCount) throw new InvalidDataException("无法读取指定图像帧。");
             var frame = info.Frames[index];
@@ -109,7 +109,7 @@ internal sealed class OcrImageReader(IPdfPageRenderer pdf, int rotate) : IOcrIma
             PdfBounds: pdfBounds, PdfRotation: pdfRotation, PageCount: pageCount);
     }
 
-    private sealed class CancellableBuffer : MemoryStream
+    internal sealed class CancellableBuffer : MemoryStream
     {
         private readonly CancellationToken token;
         public CancellableBuffer(CancellationToken token) => this.token = token;
@@ -136,7 +136,7 @@ internal sealed class OcrImageReader(IPdfPageRenderer pdf, int rotate) : IOcrIma
         }
     }
 
-    private static bool Animated(ReadOnlySpan<byte> data)
+    internal static bool IsAnimated(ReadOnlySpan<byte> data)
     {
         // The PNG decoder can expose an APNG as a single frame. Fail closed on its animation chunk.
         if (data.Length >= 8 && data[..8].SequenceEqual(new byte[] { 137, 80, 78, 71, 13, 10, 26, 10 }))

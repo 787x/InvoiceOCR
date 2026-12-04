@@ -348,8 +348,8 @@ public partial class MainWindow : Window
         { Owner = owner }.ShowDialog();
     }
 
-    private Task<int?> Preview(InvoiceRow row, int index) =>
-        classic!.OriginalPreview.OpenPage(new PreviewReader(pdf).ForPage(row, index), index);
+    private Task<PreviewBitmap?> Preview(InvoiceRow row, int index, TimeSpan selectionDelay = default) =>
+        classic!.OriginalPreview.OpenPage(new PreviewReader(pdf).ForPage(row, index), index, selectionDelay);
 
     private static int FirstSourcePage(InvoiceRow row) => row.Locations is { Length: > 0 } pages ? pages.Min(p => p.Page) - 1 : 0;
 
@@ -639,7 +639,8 @@ public partial class MainWindow : Window
             classic.Results.SelectionChanged += async (_, _) =>
             {
                 if (!classicActive) return;
-                if (classic.Results.SelectedItem is InvoiceRow row) await Preview(row, FirstSourcePage(row));
+                if (classic.Results.SelectedItem is InvoiceRow row)
+                    await Preview(row, FirstSourcePage(row), TimeSpan.FromMilliseconds(75));
                 else classic.OriginalPreview.ClearPage("选择文件以查看预览");
             };
             classic.Previous.Click += async (_, _) =>

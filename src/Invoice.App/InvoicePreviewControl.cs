@@ -109,7 +109,7 @@ public sealed class InvoicePreviewControl : UserControl, INotifyPropertyChanged
         {
             window = Window.GetWindow(this);
             if (window is not null) window.Deactivated += OnDeactivated;
-            if (renderer is not null && bitmap is null && work is null) await LoadInitial();
+            if (renderer is not null && bitmap is null && work is null) await LoadBitmap(InitialEdge, initial: true);
             else ScheduleUpgrade();
         };
         Unloaded += (_, _) =>
@@ -121,12 +121,12 @@ public sealed class InvoicePreviewControl : UserControl, INotifyPropertyChanged
         ClearPage("选择文件以查看预览");
     }
 
-    internal async Task<int?> OpenPage(RenderPreview render, int index)
+    internal Task<PreviewBitmap?> OpenPage(RenderPreview render, int index, TimeSpan selectionDelay = default)
     {
         ClearPage("正在载入预览…");
         renderer = render;
         requestedPage = index;
-        return await LoadInitial();
+        return LoadBitmap(InitialEdge, initial: true, selectionDelay);
     }
 
     internal void ClearPage(string message = "")
@@ -134,6 +134,7 @@ public sealed class InvoicePreviewControl : UserControl, INotifyPropertyChanged
         CancelWork();
         renderer = null;
         bitmap = null;
+        surface.ToolTip = null;
         geometry.SetPage(new Size());
         status.Text = message;
         SetPageNumbers(0, 0);
@@ -150,13 +151,7 @@ public sealed class InvoicePreviewControl : UserControl, INotifyPropertyChanged
         pending?.Cancel();
     }
 
-    private async Task<int?> LoadInitial()
-    {
-        var result = await LoadBitmap(InitialEdge, initial: true);
-        return result?.Count;
-    }
-
-    private async Task<PreviewBitmap?> LoadBitmap(int edge, bool initial)
+    private async Task<PreviewBitmap?> LoadBitmap(int edge, bool initial, TimeSpan delay = default)
     {
         if (renderer is not { } render) return null;
         using var request = new CancellationTokenSource();
@@ -164,6 +159,7 @@ public sealed class InvoicePreviewControl : UserControl, INotifyPropertyChanged
         var token = request.Token;
         try
         {
+            if (delay > TimeSpan.Zero) await Task.Delay(delay, token);
             await RenderSlot.WaitAsync(token);
             PreviewBitmap result;
             try { result = await Task.Run(() => render(edge, token), token); }
@@ -175,6 +171,7 @@ public sealed class InvoicePreviewControl : UserControl, INotifyPropertyChanged
                 bitmap = result;
                 geometry.SetPage(new Size(result.Image.PixelWidth, result.Image.PixelHeight));
                 status.Text = "";
+                if (result.IsPartial) surface.ToolTip = "此原件仅预览首帧。";
                 SetPageNumbers(Math.Clamp(requestedPage, 0, result.Count - 1), result.Count);
                 Redraw();
                 ScheduleUpgrade();
@@ -246,7 +243,13 @@ public sealed class InvoicePreviewControl : UserControl, INotifyPropertyChanged
         ScheduleUpgrade();
     }
 
-    private void Fit()
+    internal void PanBy(Vector movement)
+    {
+        geometry.Pan(movement);
+        surface.InvalidateVisual();
+    }
+
+    internal void Fit()
     {
         EndDrag();
         geometry.Fit();
@@ -284,8 +287,7 @@ public sealed class InvoicePreviewControl : UserControl, INotifyPropertyChanged
             {
                 var point = e.GetPosition(surface);
                 dragPoint = point;
-                geometry.Pan(point - previous);
-                surface.InvalidateVisual();
+                PanBy(point - previous);
                 e.Handled = true;
             }
         }
