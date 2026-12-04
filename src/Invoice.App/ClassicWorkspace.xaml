@@ -1,5 +1,6 @@
 <UserControl x:Class="Invoice.App.ClassicWorkspace" xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
-    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" FontSize="13" FontFamily="Segoe UI, Microsoft YaHei UI"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" xmlns:local="clr-namespace:Invoice.App"
+    FontSize="13" FontFamily="Segoe UI, Microsoft YaHei UI"
     Foreground="#173346" Background="#EAF0F4">
     <UserControl.Resources>
         <Style TargetType="Button">
@@ -114,22 +115,16 @@
             <Grid Grid.Row="3">
                 <Grid.ColumnDefinitions><ColumnDefinition Width="1.5*" MinWidth="250"/><ColumnDefinition Width="6"/><ColumnDefinition Width="*" MinWidth="235"/></Grid.ColumnDefinitions>
                 <Border Background="White" BorderBrush="#D2DFE7" BorderThickness="1">
-                    <DockPanel>
-                        <WrapPanel DockPanel.Dock="Top" Margin="8,5,8,0">
-                            <TextBlock Text="原始发票" FontWeight="SemiBold" VerticalAlignment="Center" Margin="0,0,8,4"/>
-                            <Button x:Name="Previous" Content="上一页" IsEnabled="{Binding HasPreviousPage}"/>
-                            <TextBlock Text="{Binding PageLabel}" VerticalAlignment="Center" Margin="2,0,9,4"/>
-                            <Button x:Name="Next" Content="下一页" IsEnabled="{Binding HasNextPage}"/>
-                            <CheckBox x:Name="Zoom" Content="实际尺寸" VerticalAlignment="Center" Margin="3,0,0,4" Checked="OnZoom" Unchecked="OnZoom"/>
-                        </WrapPanel>
-                        <Grid Background="#F1F5F8">
-                            <ScrollViewer x:Name="PreviewScroll" HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Disabled">
-                                <Image x:Name="DocumentImage" Source="{Binding Preview}" Stretch="Uniform" Margin="5"/>
-                            </ScrollViewer>
-                            <TextBlock Text="{Binding PreviewMessage}" TextWrapping="Wrap" Margin="12"
-                                       HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                        </Grid>
-                    </DockPanel>
+                    <local:InvoicePreviewControl x:Name="OriginalPreview" Background="#F1F5F8">
+                        <local:InvoicePreviewControl.PageTools>
+                            <WrapPanel>
+                                <TextBlock Text="原始发票" FontWeight="SemiBold" VerticalAlignment="Center" Margin="0,0,8,4"/>
+                                <Button x:Name="Previous" Content="上一页" IsEnabled="{Binding HasPreviousPage, ElementName=OriginalPreview}"/>
+                                <TextBlock Text="{Binding PageLabel, ElementName=OriginalPreview}" VerticalAlignment="Center" Margin="2,0,9,4"/>
+                                <Button x:Name="Next" Content="下一页" IsEnabled="{Binding HasNextPage, ElementName=OriginalPreview}"/>
+                            </WrapPanel>
+                        </local:InvoicePreviewControl.PageTools>
+                    </local:InvoicePreviewControl>
                 </Border>
                 <GridSplitter Grid.Column="1" Width="6" HorizontalAlignment="Stretch" Background="Transparent"/>
                 <Border Grid.Column="2" Background="White" BorderBrush="#D2DFE7" BorderThickness="1">

@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Windows;
 using System.Windows.Controls;
@@ -115,9 +116,7 @@ public sealed class WpfWorkflowTests
                     {
                         Assert.Contains(Children<TextBlock>(dialog), text => text.Text.StartsWith("待复核 1 /"));
                         await WaitFor(() => ReviewPreview(dialog).Source is not null);
-                        double fittedWidth = ReviewPreview(dialog).Width;
-                        Click(dialog, "放大 150%");
-                        Assert.True(ReviewPreview(dialog).Width > fittedWidth);
+                        await ExercisePreviewMouse(dialog, ReviewPreview(dialog), verifyUpgrade: true);
                         Click(dialog, "稍后复核");
                     });
                     Click(window, "继续上次任务");
@@ -197,11 +196,13 @@ public sealed class WpfWorkflowTests
                     taskTools.IsExpanded = false;
                     await ChangeLayout(1);
                     Assert.Equal(Visibility.Visible, ((FrameworkElement)window.FindName("ClassicHost")).Visibility);
-                    await WaitFor(() => vm.Preview is BitmapSource);
+                    var classic = Assert.IsType<ClassicWorkspace>(((ContentControl)window.FindName("ClassicHost")).Content);
+                    await WaitFor(() => classic.OriginalPreview.Source is not null);
+                    await ExercisePreviewMouse(window, classic.OriginalPreview);
+                    await CheckPageNavigation(classic.OriginalPreview);
                     CaptureIfRequested(window, "-classic");
                     await ChangeCategory("交通");
                     Assert.Equal("交通", vm.Rows[0].Category);
-                    var classic = Assert.IsType<ClassicWorkspace>(((ContentControl)window.FindName("ClassicHost")).Content);
                     classic.CategoryFilter.SelectedItem = "交通";
                     Assert.Single(classic.Results.Items.OfType<InvoiceRow>());
                     classic.CategoryFilter.SelectedIndex = 0;
@@ -518,15 +519,52 @@ public sealed class WpfWorkflowTests
                         {
                             try
                             {
-                                await WaitFor(() => vm.Preview is BitmapSource || vm.PreviewMessage.StartsWith("无法预览"));
-                                Assert.True(vm.Preview is BitmapSource, vm.PreviewMessage);
+                                var original = Children<InvoicePreviewControl>(dialog).Single();
+                                await WaitFor(() => original.Source is not null || original.Status.StartsWith("无法预览"));
+                                Assert.True(original.Source is not null, original.Status);
                                 Assert.Contains("购买方税号", vm.Detail);
+                                if (capture) await ExercisePreviewMouse(dialog, original);
                                 if (capture) CaptureIfRequested(dialog, "-preview");
                             }
                             finally { dialog.Close(); }
                         });
                         Click(window, "查看原件和详情");
                         await preview;
+                    }
+
+                    async Task CheckPageNavigation(InvoicePreviewControl classicPreview)
+                    {
+                        using var pages = new TestFolder();
+                        string path = pages.Write("pages.pdf", PdfFixture.Invoice(pages: 2));
+                        var row = vm.Rows[0] with { CurrentPath = path, Locations = null, Automatic = null };
+                        classicPreview.ScrollAt(classicPreview.ImageBounds.Location, 240);
+                        var classicBounds = classicPreview.ImageBounds;
+                        var classicBitmap = classicPreview.Source;
+                        var detail = new PreviewWindow(vm, row, new Pdfium()) { Owner = window };
+                        var navigation = InDialog(app, detail.Title, async dialog =>
+                        {
+                            try
+                            {
+                                var original = detail.OriginalPreview;
+                                await WaitFor(() => original.PageLabel == "1 / 2");
+                                var buttons = Children<Button>(dialog).ToArray();
+                                Assert.False(buttons.Single(b => Equals(b.Content, "上一页")).IsEnabled);
+                                Assert.True(buttons.Single(b => Equals(b.Content, "另存当前页…")).IsEnabled);
+                                original.ScrollAt(original.ImageBounds.Location, 360);
+                                Click(dialog, "下一页");
+                                await WaitFor(() => original.PageLabel == "2 / 2");
+                                Assert.Equal(1, original.Zoom);
+                                Assert.False(buttons.Single(b => Equals(b.Content, "下一页")).IsEnabled);
+                                Click(dialog, "上一页");
+                            }
+                            finally { dialog.Close(); }
+                        });
+                        detail.ShowDialog();
+                        await navigation;
+                        Assert.Null(detail.OriginalPreview.Source);
+                        Assert.Same(classicBitmap, classicPreview.Source);
+                        Assert.Equal(classicBounds, classicPreview.ImageBounds);
+                        Click(window, "适合窗口");
                     }
                 }
                 catch (Exception ex) { completed.SetException(ex); }
@@ -573,8 +611,85 @@ public sealed class WpfWorkflowTests
         encoder.Save(stream);
     }
 
-    private static Image ReviewPreview(Window window) => Children<Image>(window).Single(image =>
-        System.Windows.Automation.AutomationProperties.GetName(image) == "发票原件");
+    private static InvoicePreviewControl ReviewPreview(Window window) => Children<InvoicePreviewControl>(window).Single();
+
+    private static async Task ExercisePreviewMouse(Window window, InvoicePreviewControl preview, bool verifyUpgrade = false)
+    {
+        const uint leftDown = 0x0002, leftUp = 0x0004, wheel = 0x0800;
+        window.Activate();
+        await WaitFor(() => !preview.ImageBounds.IsEmpty);
+        var fitted = preview.ImageBounds;
+        var viewport = preview.Viewport;
+        var center = new Point(fitted.X + fitted.Width / 2, fitted.Y + fitted.Height / 2);
+        var anchor = center + new Vector(8, -6);
+        MoveTo(center);
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        MoveTo(anchor);
+        if (!window.IsActive)
+        {
+            MouseEvent(leftDown, 0, 0, 0, 0);
+            MouseEvent(leftUp, 0, 0, 0, 0);
+            await WaitFor(() => window.IsActive);
+        }
+        await WaitFor(() => viewport.IsMouseOver);
+        MouseEvent(wheel, 0, 0, 480, 0);
+        await WaitFor(() => preview.Zoom > 1);
+        Assert.Equal(Math.Pow(1.15, 4), preview.Zoom, 8);
+        var zoomed = preview.ImageBounds;
+        if (zoomed.Width > viewport.ActualWidth)
+            Assert.InRange(Math.Abs((zoomed.X + (anchor.X - fitted.X) / fitted.Width * zoomed.Width) - anchor.X), 0, 1.5);
+        if (zoomed.Height > viewport.ActualHeight)
+            Assert.InRange(Math.Abs((zoomed.Y + (anchor.Y - fitted.Y) / fitted.Height * zoomed.Height) - anchor.Y), 0, 1.5);
+
+        if (verifyUpgrade)
+        {
+            var before = preview.Source;
+            MouseEvent(wheel, 0, 0, 1920, 0);
+            await WaitFor(() => preview.Zoom == 10);
+            var magnified = preview.ImageBounds;
+            await WaitFor(() => preview.Source != before);
+            Assert.True(Math.Max(preview.Source!.PixelWidth, preview.Source.PixelHeight) > 1600);
+            Assert.Equal(magnified, preview.ImageBounds);
+        }
+
+        try
+        {
+            MouseEvent(leftDown, 0, 0, 0, 0);
+            await WaitFor(() => viewport.IsMouseCaptured);
+            var before = preview.ImageBounds;
+            MoveTo(anchor + new Vector(25, 24));
+            await WaitFor(() => preview.ImageBounds.Location != before.Location);
+        }
+        finally { MouseEvent(leftUp, 0, 0, 0, 0); }
+        await WaitFor(() => !viewport.IsMouseCaptured);
+        var dragged = preview.ImageBounds;
+        MoveTo(center);
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        Assert.Equal(dragged, preview.ImageBounds);
+        MouseEvent(leftDown, 0, 0, 0, 0);
+        MouseEvent(leftUp, 0, 0, 0, 0);
+        MouseEvent(leftDown, 0, 0, 0, 0);
+        MouseEvent(leftUp, 0, 0, 0, 0);
+        await WaitFor(() => preview.Zoom == 1);
+        Assert.Equal(fitted, preview.ImageBounds);
+        MouseEvent(wheel, 0, 0, 240, 0);
+        await WaitFor(() => preview.Zoom > 1);
+        Click(window, "适合窗口");
+        Assert.Equal(fitted, preview.ImageBounds);
+
+        void MoveTo(Point point)
+        {
+            Point screen = viewport.PointToScreen(point);
+            Assert.True(SetCursorPos((int)Math.Round(screen.X), (int)Math.Round(screen.Y)));
+        }
+    }
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool SetCursorPos(int x, int y);
+
+    [DllImport("user32.dll", EntryPoint = "mouse_event")]
+    private static extern void MouseEvent(uint flags, uint x, uint y, uint data, nuint extraInfo);
 
     private static void SetText(Window window, string name, string text) =>
         ((TextBox)window.FindName(name)).Text = text;

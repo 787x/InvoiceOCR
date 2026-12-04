@@ -7,71 +7,106 @@ using PixelFormats = System.Windows.Media.PixelFormats;
 
 namespace Invoice.App;
 
+internal sealed record PreviewBitmap(BitmapSource Image, int Count, int? OriginalEdge = null)
+{
+    public int Edge => Math.Max(Image.PixelWidth, Image.PixelHeight);
+}
+
+internal delegate PreviewBitmap RenderPreview(int maxEdge, CancellationToken token);
+
 internal sealed class PreviewReader(IPdfPageRenderer renderer)
 {
-    public (BitmapSource Image, int Count) Read(string path, int index, CancellationToken token, int maxEdge = 1600, int? reviewRotation = null)
+    public RenderPreview ForPage(InvoiceRow row, int index, int? fallbackRotation = null) => ForPage(row.CurrentPath, index,
+        row.Locations?.FirstOrDefault(location => location.Page == index + 1)?.Rotation ??
+        row.Automatic?.OcrRotation ?? fallbackRotation);
+
+    public RenderPreview ForPage(string path, int index, int? rotation)
     {
-        byte[] bytes = Batch.ReadSnapshot(path, token);
-        string extension = Path.GetExtension(path);
+        // Keep a single snapshot for the displayed page and its resolution upgrades.
+        byte[]? snapshot = null;
+        return (edge, token) => Decode(snapshot ??= Batch.ReadSnapshot(path, token),
+            Path.GetExtension(path), index, token, edge, rotation);
+    }
+
+    public PreviewBitmap Read(string path, int index, CancellationToken token, int maxEdge = 1600, int? reviewRotation = null) =>
+        ForPage(path, index, reviewRotation)(maxEdge, token);
+
+    private PreviewBitmap Decode(byte[] bytes, string extension, int index, CancellationToken token, int maxEdge, int? rotation)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxEdge);
+        token.ThrowIfCancellationRequested();
+        BitmapSource image;
+        int count;
+        int? originalEdge = null;
         if (extension.Equals(".pdf", StringComparison.OrdinalIgnoreCase))
         {
             var page = renderer.Render(bytes, index, maxEdge, token);
-            BitmapSource image = BitmapSource.Create(page.Width, page.Height, 96, 96, PixelFormats.Bgr32, null, page.Bgra, page.Width * 4);
-            if (reviewRotation is int extra && extra % 360 != 0) image = new TransformedBitmap(image, new RotateTransform(extra));
-            image.Freeze();
-            return (image, page.PageCount);
+            count = page.PageCount;
+            image = BitmapSource.Create(page.Width, page.Height, 96, 96, PixelFormats.Bgr32, null, page.Bgra, page.Width * 4);
         }
-        if (reviewRotation is int rotation)
+        else
         {
-            var prepared = new OcrImageReader(renderer, rotation).ReadPage(bytes, false, maxEdge, index, token);
-            using var normalized = new MemoryStream(prepared.Png);
-            var frame = BitmapFrame.Create(normalized, BitmapCreateOptions.PreservePixelFormat, BitmapCacheOption.OnLoad);
-            frame.Freeze();
-            return (frame, prepared.PageCount);
+            bool webp = extension.Equals(".webp", StringComparison.OrdinalIgnoreCase);
+            bool tiff = extension.Equals(".tif", StringComparison.OrdinalIgnoreCase) ||
+                extension.Equals(".tiff", StringComparison.OrdinalIgnoreCase);
+            if (rotation.HasValue || webp || tiff)
+            {
+                var info = ImageFileInfo.Load(bytes);
+                count = tiff ? info.Frames.Count : 1;
+                if (rotation.HasValue && (uint)index >= (uint)count)
+                    throw new InvalidDataException("无法读取指定图像帧。");
+                int frameIndex = Math.Clamp(index, 0, count - 1);
+                var frame = info.Frames[frameIndex];
+                originalEdge = Math.Max(frame.Width, frame.Height);
+                var settings = new ProcessImageSettings
+                {
+                    Width = Math.Min(maxEdge, originalEdge.Value),
+                    Height = Math.Min(maxEdge, originalEdge.Value),
+                    ResizeMode = CropScaleMode.Max,
+                    OrientationMode = rotation.HasValue || webp ? OrientationMode.Normalize : OrientationMode.Ignore,
+                    DecoderOptions = tiff ? new TiffDecoderOptions(frameIndex..(frameIndex + 1)) : null
+                };
+                if (rotation.HasValue) settings.MatteColor = System.Drawing.Color.White;
+                using var input = new MemoryStream(bytes, writable: false);
+                using var pipeline = MagicImageProcessor.BuildPipeline(input, settings);
+                pipeline.AddTransform(new PhotoSauce.MagicScaler.Transforms.FormatConversionTransform(
+                    PhotoSauce.MagicScaler.PixelFormats.Bgra32bpp));
+                var pixels = pipeline.PixelSource;
+                int stride = checked(pixels.Width * 4);
+                var buffer = new byte[checked(stride * pixels.Height)];
+                const int rowsPerCopy = 128;
+                for (int y = 0; y < pixels.Height; y += rowsPerCopy)
+                {
+                    token.ThrowIfCancellationRequested();
+                    int rows = Math.Min(rowsPerCopy, pixels.Height - y);
+                    pixels.CopyPixels(new System.Drawing.Rectangle(0, y, pixels.Width, rows),
+                        stride, buffer.AsSpan(y * stride, rows * stride));
+                }
+                image = BitmapSource.Create(pixels.Width, pixels.Height, 96, 96, PixelFormats.Bgra32, null, buffer, stride);
+            }
+            else
+            {
+                count = 1;
+                using var input = new MemoryStream(bytes, writable: false);
+                var frame = BitmapDecoder.Create(input, BitmapCreateOptions.DelayCreation, BitmapCacheOption.OnDemand).Frames[0];
+                originalEdge = Math.Max(frame.PixelWidth, frame.PixelHeight);
+                input.Position = 0;
+                var bitmap = new BitmapImage();
+                bitmap.BeginInit();
+                bitmap.CacheOption = BitmapCacheOption.OnLoad;
+                if (originalEdge > maxEdge)
+                {
+                    if (frame.PixelWidth >= frame.PixelHeight) bitmap.DecodePixelWidth = maxEdge;
+                    else bitmap.DecodePixelHeight = maxEdge;
+                }
+                bitmap.StreamSource = input;
+                bitmap.EndInit();
+                image = bitmap;
+            }
         }
-        using var input = new MemoryStream(bytes);
-        if (extension.Equals(".webp", StringComparison.OrdinalIgnoreCase))
-        {
-            using var png = new MemoryStream();
-            var settings = new ProcessImageSettings { Width = 1600, Height = 1600, ResizeMode = CropScaleMode.Max };
-            settings.TrySetEncoderFormat(ImageMimeTypes.Png);
-            MagicImageProcessor.ProcessImage(input, png, settings);
-            png.Position = 0;
-            return (Frame(png), 1);
-        }
-        if (extension.Equals(".tiff", StringComparison.OrdinalIgnoreCase) || extension.Equals(".tif", StringComparison.OrdinalIgnoreCase))
-        {
-            var decoder = BitmapDecoder.Create(input, BitmapCreateOptions.IgnoreColorProfile, BitmapCacheOption.OnDemand);
-            int count = decoder.Frames.Count;
-            BitmapSource frame = decoder.Frames[Math.Clamp(index, 0, count - 1)];
-            double scale = 1600d / Math.Max(frame.PixelWidth, frame.PixelHeight);
-            if (scale < 1) frame = new TransformedBitmap(frame, new ScaleTransform(scale, scale));
-            var copy = BitmapSource.Create(frame.PixelWidth, frame.PixelHeight, 96, 96, PixelFormats.Bgra32, null,
-                Pixels(frame), frame.PixelWidth * 4);
-            copy.Freeze();
-            return (copy, count);
-        }
-        return (Frame(input), 1);
-    }
-
-    private static BitmapImage Frame(Stream input)
-    {
-        var image = new BitmapImage();
-        image.BeginInit();
-        image.CacheOption = BitmapCacheOption.OnLoad;
-        image.DecodePixelWidth = 1600;
-        image.StreamSource = input;
-        image.EndInit();
+        token.ThrowIfCancellationRequested();
+        if (rotation is int extra && extra % 360 != 0) image = new TransformedBitmap(image, new RotateTransform(extra));
         image.Freeze();
-        return image;
-    }
-
-    private static byte[] Pixels(BitmapSource frame)
-    {
-        var converted = new FormatConvertedBitmap(frame, PixelFormats.Bgra32, null, 0);
-        int stride = frame.PixelWidth * 4;
-        var pixels = new byte[checked(stride * frame.PixelHeight)];
-        converted.CopyPixels(pixels, stride, 0);
-        return pixels;
+        return new PreviewBitmap(image, count, originalEdge);
     }
 }
