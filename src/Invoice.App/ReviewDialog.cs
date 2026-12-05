@@ -2,22 +2,13 @@ using System.Globalization;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
-using System.Windows.Media.Imaging;
 using Invoice.Core;
 
 namespace Invoice.App;
 
 internal sealed class ReviewDialog : FormDialog
 {
-    private readonly Image document = new() { Stretch = Stretch.Uniform, HorizontalAlignment = HorizontalAlignment.Center };
-    private readonly ScrollViewer preview = new()
-    {
-        HorizontalScrollBarVisibility = ScrollBarVisibility.Auto, VerticalScrollBarVisibility = ScrollBarVisibility.Auto
-    };
-    private readonly TextBlock previewStatus = new() { Text = "正在载入原件…", TextWrapping = TextWrapping.Wrap };
-    private readonly CancellationTokenSource loading = new();
-    private double zoom = 1;
-    private bool singlePageLoaded;
+    private bool canReviewOriginal;
     public Fields? Reviewed { get; private set; }
     public string Note { get; private set; } = "";
     public bool ConfirmedWholeDocument { get; private set; }
@@ -179,7 +170,7 @@ internal sealed class ReviewDialog : FormDialog
         };
         save.Click += (_, _) =>
         {
-            if (!singlePageLoaded)
+            if (!canReviewOriginal)
             {
                 Error("请等待原件加载，并核对发票对应的来源页。");
                 return;
@@ -243,53 +234,27 @@ internal sealed class ReviewDialog : FormDialog
     private DockPanel OriginalPane(InvoiceRow row, IPdfPageRenderer pdf)
     {
         var pane = new DockPanel { Background = Brushes.WhiteSmoke };
-        var controls = new WrapPanel { Margin = new Thickness(6, 4, 0, 0) };
-        DockPanel.SetDock(controls, Dock.Top);
-        pane.Children.Add(controls);
-        AddZoom("适合窗口", 1);
-        AddZoom("放大 150%", 1.5);
-        AddZoom("放大 240%", 2.4);
-        DockPanel.SetDock(previewStatus, Dock.Top);
-        pane.Children.Add(previewStatus);
-        AutomationName(document, "发票原件");
-        preview.Content = document;
-        preview.SizeChanged += (_, _) => ResizeDocument();
+        var preview = new InvoicePreviewControl();
+        var sourcePage = new TextBlock { TextWrapping = TextWrapping.Wrap, Margin = new Thickness(5, 2, 5, 0) };
+        DockPanel.SetDock(sourcePage, Dock.Top);
+        pane.Children.Add(sourcePage);
         pane.Children.Add(preview);
         Loaded += async (_, _) =>
         {
-            var token = loading.Token;
-            try
+            int page = row.Locations is { Length: > 0 } locations ? locations.Min(location => location.Page) - 1 : 0;
+            var render = new PreviewReader(pdf).ForPage(row, page, row.Automatic?.Local?.Image?.ExtraRotation ?? 0);
+            if (await preview.OpenPage(render, page) is not { } original) return;
+            if (original.IsPartial)
             {
-                int page = row.Locations is { Length: > 0 } locations ? locations.Min(location => location.Page) - 1 : 0;
-                var source = await Task.Run(() => new PreviewReader(pdf).Read(row.CurrentPath, page, token,
-                    maxEdge: 2400, reviewRotation: row.Automatic?.OcrRotation ?? row.Automatic?.Local?.Image?.ExtraRotation ?? 0), token);
-                if (token.IsCancellationRequested) return;
-                document.Source = source.Image;
-                singlePageLoaded = source.Count == 1 || row.Locations is { Length: > 0 } &&
-                    (!row.CloudPageProblem || row.Locations.Select(location => location.Page).Distinct().Count() == 1);
-                previewStatus.Text = source.Count > 1 ? $"当前来源页 {page + 1} / {source.Count}。完整原件可在结果详情中查看。" : "";
-                ResizeDocument();
+                sourcePage.Text = "此原件仅预览首帧，无法完成复核。";
+                return;
             }
-            catch (OperationCanceledException) when (token.IsCancellationRequested) { }
-            catch (Exception ex) { if (!token.IsCancellationRequested) previewStatus.Text = $"无法预览原件：{ex.Message}"; }
+            canReviewOriginal = original.Count == 1 || row.Locations is { Length: > 0 } &&
+                (!row.CloudPageProblem || row.Locations.Select(location => location.Page).Distinct().Count() == 1);
+            if (original.Count > 1) sourcePage.Text = $"当前来源页 {preview.PageLabel}。完整原件可在结果详情中查看。";
         };
-        Closed += (_, _) => { loading.Cancel(); loading.Dispose(); };
+        Closed += (_, _) => preview.ClearPage();
         return pane;
-
-        void AddZoom(string text, double scale)
-        {
-            var button = new Button { Content = text };
-            button.Click += (_, _) => { zoom = scale; ResizeDocument(); };
-            controls.Children.Add(button);
-        }
-    }
-
-    private void ResizeDocument()
-    {
-        if (document.Source is not BitmapSource source || preview.ActualWidth <= 20 || preview.ActualHeight <= 20) return;
-        double fit = Math.Min((preview.ActualWidth - 18) / source.PixelWidth, (preview.ActualHeight - 18) / source.PixelHeight);
-        document.Width = source.PixelWidth * fit * zoom;
-        document.Height = source.PixelHeight * fit * zoom;
     }
 
     private static Choice Candidate(OcrReading? reading, ReviewField field) =>

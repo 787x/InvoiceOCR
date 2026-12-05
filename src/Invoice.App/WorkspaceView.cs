@@ -1,6 +1,5 @@
 using System.ComponentModel;
 using System.Globalization;
-using System.Windows.Media;
 using Invoice.Core;
 
 namespace Invoice.App;
@@ -53,14 +52,6 @@ public sealed class WorkspaceView : INotifyPropertyChanged
     public int Processed { get; private set; }
     public int ProgressMaximum { get; private set; } = 1;
     public bool Indeterminate { get; private set; }
-    public ImageSource? Preview { get; private set; }
-    public string PreviewMessage { get; private set; } = "选择文件以查看预览";
-    public int PageIndex { get; private set; }
-    private int PageCount { get; set; }
-    public bool HasMultiplePages => PageCount > 1;
-    public bool HasPreviousPage => PageIndex > 0;
-    public bool HasNextPage => PageIndex + 1 < PageCount;
-    public string PageLabel => PageCount == 0 ? "" : $"{PageIndex + 1} / {PageCount}";
     public string Detail => Selected is { } row ? Describe(row) : "选择文件以查看字段和处理记录。";
 
     public void Load(Job? job, IReadOnlyList<InvoiceRow> rows)
@@ -136,15 +127,6 @@ public sealed class WorkspaceView : INotifyPropertyChanged
             warnings.Count > 0 ? "扫描结束，请查看提示。" : "处理完成，可复核、导出或重命名。";
         Status(string.Join(" ", warnings.Prepend(message)));
     }
-    public void ShowPage(ImageSource? image, string message, int index, int count)
-    {
-        Preview = image;
-        PreviewMessage = message;
-        PageIndex = index;
-        PageCount = count;
-        Refresh();
-    }
-
     internal static string DescribeLocal(Recognition recognition)
     {
         var local = recognition.Local;

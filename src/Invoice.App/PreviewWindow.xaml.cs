@@ -3,37 +3,36 @@ using System.Security.Cryptography;
 using Microsoft.Win32;
 using System.Windows;
 using System.Windows.Controls;
-using System.Windows.Media;
 using Invoice.Core;
 
 namespace Invoice.App;
 
 public partial class PreviewWindow : Window
 {
-    private readonly WorkspaceView view;
     private readonly InvoiceRow row;
-    private readonly Func<InvoiceRow, int, Task> load;
+    private readonly PreviewReader reader;
     private readonly int extractionEdge;
 
-    public PreviewWindow(WorkspaceView view, InvoiceRow row, Func<InvoiceRow, int, Task> load, int extractionEdge = 2560)
+    public PreviewWindow(WorkspaceView view, InvoiceRow row, IPdfPageRenderer pdf, int extractionEdge = 2560)
     {
-        this.view = view;
         this.row = row;
-        this.load = load;
+        reader = new PreviewReader(pdf);
         this.extractionEdge = extractionEdge;
         InitializeComponent();
         DataContext = view;
+        Closed += (_, _) => OriginalPreview.ClearPage();
     }
 
-    private async void OnLoaded(object sender, RoutedEventArgs e) => await load(row,
+    private async void OnLoaded(object sender, RoutedEventArgs e) => await LoadPage(
         row.Locations is { Length: > 0 } pages ? pages.Min(page => page.Page) - 1 : 0);
-    private async void OnPreviousPage(object sender, RoutedEventArgs e) => await load(row, view.PageIndex - 1);
-    private async void OnNextPage(object sender, RoutedEventArgs e) => await load(row, view.PageIndex + 1);
+    private async void OnPreviousPage(object sender, RoutedEventArgs e) => await LoadPage(OriginalPreview.PageIndex - 1);
+    private async void OnNextPage(object sender, RoutedEventArgs e) => await LoadPage(OriginalPreview.PageIndex + 1);
+    private Task<PreviewBitmap?> LoadPage(int index) => OriginalPreview.OpenPage(reader.ForPage(row, index), index);
 
     private async void OnSavePage(object sender, RoutedEventArgs e)
     {
-        if (!view.HasMultiplePages || sender is not Button button) return;
-        int index = view.PageIndex;
+        if (!OriginalPreview.HasMultiplePages || sender is not Button button) return;
+        int index = OriginalPreview.PageIndex;
         var picker = new SaveFileDialog
         {
             FileName = $"{Path.GetFileNameWithoutExtension(row.Name)}-第{index + 1}页.png",
@@ -56,7 +55,7 @@ public partial class PreviewWindow : Window
         finally
         {
             Closed -= Cancel;
-            button.SetCurrentValue(IsEnabledProperty, view.HasMultiplePages);
+            button.SetCurrentValue(IsEnabledProperty, OriginalPreview.HasMultiplePages);
         }
 
         void Cancel(object? window, EventArgs args) => cancellation.Cancel();
@@ -83,14 +82,5 @@ public partial class PreviewWindow : Window
             File.Move(temp, target);
         }
         finally { if (File.Exists(temp)) File.Delete(temp); }
-    }
-
-    private void OnZoom(object sender, RoutedEventArgs e)
-    {
-        if (DocumentImage is null) return;
-        bool actual = Zoom.IsChecked == true;
-        DocumentImage.Stretch = actual ? Stretch.None : Stretch.Uniform;
-        PreviewScroll.VerticalScrollBarVisibility = PreviewScroll.HorizontalScrollBarVisibility =
-            actual ? ScrollBarVisibility.Auto : ScrollBarVisibility.Disabled;
     }
 }

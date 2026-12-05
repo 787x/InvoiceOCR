@@ -18,7 +18,6 @@ public partial class MainWindow : Window
     private static readonly string[] StatusChoices = ["全部状态", "合格", "购买方税号不匹配", "待 OCR", "待人工复核", "重复／冲突",
         "读取或解析失败", "文件状态已变化", "已重命名", "文件操作失败", "文件操作待恢复", "Excel 需重新导出", "待处理", "文件名需处理"];
     private CancellationTokenSource? batchCancellation;
-    private CancellationTokenSource? previewCancellation;
     private Preferences preferences = new();
     private ClassicWorkspace? classic;
     private bool classicActive, changingHistory, closeRequested, syncingTaxChoices;
@@ -69,7 +68,7 @@ public partial class MainWindow : Window
             view.Status("正在保存任务，完成当前操作后关闭。");
             return;
         }
-        previewCancellation?.Cancel();
+        classic?.OriginalPreview.ClearPage();
     }
 
     private async void OnFolder(object sender, RoutedEventArgs e)
@@ -345,33 +344,12 @@ public partial class MainWindow : Window
     private void ShowInvoice(Window owner)
     {
         if (view.Selected is not { } row) return;
-        new PreviewWindow(view, row, Preview, preferences.LocalOcr?.MaxEdge is > 0 and int edge ? edge : new LocalOcrSettings().MaxEdge)
+        new PreviewWindow(view, row, pdf, preferences.LocalOcr?.MaxEdge is > 0 and int edge ? edge : new LocalOcrSettings().MaxEdge)
         { Owner = owner }.ShowDialog();
-        previewCancellation?.Cancel();
-        if (classicActive) _ = Preview(row, FirstSourcePage(row));
-        else view.ShowPage(null, "", 0, 0);
     }
 
-    private async Task Preview(InvoiceRow row, int index)
-    {
-        previewCancellation?.Cancel();
-        using var request = new CancellationTokenSource();
-        previewCancellation = request;
-        view.ShowPage(null, "正在载入预览…", 0, 0);
-        try
-        {
-            if (classicActive) await Task.Delay(75, request.Token);
-            var preview = await Task.Run(() => new PreviewReader(pdf).Read(row.CurrentPath, index, request.Token, reviewRotation: row.Locations?.FirstOrDefault(location => location.Page == index + 1)?.Rotation ?? row.Automatic?.OcrRotation), request.Token);
-            if (!request.IsCancellationRequested)
-                view.ShowPage(preview.Image, "", Math.Clamp(index, 0, preview.Count - 1), preview.Count);
-        }
-        catch (OperationCanceledException) when (request.IsCancellationRequested) { }
-        catch (Exception ex)
-        {
-            if (!request.IsCancellationRequested) view.ShowPage(null, $"无法预览：{ex.Message}", 0, 0);
-        }
-        finally { if (previewCancellation == request) previewCancellation = null; }
-    }
+    private Task<PreviewBitmap?> Preview(InvoiceRow row, int index, TimeSpan selectionDelay = default) =>
+        classic!.OriginalPreview.OpenPage(new PreviewReader(pdf).ForPage(row, index), index, selectionDelay);
 
     private static int FirstSourcePage(InvoiceRow row) => row.Locations is { Length: > 0 } pages ? pages.Min(p => p.Page) - 1 : 0;
 
@@ -631,7 +609,7 @@ public partial class MainWindow : Window
         string? selectedCategory = CategoryPicker.SelectedIndex > 0 ? CategoryPicker.SelectedItem as string : null;
         var jobs = JobPicker.ItemsSource;
         var selected = view.Selected;
-        previewCancellation?.Cancel();
+        classic?.OriginalPreview.ClearPage("选择文件以查看预览");
         if (useClassic && classic is null)
         {
             classic = new ClassicWorkspace();
@@ -661,15 +639,18 @@ public partial class MainWindow : Window
             classic.Results.SelectionChanged += async (_, _) =>
             {
                 if (!classicActive) return;
-                if (classic.Results.SelectedItem is InvoiceRow row) await Preview(row, FirstSourcePage(row));
-                else
-                {
-                    previewCancellation?.Cancel();
-                    view.ShowPage(null, "选择文件以查看预览", 0, 0);
-                }
+                if (classic.Results.SelectedItem is InvoiceRow row)
+                    await Preview(row, FirstSourcePage(row), TimeSpan.FromMilliseconds(75));
+                else classic.OriginalPreview.ClearPage("选择文件以查看预览");
             };
-            classic.Previous.Click += async (_, _) => { if (view.Selected is { } row) await Preview(row, view.PageIndex - 1); };
-            classic.Next.Click += async (_, _) => { if (view.Selected is { } row) await Preview(row, view.PageIndex + 1); };
+            classic.Previous.Click += async (_, _) =>
+            {
+                if (classic.Results.SelectedItem is InvoiceRow row) await Preview(row, classic.OriginalPreview.PageIndex - 1);
+            };
+            classic.Next.Click += async (_, _) =>
+            {
+                if (classic.Results.SelectedItem is InvoiceRow row) await Preview(row, classic.OriginalPreview.PageIndex + 1);
+            };
             ClassicHost.Content = classic;
         }
         classicActive = useClassic;
@@ -684,9 +665,9 @@ public partial class MainWindow : Window
         RefreshCategoryChoices(view.Job, selectedCategory);
         JobPicker.ItemsSource = jobs;
         JobPicker.SelectedItem = view.Job;
+        if (useClassic && selected is not null && ReferenceEquals(ResultGrid.SelectedItem, selected))
+            _ = Preview(selected, FirstSourcePage(selected));
         ResultGrid.SelectedItem = selected;
-        if (useClassic && selected is not null) _ = Preview(selected, FirstSourcePage(selected));
-        else view.ShowPage(null, "选择文件以查看预览", 0, 0);
     }
 
     private void RefreshCategoryChoices(Job? job, string? selected)
