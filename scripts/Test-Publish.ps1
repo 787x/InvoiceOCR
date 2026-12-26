@@ -1,7 +1,12 @@
+param([string]$PublishedDirectory)
+
 $ErrorActionPreference = 'Stop'
-$folder = Join-Path $env:RUNNER_TEMP 'InvoiceDesk 测试包'
-dotnet publish src/Invoice.App -c Release -r win-x64 --self-contained true -p:RestoreLockedMode=true -o $folder
-if ($LASTEXITCODE) { throw 'Publish failed' }
+$folder = $PublishedDirectory
+if (!$folder) {
+    $folder = Join-Path $env:RUNNER_TEMP 'InvoiceDesk 测试包'
+    dotnet publish src/Invoice.App -c Release -r win-x64 --self-contained true -p:RestoreLockedMode=true -o $folder
+    if ($LASTEXITCODE) { throw 'Publish failed' }
+}
 foreach ($file in 'InvoiceDesk.exe','pdfium.dll','e_sqlite3.dll','webp.dll','webpdemux.dll','Ocr/paddle_worker.py','licenses/pdfium/pdfium.txt','licenses/local-ocr.md') {
     if (!(Test-Path -LiteralPath (Join-Path $folder $file) -PathType Leaf)) { throw "Missing $file" }
 }

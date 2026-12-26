@@ -5,10 +5,14 @@ param(
     [ValidateSet('medium','small')][string]$Variant = 'medium',
     [string]$ExistingXiaomiQ4,
     [switch]$MatchedGguf,
+    [switch]$WithoutXiaomi,
     [switch]$PaddleOnly
 )
 
 $ErrorActionPreference = 'Stop'
+if ($WithoutXiaomi -and ($ExistingXiaomiQ4 -or $MatchedGguf -or $PSBoundParameters.ContainsKey('Quantization'))) {
+    throw 'WithoutXiaomi cannot be combined with Xiaomi model options.'
+}
 $Root = [IO.Path]::GetFullPath($Directory)
 $null = New-Item -ItemType Directory -Force -Path $Root
 function Get-VerifiedFile([string]$Url, [string]$Path, [string]$Sha) {
@@ -102,6 +106,20 @@ $null = New-Item -ItemType Directory -Force -Path $licenseDir
 Get-VerifiedFile 'https://raw.githubusercontent.com/ggml-org/llama.cpp/873e5d8e39feb34a376e0efd01bf3f665dfffeb5/LICENSE' (Join-Path $licenseDir 'llama-LICENSE.txt') '94f29bbed6a22c35b992c5c6ebf0e7c92f13b836b90f36f461c9cf2f0f1d010d'
 Get-VerifiedFile 'https://raw.githubusercontent.com/PaddlePaddle/PaddleX/v3.7.0/LICENSE' (Join-Path $licenseDir 'ocr-APACHE-2.0.txt') 'accc36c817ac5ede473d05732e14afc11cb6e55ef5919bc826b653f631165043'
 
+$settings = @{
+    Server = Join-Path $llama 'llama-server.exe'
+    Python = $interpreter
+    Detection = Join-Path $Root "PP-OCRv6_${Variant}_det_onnx"
+    Recognition = Join-Path $Root "PP-OCRv6_${Variant}_rec_onnx"
+    Variant = $Variant
+}
+if ($WithoutXiaomi) {
+    $manifest = Join-Path $Root "ocr-without-xiaomi-$Variant.json"
+    $settings | ConvertTo-Json | Set-Content -LiteralPath $manifest -Encoding utf8
+    Write-Output $manifest
+    return
+}
+
 if ($ExistingXiaomiQ4 -and ($MatchedGguf -or $Quantization -ne 'Q4_K_M')) {
     throw 'ExistingXiaomiQ4 requires the default Q4_K_M family.'
 }
@@ -130,15 +148,8 @@ if ($Quantization -eq 'Q4_K_M' -and !$MatchedGguf) {
     Get-VerifiedFile "$xiaomi/mmproj-Xiaomi-OCR-0-F16.gguf" $projector 'cd6a69a6fd4c36dbc5ca56bd1a5b9cfca3deb2043e645e95b8491e2fc0f29659'
 }
 
-$settings = @{
-    Server = Join-Path $llama 'llama-server.exe'
-    Model = $weight
-    Projector = $projector
-    Python = $interpreter
-    Detection = Join-Path $Root "PP-OCRv6_${Variant}_det_onnx"
-    Recognition = Join-Path $Root "PP-OCRv6_${Variant}_rec_onnx"
-    Variant = $Variant
-}
+$settings.Model = $weight
+$settings.Projector = $projector
 $suffix = if ($MatchedGguf -and $Quantization -eq 'Q4_K_M') { '-matched' } else { '' }
 $manifest = Join-Path $Root "ocr-$Quantization-$Variant$suffix.json"
 $settings | ConvertTo-Json | Set-Content -LiteralPath $manifest -Encoding utf8

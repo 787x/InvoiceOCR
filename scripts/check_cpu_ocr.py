@@ -10,7 +10,8 @@ from pathlib import Path
 from PIL import Image, ImageDraw, ImageFont
 
 root = Path(sys.argv[1])
-worker = Path(__file__).resolve().parents[1] / "src/Invoice.App/Ocr/paddle_worker.py"
+worker = (Path(sys.argv[2]).resolve() if len(sys.argv) > 2 else
+          Path(__file__).resolve().parents[1] / "src/Invoice.App/Ocr/paddle_worker.py")
 models = ["PP-OCRv6_medium_det", "PP-OCRv6_medium_rec"]
 font = ImageFont.truetype(str(Path(os.environ["WINDIR"]) / "Fonts/arial.ttf"), 56)
 requests = []
