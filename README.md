@@ -81,6 +81,8 @@ dotnet publish src/Invoice.App -c Release -r win-x64 --self-contained true -p:Re
 
 只有推送 `v*` 标签（例如 `v1.2.0`）会自动创建 GitHub Release。三个包均须通过主窗口启动和关闭检查，标准版、完整版还会用随包的 PP-OCRv6 识别两张合成票。标签构建同时运行 Windows 自动化测试。全部通过后，工作流校验 ZIP，发布三个版本、SHA256SUMS.txt 和自动生成的更新说明。若 ZIP 达到 2 GiB，会按 2000 MiB 分卷，下载同一版本全部分卷后用 7-Zip 打开 `.zip.001` 解压。发布任务需要仓库允许 GITHUB_TOKEN 写入 contents。
 
+发布页顶部的中文选版说明由 [Release 模板](.github/release-template.md) 生成。修改固定文案时请保留花括号内的占位符。[生成脚本](scripts/release_notes.py) 根据当前标签、仓库地址和实际上传文件生成版本号、下载链接及文件大小，分卷时列出各卷链接并显示总大小。模型资源使用独立标签。GitHub 自动生成的更新日志会追加在中文说明之后。
+
 ### 持续集成
 
 下列两个检查工作流在推送到 main、codex/** 或向 main 提交 PR 时运行，也支持手动运行。Release and quality 在默认分支每周一 UTC 03:17 复查。

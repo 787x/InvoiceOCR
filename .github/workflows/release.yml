@@ -56,6 +56,9 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0
         with:
           pattern: InvoiceDesk-win-x64-*
@@ -79,5 +82,6 @@ jobs:
             fi
           done
           sha256sum "${assets[@]}" > SHA256SUMS.txt
+          notes=$(python3 ../scripts/release_notes.py "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" "${assets[@]}")
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
-            --generate-notes "${assets[@]}" SHA256SUMS.txt
+            --notes "$notes" --generate-notes "${assets[@]}" SHA256SUMS.txt
