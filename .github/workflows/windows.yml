@@ -1,6 +1,7 @@
 name: Windows build and test
 
 on:
+  workflow_dispatch:
   pull_request:
     branches: [main]
   push:
@@ -12,7 +13,6 @@ permissions:
 jobs:
   windows:
     runs-on: windows-2025
-    timeout-minutes: 15
     env:
       INVOICE_GUI_TEST: '0'
       INVOICE_SAMPLE_MANIFEST: ''
@@ -26,4 +26,24 @@ jobs:
       - name: Build
         run: dotnet build InvoiceDesk.slnx -c Release --no-restore
       - name: Run automated tests
-        run: dotnet test InvoiceDesk.slnx -c Release --no-build --logger "console;verbosity=normal"
+        run: dotnet test InvoiceDesk.slnx -c Release --no-build --logger "console;verbosity=normal" --logger trx --results-directory reports --collect "XPlat Code Coverage"
+      - name: Summarize tests and coverage
+        if: always()
+        run: |
+          $trx = Get-ChildItem reports -Filter *.trx | Select-Object -First 1
+          $run = ([xml](Get-Content $trx.FullName -Raw)).TestRun
+          $counts = $run.ResultSummary.Counters
+          $skipped = @($run.Results.UnitTestResult | Where-Object outcome -eq 'NotExecuted').Count
+          "Tests: $($counts.passed) passed, $($counts.failed) failed, $skipped skipped" >> $env:GITHUB_STEP_SUMMARY
+          $file = Get-ChildItem reports -Recurse -Filter coverage.cobertura.xml | Select-Object -First 1
+          if (!$file -or [int]$counts.executed -eq 0) { throw 'Missing test or coverage report' }
+          $coverage = ([xml](Get-Content $file.FullName -Raw)).coverage
+          if ([int]$coverage.'lines-valid' -eq 0) { throw 'Empty coverage report' }
+          "Coverage: lines $(([double]$coverage.'line-rate').ToString('P2')), branches $(([double]$coverage.'branch-rate').ToString('P2'))" >> $env:GITHUB_STEP_SUMMARY
+          "Lines: $($coverage.'lines-covered') / $($coverage.'lines-valid'), branches: $($coverage.'branches-covered') / $($coverage.'branches-valid')" >> $env:GITHUB_STEP_SUMMARY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: test-results
+          path: reports/
+          if-no-files-found: error

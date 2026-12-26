@@ -1,8 +1,8 @@
 import base64
 import json
 import os
-from pathlib import Path
 import sys
+from pathlib import Path
 
 # Reserve stdout for the parent protocol, including when native dependencies log.
 reply = os.fdopen(os.dup(sys.stdout.fileno()), "w", encoding="utf-8", newline="\n")
@@ -38,8 +38,8 @@ def main():
 
     import cv2
     import numpy as np
-    import psutil
     import onnxruntime
+    import psutil
     import yaml
     from paddleocr import PaddleOCR
 
@@ -97,25 +97,27 @@ def main():
                   "blocks": [{"Text": text, "Score": float(score),
                               "Polygon": [{"X": left + round(int(x) / sx), "Y": top + round(int(y) / sy)} for x, y in polygon]}
                              for text, score, polygon in zip(texts, scores, polygons)]})
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - report any engine failure to the caller and keep serving images
             fail(exc)
 
 
 if __name__ == "__main__":
     try:
         if sys.argv[1:] == ["--probe"]:
+            from inspect import signature
+
             import cv2
             import numpy
-            import psutil
             import onnxruntime
+            import psutil
             from paddleocr import PaddleOCR
-            from inspect import signature
             if "CPUExecutionProvider" not in onnxruntime.get_available_providers():
                 raise RuntimeError("ONNX Runtime CPUExecutionProvider is unavailable")
-            send({"Python": sys.version.split()[0], "ONNX Runtime": onnxruntime.__version__,
+            send({"OpenCV": cv2.__version__, "NumPy": numpy.__version__, "psutil": psutil.__version__,
+                  "Python": sys.version.split()[0], "ONNX Runtime": onnxruntime.__version__,
                   "Providers": onnxruntime.get_available_providers(), "PaddleOCR": str(signature(PaddleOCR))})
         else:
             main()
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - report startup failures via JSON before exiting nonzero
         fail(exc)
         sys.exit(1)
