@@ -1,3 +1,4 @@
+using Invoice.Core;
 using System.ComponentModel;
 using System.Windows;
 using System.Windows.Automation;
@@ -12,8 +13,7 @@ namespace Invoice.App;
 public sealed class InvoicePreviewControl : UserControl, INotifyPropertyChanged
 {
     private const int InitialEdge = 1600;
-    // Bound the decoded preview to about 64 MB at 32 bits per pixel, including for square pages.
-    private const int PixelBudget = 16_000_000;
+    private InvoiceRow? currentRow;
     private static readonly SemaphoreSlim RenderSlot = new(1);
 
     private readonly PreviewGeometry geometry = new();
@@ -27,7 +27,7 @@ public sealed class InvoicePreviewControl : UserControl, INotifyPropertyChanged
     };
     private readonly TextBlock percentage = new()
     {
-        Width = 62, Margin = new Thickness(5, 0, 0, 4), VerticalAlignment = VerticalAlignment.Center
+        MinWidth = 62, Margin = new Thickness(5, 0, 0, 4), VerticalAlignment = VerticalAlignment.Center
     };
     private readonly Button fit = new() { Content = "适合窗口", ToolTip = "滚轮缩放 · 左键拖动 · 双击复位" };
     private readonly DispatcherTimer upgradeTimer = new() { Interval = TimeSpan.FromMilliseconds(180) };
@@ -54,6 +54,7 @@ public sealed class InvoicePreviewControl : UserControl, INotifyPropertyChanged
 
     public int PageIndex { get; private set; }
     private int PageCount { get; set; }
+    public bool CanSavePage => HasMultiplePages && bitmap is not null;
     public bool HasMultiplePages => PageCount > 1;
     public bool HasPreviousPage => PageIndex > 0;
     public bool HasNextPage => PageIndex + 1 < PageCount;
@@ -121,9 +122,18 @@ public sealed class InvoicePreviewControl : UserControl, INotifyPropertyChanged
         ClearPage("选择文件以查看预览");
     }
 
-    internal Task<PreviewBitmap?> OpenPage(RenderPreview render, int index, TimeSpan selectionDelay = default)
+    internal Task<PreviewBitmap?> OpenInvoicePage(PreviewReader reader, InvoiceRow row, int index, TimeSpan delay = default)
+    {
+        int count = ReferenceEquals(row, currentRow) && PageCount > 0 ? PageCount : row.SourcePageCount;
+        return OpenPage(reader.ForPage(row, index), index, delay, row, count);
+    }
+
+    internal Task<PreviewBitmap?> OpenPage(RenderPreview render, int index, TimeSpan selectionDelay = default,
+        InvoiceRow? row = null, int knownCount = 0)
     {
         ClearPage("正在载入预览…");
+        currentRow = row;
+        if (knownCount > 1 && index >= 0 && index < knownCount) SetPageNumbers(index, knownCount);
         renderer = render;
         requestedPage = index;
         return LoadBitmap(InitialEdge, initial: true, selectionDelay);
@@ -132,6 +142,7 @@ public sealed class InvoicePreviewControl : UserControl, INotifyPropertyChanged
     internal void ClearPage(string message = "")
     {
         CancelWork();
+        currentRow = null;
         renderer = null;
         bitmap = null;
         surface.ToolTip = null;
@@ -224,8 +235,9 @@ public sealed class InvoicePreviewControl : UserControl, INotifyPropertyChanged
         if (demand <= 1.08) return;
 
         double aspect = (double)current.Edge / Math.Min(current.Image.PixelWidth, current.Image.PixelHeight);
-        int pixelBudgetEdge = (int)Math.Sqrt(PixelBudget * aspect);
-        int limit = Math.Min(current.OriginalEdge ?? pixelBudgetEdge, pixelBudgetEdge);
+        // The renderer uses a single BGRA byte array with four bytes per pixel.
+        int arrayEdge = (int)Math.Sqrt(Array.MaxLength / 4d * aspect);
+        int limit = Math.Min(current.OriginalEdge ?? arrayEdge, arrayEdge);
         int edge = (int)Math.Min(limit, Math.Max(current.Edge * 2d, Math.Ceiling(current.Edge * demand)));
         if (edge <= current.Edge) return;
         if (work is not null)
@@ -260,7 +272,7 @@ public sealed class InvoicePreviewControl : UserControl, INotifyPropertyChanged
     private void Redraw()
     {
         fit.IsEnabled = bitmap is not null;
-        percentage.Text = bitmap is null ? "" : $"{geometry.Zoom * 100:F0}%";
+        percentage.Text = bitmap is null ? "" : geometry.Zoom < .01 ? $"{geometry.Zoom * 100:G3}%" : $"{geometry.Zoom * 100:F0}%";
         surface.InvalidateVisual();
         UpdateCursor();
     }

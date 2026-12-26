@@ -4,7 +4,9 @@ namespace Invoice.Core;
 
 public sealed class ExcelExport(Store store, Batch? batch = null)
 {
-    public void Save(Job job, string destination, Action? beforePublish = null)
+    private const int CellTextLimit = 32767;
+
+    public string Save(Job job, string destination, Action? beforePublish = null)
     {
         job = store.GetJob(job.Id);
         if (!job.Finished) throw new InvalidOperationException("请先处理完任务。");
@@ -22,12 +24,16 @@ public sealed class ExcelExport(Store store, Batch? batch = null)
             Batch.RequireCurrentOcrRules(storedRows);
             var rows = Batch.RowsForOutput(job, storedRows);
             store.SaveExport(new(job.Id, destination, DateTimeOffset.Now, "开始导出", ""));
+            string notice;
             using (var book = new XLWorkbook())
             {
                 var qualified = book.AddWorksheet("合格发票");
                 Headers(qualified, ["发票号码", "开票日期", "价税合计", "分类"], [25, 16, 18, 28]);
                 int current = 1;
-                var choices = job.Categories.Choices.ToArray();
+                var names = job.Categories.Choices.ToArray();
+                var labels = ExportLabels(book, names);
+                notice = labels.Count == 0 ? "" : "分类名超过 Excel 单元格的 32767 字符限制，已使用代号。完整名称见“分类名称对照”表。";
+                var choices = names.Select(name => labels.GetValueOrDefault(name, name)).ToArray();
                 foreach (var row in rows.Where(r => r.IsQualified).OrderBy(r => r.Fields.InvoiceDate).ThenBy(r => r.Id))
                 {
                     var f = row.Fields;
@@ -35,7 +41,8 @@ public sealed class ExcelExport(Store store, Batch? batch = null)
                     qualified.Cell(current, 1).Value = f.InvoiceNumber!;
                     qualified.Cell(current, 2).Value = f.InvoiceDate!.Value.ToDateTime(TimeOnly.MinValue);
                     qualified.Cell(current, 3).Value = f.TotalAmount!.Value;
-                    qualified.Cell(current, 4).Value = choices.Contains(row.Category, StringComparer.Ordinal) ? row.Category : ClassificationSettings.Pending;
+                    WriteText(qualified.Cell(current, 4), names.Contains(row.Category, StringComparer.Ordinal)
+                        ? labels.GetValueOrDefault(row.Category, row.Category) : ClassificationSettings.Pending);
                 }
                 qualified.Column(2).Style.DateFormat.Format = "yyyy-mm-dd";
                 qualified.Column(3).Style.NumberFormat.Format = "0.00";
@@ -112,8 +119,9 @@ public sealed class ExcelExport(Store store, Batch? batch = null)
                 File.Move(temporary, destination, overwrite: false);
                 created = false;
                 foreach (var row in storedRows) store.SaveRow(row with { Export = ExportState.Exported });
-                store.SaveExport(new(job.Id, destination, DateTimeOffset.Now, "已导出", ""));
+                store.SaveExport(new(job.Id, destination, DateTimeOffset.Now, "已导出", notice));
             });
+            return notice;
         }
         catch (Exception ex)
         {
@@ -125,6 +133,36 @@ public sealed class ExcelExport(Store store, Batch? batch = null)
             try { if (created) File.Delete(temporary); }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
         }
+    }
+
+    private static Dictionary<string, string> ExportLabels(XLWorkbook book, string[] names)
+    {
+        var labels = new Dictionary<string, string>(StringComparer.Ordinal);
+        var used = names.Select(Normalize.Width).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        IXLWorksheet? sheet = null;
+        int number = 0, row = 1;
+        foreach (string name in names.Where(n => n.Length > CellTextLimit))
+        {
+            if (sheet is null)
+            {
+                sheet = book.AddWorksheet("分类名称对照");
+                Headers(sheet, ["分类代号", "分段序号", "完整名称（按序拼接）"], [22, 14, 70]);
+            }
+            string label;
+            do { label = $"超长分类-{++number}"; } while (!used.Add(label));
+            labels.Add(name, label);
+            int part = 0;
+            for (int start = 0; start < name.Length;)
+            {
+                int end = start + Math.Min(CellTextLimit, name.Length - start);
+                if (end < name.Length && char.IsSurrogatePair(name, end - 1)) end--;
+                sheet.Cell(++row, 1).Value = label;
+                sheet.Cell(row, 2).Value = ++part;
+                WriteText(sheet.Cell(row, 3), name[start..end]);
+                start = end;
+            }
+        }
+        return labels;
     }
 
     private static void AddCategorySummary(IXLWorkbook book, IXLWorksheet qualified, int last, string[] choices)
@@ -146,7 +184,7 @@ public sealed class ExcelExport(Store store, Batch? batch = null)
         var summary = book.AddWorksheet("分类汇总");
         Headers(summary, ["分类", "发票数量", "总金额（元）"], [28, 16, 20]);
         summary.Column(3).Style.NumberFormat.Format = "0.00";
-        for (int i = 0; i < choices.Length; i++) summary.Cell(i + 2, 1).Value = choices[i];
+        for (int i = 0; i < choices.Length; i++) WriteText(summary.Cell(i + 2, 1), choices[i]);
         int pending = choices.Length + 1, total = pending + 1;
         for (int line = 2; line < pending; line++)
         {
@@ -193,6 +231,13 @@ public sealed class ExcelExport(Store store, Batch? batch = null)
 
     private static void Filter(IXLWorksheet sheet, int last, int columns) => sheet.Range(1, 1, last, columns).SetAutoFilter();
 
+    private static void WriteText(IXLCell cell, string text)
+    {
+        // ClosedXML consumes one leading apostrophe as Excel's quote prefix.
+        if (text.StartsWith('\'')) cell.CreateRichText().AddText(text);
+        else cell.Value = text;
+    }
+
     private static void Write(IXLWorksheet sheet, int row, params string?[] values)
     {
         for (int i = 0; i < values.Length; i++)
@@ -200,7 +245,7 @@ public sealed class ExcelExport(Store store, Batch? batch = null)
             var value = values[i];
             if (value is null) continue;
             // Setting a string XLCellValue writes text, including strings beginning with '='.
-            sheet.Cell(row, i + 1).Value = value.Length > 32767 ? value[..32767] : value;
+            WriteText(sheet.Cell(row, i + 1), value.Length > CellTextLimit ? value[..CellTextLimit] : value);
         }
     }
 }

@@ -24,8 +24,8 @@ public sealed class Batch(Store store, IInvoiceRecognizer recognizer, ILocalInvo
         var skippedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var protectedPaths = store.PendingFilePaths();
         var generated = store.DerivedFiles().ToDictionary(file => file.Path, StringComparer.OrdinalIgnoreCase);
-        var known = store.Rows(job.Id).Where(r => r.ParentSourceId is null).GroupBy(r => r.CurrentPath, StringComparer.Ordinal)
-            .ToDictionary(g => g.Key, g => g.OrderByDescending(r => r.Id).First(), StringComparer.Ordinal);
+        var sources = store.Rows(job.Id).Where(r => r.ParentSourceId is null).ToArray();
+        var known = sources.ToLookup(r => r.CurrentPath, StringComparer.Ordinal);
         var forcedSource = forceOcrRow is long forcedRow ? store.Rows(job.Id).FirstOrDefault(r => r.Id == forcedRow)?.SourceId : null;
         var cloudForJob = job.Settings.RecognitionMode == RecognitionMode.LocalOnly ? null : cloud;
         cloudForJob?.BeginOperation();
@@ -35,6 +35,8 @@ public sealed class Batch(Store store, IInvoiceRecognizer recognizer, ILocalInvo
         {
             progress?.Report(new(0, 0, "正在扫描文件夹…"));
             Scan(job.Folder);
+            var aliases = sources.ToLookup(r => r.CurrentPath, StringComparer.OrdinalIgnoreCase);
+            var scanned = paths.ToLookup(path => path, StringComparer.OrdinalIgnoreCase);
             paths.Sort((a, b) =>
             {
                 var result = StringComparer.OrdinalIgnoreCase.Compare(a, b);
@@ -51,7 +53,15 @@ public sealed class Batch(Store store, IInvoiceRecognizer recognizer, ILocalInvo
                     progress?.Report(new(++processed, paths.Count, "跳过待恢复路径"));
                     continue;
                 }
-                var row = known.GetValueOrDefault(path) ?? store.AddRow(job.Id, path);
+                var candidates = known[path].ToArray();
+                // Only reuse an unambiguous spelling of the same filesystem entry.
+                // Process still checks the content hash before retaining manual decisions.
+                if (scanned[path].Count() == 1 && aliases[path].Count() > candidates.Length &&
+                    LockedFile.ResolvePath(path) is { } resolved)
+                    candidates = aliases[path].Where(r => r.CurrentPath == path ||
+                        !r.RecoveryProtected && r.Move != MoveState.Pending && LockedFile.ResolvePath(r.CurrentPath) == resolved).ToArray();
+                var prior = SelectSource(path, candidates, token);
+                var row = prior is null ? store.AddRow(job.Id, path) : prior with { CurrentPath = path };
                 seen.Add(row.Id);
                 if (row.Move == MoveState.Pending)
                 {
@@ -93,7 +103,7 @@ public sealed class Batch(Store store, IInvoiceRecognizer recognizer, ILocalInvo
             }
             store.Atomic(() =>
             {
-                foreach (var row in known.Values.Where(r => !seen.Contains(r.Id) && !r.RecoveryProtected && r.Move != MoveState.Pending))
+                foreach (var row in sources.Where(r => !seen.Contains(r.Id) && !r.RecoveryProtected && r.Move != MoveState.Pending))
                     MarkSourceStale(row, "当前文件未找到或所在目录无法扫描。");
                 Validate(job);
                 SaveScanResult(finished: true);
@@ -208,6 +218,32 @@ public sealed class Batch(Store store, IInvoiceRecognizer recognizer, ILocalInvo
         return new(store.GetJob(job.Id), warnings);
     }
 
+    // A journaled move can land on a name used by an older, now missing invoice.
+    // Resolve only within this path, never by looking for identical copies elsewhere.
+    private static InvoiceRow? SelectSource(string path, InvoiceRow[] candidates, CancellationToken token)
+    {
+        if (candidates.Length <= 1) return candidates.FirstOrDefault();
+        try
+        {
+            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+            if (LockedFile.TryIdentity(stream.SafeFileHandle) is { } identity)
+            {
+                var matches = candidates.Where(r => r.FileIdentity == identity).ToArray();
+                if (matches.Length == 1) return matches[0];
+                candidates = matches.Length > 0 ? matches : candidates.Where(r => r.FileIdentity is null).ToArray();
+            }
+            if (candidates.Length == 0) return null;
+            var hash = HashStream(stream, token);
+            var same = candidates.Where(r => (r.Hash ?? r.LastReadableHash) == hash).ToArray();
+            if (same.Length == 1) return same[0];
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // Let Process record the read error without clearing a historical review.
+        }
+        return candidates.FirstOrDefault(r => r.Hash is null && r.LastReadableHash is null);
+    }
+
     private void Process(Job job, InvoiceRow row, bool force, int? rotationOverride, CloudInvoiceRecognition? cloudForJob,
         bool forceCloud, bool conflict, Action<string> report, CancellationToken token, IReadOnlySet<int>? selectedPages = null,
         IReadOnlyList<InvoiceRow>? selectedInvoices = null,
@@ -216,7 +252,8 @@ public sealed class Batch(Store store, IInvoiceRecognizer recognizer, ILocalInvo
     {
         try
         {
-            var bytes = ReadSnapshot(row.CurrentPath, token);
+            var bytes = ReadSnapshot(row.CurrentPath, token, out var identity);
+            row = row with { FileIdentity = identity, LastReadableHash = null };
             var hash = Convert.ToHexString(SHA256.HashData(bytes));
             bool pdf = string.Equals(Path.GetExtension(row.CurrentPath), ".pdf", StringComparison.OrdinalIgnoreCase);
             var version = pdf ? recognizer.Version : "image-1";
@@ -238,7 +275,8 @@ public sealed class Batch(Store store, IInvoiceRecognizer recognizer, ILocalInvo
                     {
                         foreach (var saved in previous)
                             store.SaveRow(ClassificationWorkflow.RevalidateStored(saved with
-                                { Validation = ValidationState.Pending, ReadAt = DateTimeOffset.Now }, job.Categories));
+                                { CurrentPath = row.CurrentPath, FileIdentity = identity, LastReadableHash = null,
+                                    Validation = ValidationState.Pending, ReadAt = DateTimeOffset.Now }, job.Categories));
                     });
                     return;
                 }
@@ -478,7 +516,9 @@ public sealed class Batch(Store store, IInvoiceRecognizer recognizer, ILocalInvo
         void SaveReadFailure(Exception ex)
         {
             MarkSourceStale(row, "文件无法读取：" + ex.Message);
-            store.SaveRow(store.GetRow(row.Id) with { Hash = null, Review = null, Validation = ValidationState.Pending,
+            var saved = store.GetRow(row.Id);
+            store.SaveRow(saved with { LastReadableHash = saved.Hash ?? saved.LastReadableHash,
+                Hash = null, Review = null, Validation = ValidationState.Pending,
                 Automatic = new(RecognitionState.Error, "文件读取", "", Cardinality.Unknown, new(), [], [ex.Message]) });
         }
     }
@@ -681,9 +721,12 @@ public sealed class Batch(Store store, IInvoiceRecognizer recognizer, ILocalInvo
             var review = !keep || old is null ? null : same ? old.Review : store.ReviewFor(old.Id, hash);
             var recognized = target with
             {
-                Hash = hash, CurrentPath = source.CurrentPath, Automatic = reading.Result, Review = review,
+                Hash = hash, CurrentPath = source.CurrentPath, FileIdentity = source.FileIdentity, LastReadableHash = null,
+                Automatic = reading.Result, Review = review,
                 ReadAt = DateTimeOffset.Now, Validation = ValidationState.Pending, Locations = CloudInvoiceRecognition.CombineLocations([], reading.Locations),
-                Classification = keep && old?.Classification?.Hash == hash ? old.Classification : null,
+                Classification = !keep || old is null ? null : old.Classification?.Hash == hash
+                    ? old.Classification : !same && readings.Length == 1 && source.SourceInvoiceCount == 1
+                        ? store.ManualCategoryFor(old.Id, hash) : null,
                 SuggestedClassification = reading.Category, SourceInvoiceCount = count, SourcePageCount = pageCount,
                 Superseded = false, SourceIncomplete = incomplete || unassociated.Count > 0,
                 CloudNeedsContext = reading.NeedsContext, CloudPageProblem = reading.PageProblem, CloudUncertainFields = reading.Uncertain,
@@ -703,6 +746,8 @@ public sealed class Batch(Store store, IInvoiceRecognizer recognizer, ILocalInvo
         }
         store.Atomic(() =>
         {
+            if (source.SourceInvoiceCount == 1 && source.Hash != hash)
+                store.RememberCategory(source);
             foreach (var row in prepared)
                 store.SaveRow(row.Id == 0 ? row with { Id = store.AddRow(job.Id, source.OriginalPath).Id } : row);
             var active = prepared.Select(r => r.Id).ToHashSet();
@@ -964,9 +1009,12 @@ public sealed class Batch(Store store, IInvoiceRecognizer recognizer, ILocalInvo
         }
     }
 
-    public static byte[] ReadSnapshot(string path, CancellationToken token = default)
+    public static byte[] ReadSnapshot(string path, CancellationToken token = default) => ReadSnapshot(path, token, out _);
+
+    private static byte[] ReadSnapshot(string path, CancellationToken token, out string? identity)
     {
         using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        identity = LockedFile.TryIdentity(stream.SafeFileHandle);
         if (stream.Length > MaxFileBytes) throw new IOException("单文件超过 128 MB 上限。");
         var bytes = new byte[(int)stream.Length];
         int offset = 0;
@@ -983,6 +1031,11 @@ public sealed class Batch(Store store, IInvoiceRecognizer recognizer, ILocalInvo
     internal static string HashFile(string path, CancellationToken token = default)
     {
         using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        return HashStream(stream, token);
+    }
+
+    private static string HashStream(Stream stream, CancellationToken token)
+    {
         if (!token.CanBeCanceled) return Convert.ToHexString(SHA256.HashData(stream));
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         var buffer = new byte[128 * 1024];

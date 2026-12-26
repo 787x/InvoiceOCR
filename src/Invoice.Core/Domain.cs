@@ -115,6 +115,10 @@ public record InvoiceRow(long Id, long JobId, string OriginalPath, string Curren
     int SourceInvoiceCount = 1, int SourcePageCount = 1, bool Superseded = false, CloudClassification? SuggestedClassification = null,
     bool SourceIncomplete = false, bool CloudNeedsContext = false, bool CloudPageProblem = false, ConfirmedFields CloudUncertainFields = ConfirmedFields.None, bool ManualAssociationPending = false, bool CloudMatchPending = false, string[]? ManualDistinctReferences = null)
 {
+    // Bound to the last successfully read snapshot. A read failure must not make
+    // the old hash eligible for validation, but a journaled move can still use it.
+    public string? FileIdentity { get; init; }
+    public string? LastReadableHash { get; init; }
     [JsonIgnore] public long SourceId => ParentSourceId ?? Id;
     [JsonIgnore] public string SourcePages => Locations is { Length: > 0 }
         ? string.Join(", ", Locations.Select(x => x.Page).Distinct().Order()) : "";

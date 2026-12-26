@@ -6,6 +6,109 @@ namespace Invoice.Tests;
 
 public sealed class ClassificationTests
 {
+    [Theory]
+    [InlineData("*食品*酒", "待分类")]
+    [InlineData("*食品*茶、*食品*酒", "待分类")]
+    [InlineData("*食品*茶\n酒", "待分类")]
+    [InlineData("*食品*茶、*食品*酒酿", "食品")]
+    [InlineData("*食品*酒酿", "食品")]
+    [InlineData("*酒*葡萄酒", "食品")]
+    public void ModelExclusionsMatchOnlyWholeItemNames(string item, string expected)
+    {
+        using var folder = new TestFolder();
+        using var store = new Store(folder.Database);
+        folder.Write("01.pdf", PdfFixture.Invoice(1, items: [item]));
+        var config = new ClassificationSettings(true, ClassificationMode.RulesFirst,
+            [new("食品", ExcludedItems: "酒")]).Validate();
+        var native = new NativeRecognizer(new Pdfium());
+        var job = new Batch(store, native).Run(store.AddJob(folder.Files, new("", false, false, "", config)), null, default).Job;
+        var row = store.Rows(job.Id).Single() with { SuggestedClassification = new("食品", [item], config.Fingerprint, "test", true) };
+        var cloud = new ClassificationWorkflow(store, native).DuringScan(job, row, null,
+            File.ReadAllBytes(row.CurrentPath), true, () => { }, default);
+        Assert.Equal(expected, cloud.Category);
+        var historical = row with { Classification = new("食品", item, ClassificationSource.Cloud,
+            row.Hash!, config.Fingerprint, InvoiceClassification.Version, ItemEvidence: [item]) };
+        Assert.Equal(expected, ClassificationWorkflow.RevalidateStored(historical, config).Category);
+
+        var local = InvoiceClassification.VerifyPrediction(row, config, new([]),
+            new("食品", item, ClassificationSource.Xiaomi, row.Hash!, config.Fingerprint, InvoiceClassification.Version));
+        Assert.Equal(expected, local.Category ?? ClassificationSettings.Pending);
+        if (local.Category is null) Assert.Contains("明确排除", local.Failure);
+    }
+
+    [Fact]
+    public void LeadingApostropheKeepsExcelTotalsSeparate()
+    {
+        using var folder = new TestFolder();
+        using var store = new Store(folder.Database);
+        folder.Write("01.pdf", PdfFixture.Invoice(1, items: ["*食品*茶"]));
+        var config = new ClassificationSettings(true, ClassificationMode.RulesFirst,
+            [new("'食品", Keywords: "食品"), new("食品")]).Validate();
+        var batch = new Batch(store, new NativeRecognizer(new Pdfium()));
+        var job = batch.Run(store.AddJob(folder.Files, new("", false, false, "", config)), null, default).Job;
+        var path = Path.Combine(folder.Root, "report.xlsx");
+        new ExcelExport(store).Save(job, path);
+        using var book = new XLWorkbook(path);
+        var summary = book.Worksheet("分类汇总");
+        Assert.Equal("'食品", book.Worksheet("合格发票").Cell("D2").GetString());
+        Assert.Equal("'食品", summary.Cell("A2").GetString());
+        Assert.Equal("食品", summary.Cell("A3").GetString());
+        Assert.Equal(1, summary.Cell("B2").GetDouble());
+        Assert.Equal(68.90, summary.Cell("C2").GetDouble(), 2);
+        foreach (var cell in summary.Range("B3:C4").Cells()) Assert.Equal(0, cell.GetDouble());
+    }
+
+    [Fact]
+    public void SingleCharacterTermsMatchWholeItemsAndRespectExclusions()
+    {
+        var config = new ClassificationSettings(true, ClassificationMode.RulesFirst,
+            [new("食品", Keywords: "食品、茶", ExcludedItems: "酒")]).Validate();
+        InvoiceCategory? Match(string item) => InvoiceClassification.Match(config, new([item], CompleteItems: true));
+        Assert.Null(Match("*食品*酒"));
+        Assert.Null(Match("*食品*茶、*食品*酒"));
+        Assert.Null(Match("*食品*茶\r\n酒"));
+        Assert.Equal("食品", Match("*食品*茶、*食品*茶")?.Name);
+        Assert.Equal("食品", Match("茶")?.Name);
+        Assert.Null(Match("茶杯"));
+        Assert.Equal("食品", Match("*食品*酒酿")?.Name);
+    }
+
+    [Fact]
+    public void OversizedCategoryRoundTripsAcrossExcelCellsWithoutChangingJob()
+    {
+        using var folder = new TestFolder();
+        using var store = new Store(folder.Database);
+        folder.Write("01.pdf", PdfFixture.Invoice(1, items: ["*食品*茶"]));
+        string name = new string('甲', 32766) + "🍵末尾";
+        string quoted = "'" + new string('乙', 32766) + "'尾";
+        var config = new ClassificationSettings(true, ClassificationMode.RulesFirst,
+            [new(name, Keywords: "食品"), new("超长分类-1"), new(quoted)]).Validate();
+        var batch = new Batch(store, new NativeRecognizer(new Pdfium()));
+        var job = batch.Run(store.AddJob(folder.Files, new("", false, false, "", config)), null, default).Job;
+        var path = Path.Combine(folder.Root, "report.xlsx");
+        Assert.Contains("分类名称对照", new ExcelExport(store).Save(job, path));
+        using var book = new XLWorkbook(path);
+        var map = book.Worksheet("分类名称对照");
+        Assert.Equal(name, map.Cell("C2").GetString() + map.Cell("C3").GetString());
+        Assert.Equal("超长分类-2", book.Worksheet("合格发票").Cell("D2").GetString());
+        Assert.Equal("超长分类-2", book.Worksheet("分类汇总").Cell("A2").GetString());
+        Assert.Equal("超长分类-3", map.Cell("A4").GetString());
+        Assert.Equal(quoted, map.Cell("C4").GetString() + map.Cell("C5").GetString());
+        Assert.Equal(name, store.GetJob(job.Id).Categories.Categories[0].Name);
+    }
+
+    [Fact]
+    public void LargeClassificationSettingsPreserveEveryCategoryAndTerm()
+    {
+        var categories = Enumerable.Range(1, 35).Select(i => new InvoiceCategory(
+            $"分类{i}\n第二行\n第三行\n第四行" + new string('名', 40), new string('说', 150),
+            string.Join("、", Enumerable.Range(1, 100).Select(n => $"项目{n}")),
+            ExcludedItems: new string('排', 250))).ToArray();
+        var settings = new ClassificationSettings(true, ClassificationMode.RulesFirst, categories);
+        Assert.Equal(categories, settings.Validate().Categories);
+        Assert.Throws<ArgumentException>(() => (settings with { Categories = [.. categories, categories[0]] }).Validate());
+    }
+
     [Fact]
     public void NativeRulesUseOnlyTheItemRegionAndDoNotTouchEitherEngine()
     {

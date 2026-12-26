@@ -32,7 +32,10 @@ internal sealed class PreviewGeometry
     {
         if (Bounds.IsEmpty) return;
         var point = RelativePoint(anchor);
-        Zoom = Math.Clamp(Zoom * Math.Pow(1.15, delta / 120d), .5, 10);
+        double next = Zoom * Math.Pow(1.15, delta / 120d);
+        double scale = next * Math.Min(viewport.Width / page.Width, viewport.Height / page.Height);
+        if (scale <= 0 || !double.IsFinite(scale * Math.Max(page.Width, page.Height))) return;
+        Zoom = next;
         Place(point, anchor);
     }
 

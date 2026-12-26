@@ -161,6 +161,20 @@ public sealed class Store : IDisposable
     internal void CacheClassification(string version, ClassificationResult result) =>
         Execute("INSERT OR REPLACE INTO classification_cache(hash,version,data) VALUES($a,$b,$c);", result.Hash, version, Pack(result));
 
+    // Manual choices belong to one invoice row, unlike reusable model predictions.
+    internal ClassificationResult? ManualCategoryFor(long rowId, string hash) =>
+        CachedClassification(hash, $"manual/{rowId}");
+
+    internal void RememberCategory(InvoiceRow row)
+    {
+        if (row.Hash is not { } hash) return;
+        string key = $"manual/{row.Id}";
+        if (row.Classification is { Source: ClassificationSource.Manual } manual && manual.Hash == hash)
+            CacheClassification(key, manual);
+        else
+            Execute("DELETE FROM classification_cache WHERE hash=$a AND version=$b;", hash, key);
+    }
+
     public MoveJournal PrepareMove(InvoiceRow row, string target, string identity, bool undo, string? expectedHash = null)
     {
         MoveJournal move = new(0, row.Id, row.CurrentPath, target, expectedHash ?? row.Hash!, identity, undo,
@@ -198,7 +212,7 @@ public sealed class Store : IDisposable
     }
 
     // Called in the transaction releasing the journal. Preserve cached recognition and invalidate only the affected snapshots.
-    internal void RequireRescanAfterMove(MoveJournal move, bool recovered)
+    internal void RequireRescanAfterMove(MoveJournal move, bool recovered, bool success)
     {
         var paths = CollectRecoveryPaths([move.From, move.To]);
         var rows = recovered
@@ -211,7 +225,13 @@ public sealed class Store : IDisposable
         const string reason = "文件操作保护已解除，请重新扫描并核对文件及发票资格。";
         foreach (var row in rows.Where(row => IsProtectedPath(paths, row.CurrentPath)))
         {
-            SaveRow(row with { Validation = ValidationState.AwaitingScan, Message = reason, DuplicateContentOf = null });
+            // Follow only the journaled source, never another copy with identical bytes.
+            bool follow = success && (row.Hash ?? row.LastReadableHash) == move.Hash &&
+                (row.FileIdentity is null ? row.CurrentPath == move.From :
+                    row.FileIdentity == move.Identity && StringComparer.OrdinalIgnoreCase.Equals(row.CurrentPath, move.From));
+            SaveRow(row with { CurrentPath = follow ? move.To : row.CurrentPath,
+                FileIdentity = follow ? move.Identity : row.FileIdentity,
+                Validation = ValidationState.AwaitingScan, Message = reason, DuplicateContentOf = null });
             affected.Add(row.JobId);
         }
         var legacyJobs = recovered ? Query<ExportRecord>("""

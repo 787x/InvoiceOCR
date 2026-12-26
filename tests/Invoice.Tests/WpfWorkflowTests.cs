@@ -16,6 +16,9 @@ using PixelFormats = System.Windows.Media.PixelFormats;
 
 namespace Invoice.Tests;
 
+[CollectionDefinition("WPF preview", DisableParallelization = true)]
+public sealed class PreviewCollection { }
+
 [Collection("WPF preview")]
 public sealed class WpfWorkflowTests
 {
@@ -565,6 +568,23 @@ public sealed class WpfWorkflowTests
                         detail.ShowDialog();
                         await navigation;
                         Assert.Null(detail.OriginalPreview.Source);
+                        var review = new ReviewDialog(row with { Locations = [new(1), new(2)], SourcePageCount = 2 },
+                            new Pdfium()) { Owner = window };
+                        var check = InDialog(app, review.Title, async dialog =>
+                        {
+                            try
+                            {
+                                var preview = ReviewPreview(dialog);
+                                await WaitFor(() => preview.Source is not null && preview.PageLabel == "1 / 2");
+                                Click(dialog, "下一页");
+                                await WaitFor(() => preview.Source is not null && preview.PageLabel == "2 / 2");
+                                Click(dialog, "上一页");
+                                await WaitFor(() => preview.Source is not null && preview.PageLabel == "1 / 2");
+                            }
+                            finally { dialog.Close(); }
+                        });
+                        review.ShowDialog();
+                        await check;
                         Assert.Same(classicBitmap, classicPreview.Source);
                         Assert.Equal(classicBounds, classicPreview.ImageBounds);
                         Click(window, "适合窗口");
@@ -647,6 +667,14 @@ public sealed class WpfWorkflowTests
 
     private static async Task ExercisePreviewMouse(Window window, InvoicePreviewControl preview, bool verifyUpgrade = false)
     {
+        bool wasTopmost = window.Topmost;
+        window.Topmost = true;
+        try { await ExerciseMouseInput(window, preview, verifyUpgrade); }
+        finally { window.Topmost = wasTopmost; }
+    }
+
+    private static async Task ExerciseMouseInput(Window window, InvoicePreviewControl preview, bool verifyUpgrade)
+    {
         const uint leftDown = 0x0002, leftUp = 0x0004, wheel = 0x0800;
         window.Activate();
         await WaitFor(() => !preview.ImageBounds.IsEmpty);
@@ -663,7 +691,16 @@ public sealed class WpfWorkflowTests
             MouseEvent(leftUp, 0, 0, 0, 0);
             await WaitFor(() => window.IsActive);
         }
-        await WaitFor(() => viewport.IsMouseOver);
+        // Activation and layout can move the viewport after the initial cursor placement.
+        await WaitFor(() =>
+        {
+            if (viewport.IsMouseOver && (System.Windows.Input.Mouse.GetPosition(viewport) - anchor).Length <= 1)
+                return true;
+            MoveTo(center);
+            MoveTo(anchor);
+            System.Windows.Input.Mouse.Synchronize();
+            return false;
+        });
         MouseEvent(wheel, 0, 0, 480, 0);
         await WaitFor(() => preview.Zoom > 1);
         Assert.Equal(Math.Pow(1.15, 4), preview.Zoom, 8);
@@ -677,7 +714,8 @@ public sealed class WpfWorkflowTests
         {
             var before = preview.Source;
             MouseEvent(wheel, 0, 0, 1920, 0);
-            await WaitFor(() => preview.Zoom == 10);
+            await WaitFor(() => preview.Zoom > 10);
+            Assert.Equal(Math.Pow(1.15, 20), preview.Zoom, 8);
             var magnified = preview.ImageBounds;
             await WaitFor(() => preview.Source != before);
             Assert.True(Math.Max(preview.Source!.PixelWidth, preview.Source.PixelHeight) > 1600);
@@ -712,13 +750,16 @@ public sealed class WpfWorkflowTests
         void MoveTo(Point point)
         {
             Point screen = viewport.PointToScreen(point);
-            Assert.True(SetCursorPos((int)Math.Round(screen.X), (int)Math.Round(screen.Y)));
+            const uint moveAbsolute = 0x8000 | 0x4000 | 0x0001;
+            const int left = 76, top = 77, width = 78, height = 79; // SM_*VIRTUALSCREEN
+            static uint Normalize(double position, int origin, int size) =>
+                (uint)((Math.Round(position) - GetSystemMetrics(origin) + .5) * 65536 / GetSystemMetrics(size));
+            MouseEvent(moveAbsolute, Normalize(screen.X, left, width), Normalize(screen.Y, top, height), 0, 0);
         }
     }
 
     [DllImport("user32.dll")]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool SetCursorPos(int x, int y);
+    private static extern int GetSystemMetrics(int index);
 
     [DllImport("user32.dll", EntryPoint = "mouse_event")]
     private static extern void MouseEvent(uint flags, uint x, uint y, uint data, nuint extraInfo);

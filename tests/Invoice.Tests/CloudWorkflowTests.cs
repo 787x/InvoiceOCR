@@ -14,6 +14,47 @@ namespace Invoice.Tests;
 public sealed class CloudWorkflowTests
 {
     [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    [InlineData(true, false, true)]
+    public void SharedCopiesSurviveUntilLastUndo(bool ownerFirst, bool modify, bool pause = false)
+    {
+        using var folder = new TestFolder();
+        using var store = new Store(folder.Database);
+        var original = folder.Write("原件.pdf", PdfFixture.Invoice(pages: 2));
+        var pdf = new Pdfium();
+        using var api = new Api(_ => Invoices([Entry(10, 1, amount: "668.90"), Entry(11, 2, amount: "100.00")]));
+        using var http = new HttpClient(api);
+        var batch = new Batch(store, new NativeRecognizer(pdf), cloud: Cloud(http, pdf));
+        var rename = new Renaming(store, new InvoiceSplitter(pdf));
+        Job Run()
+        {
+            var job = batch.Run(store.AddJob(folder.Files, new("", false, true, "")), null, default).Job;
+            rename.Execute(job, rename.Plan(job));
+            return job;
+        }
+        var owner = Run();
+        var other = Run();
+        var files = store.DerivedFiles();
+        Assert.Equal(2, files.Count);
+        Assert.All(files, file => Assert.Contains(other.Id, file.ReferencingJobs!));
+        if (pause)
+        {
+            other = batch.Run(other, null, new CancellationToken(true)).Job;
+            Assert.False(other.Finished);
+        }
+        rename.Undo(ownerFirst ? owner : other);
+        Assert.All(files, file => Assert.True(File.Exists(file.Path)));
+        if (modify) File.AppendAllText(files[0].Path, "保留");
+        rename.Undo(ownerFirst ? other : owner);
+        Assert.True(File.Exists(original));
+        Assert.Equal(modify, File.Exists(files[0].Path));
+        Assert.False(File.Exists(files[1].Path));
+        Assert.Equal(modify ? 1 : 0, store.DerivedFiles().Count);
+    }
+
+    [Theory]
     [InlineData(CloudProvider.MiMo, false)]
     [InlineData(CloudProvider.DeepSeek, true)]
     [InlineData(CloudProvider.Compatible, true)]
