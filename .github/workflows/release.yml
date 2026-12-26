@@ -1,0 +1,83 @@
+name: Build Windows packages
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2025
+    strategy:
+      fail-fast: false
+      matrix:
+        edition: [lite, standard, full]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1
+        with:
+          dotnet-version: '10.0.x'
+      - name: Install uv
+        if: matrix.edition != 'lite'
+        run: python -m pip install uv
+      - name: Publish and verify package
+        env:
+          EDITION: ${{ matrix.edition }}
+        run: |
+          $folder = Join-Path $env:RUNNER_TEMP 'InvoiceDesk 发布包'
+          if ($env:EDITION -eq 'lite') {
+            dotnet publish src/Invoice.App -c Release -r win-x64 --self-contained true -p:RestoreLockedMode=true -o $folder
+            if ($LASTEXITCODE) { throw 'Publish failed' }
+          } else {
+            ./scripts/Publish-InvoiceDeskOcr.ps1 -OutputDirectory $folder -ComponentCache "$env:RUNNER_TEMP/ocr" -WithoutXiaomi:($env:EDITION -eq 'standard')
+          }
+          ./scripts/Package-InvoiceDesk.ps1 -Edition $env:EDITION -PublishedDirectory $folder -Destination packages
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: InvoiceDesk-win-x64-${{ matrix.edition }}
+          path: packages/*.zip
+          compression-level: 0
+          if-no-files-found: error
+
+  tests:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    uses: ./.github/workflows/windows.yml
+
+  release:
+    needs: [build, tests]
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0
+        with:
+          pattern: InvoiceDesk-win-x64-*
+          merge-multiple: true
+          path: packages
+      - name: Publish verified archives
+        working-directory: packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          assets=()
+          for edition in lite standard full; do
+            zip="InvoiceDesk-win-x64-$edition.zip"
+            unzip -tq "$zip"
+            if (( $(stat -c %s "$zip") >= 2147483648 )); then
+              split -b 2000M -d -a 3 --numeric-suffixes=1 "$zip" "$zip."
+              assets+=("$zip".*)
+            else
+              assets+=("$zip")
+            fi
+          done
+          sha256sum "${assets[@]}" > SHA256SUMS.txt
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --generate-notes "${assets[@]}" SHA256SUMS.txt

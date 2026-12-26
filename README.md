@@ -61,15 +61,33 @@ dotnet build InvoiceDesk.slnx -c Release --no-restore
 dotnet test InvoiceDesk.slnx -c Release --no-build
 # 日常发行的 OCR 完整版
 .\scripts\Publish-InvoiceDeskOcr.ps1 -OutputDirectory artifacts\win-x64-ocr -ComponentCache D:\InvoiceOCR-components
+# 标准版保留两套运行环境和 PP-OCRv6，省去 Xiaomi 主模型及视觉投影器
+.\scripts\Publish-InvoiceDeskOcr.ps1 -WithoutXiaomi -OutputDirectory artifacts\win-x64-standard -ComponentCache D:\InvoiceOCR-components
 # 支持原生 PDF 和云端识别的轻量版
 dotnet publish src/Invoice.App -c Release -r win-x64 --self-contained true -p:RestoreLockedMode=true -o artifacts/win-x64
 ~~~
 
-GitHub Actions 在推送到 main、codex/** 或向 main 提交 PR 时运行。两个工作流也支持手动运行。Release and quality 在默认分支每周一 UTC 03:17 复查。
+标准版可以在本地 OCR 设置中单独测试 PP-OCRv6。未补装 Xiaomi 模型时，双引擎自动确认和 Xiaomi 本地分类不可用。将匹配的 `Xiaomi-OCR-0.gguf` 和 `mmproj-f16.gguf` 放入 `Ocr\models` 后重启即可使用内置模型配置，也可在设置中指定外部模型。标准版构建无需下载这两个文件，不能与 Xiaomi 量化或已有权重参数同时指定。
+
+### GitHub Actions 三版本构建
+
+创建或重新打开面向 `main` 的 PR、向该 PR 推送新提交、推送到 `main` 或在 **Actions → Build Windows packages → Run workflow** 手动运行时，三个 Windows x64 任务并行生成 ZIP。验收时可从 PR 的 Checks 进入对应的工作流运行页面，在 Artifacts 下载。若下载的是 GitHub 打包的外层 ZIP，解压后再解压里面的应用包。PR 构建不会发布到 Releases。
+
+| 文件 | 内置组件 |
+| --- | --- |
+| `InvoiceDesk-win-x64-lite.zip` | 原生 PDF 和云端识别 |
+| `InvoiceDesk-win-x64-standard.zip` | 增加 PP-OCRv6、Python、llama.cpp 和 CUDA 运行组件 |
+| `InvoiceDesk-win-x64-full.zip` | 在标准版基础上增加 Xiaomi-OCR-0 Q4_K_M 和视觉投影器 |
+
+只有推送 `v*` 标签（例如 `v1.2.0`）会自动创建 GitHub Release。三个包均须通过主窗口启动和关闭检查，标准版、完整版还会用随包的 PP-OCRv6 识别两张合成票。标签构建同时运行 Windows 自动化测试。全部通过后，工作流校验 ZIP，发布三个版本、SHA256SUMS.txt 和自动生成的更新说明。若 ZIP 达到 2 GiB，会按 2000 MiB 分卷，下载同一版本全部分卷后用 7-Zip 打开 `.zip.001` 解压。发布任务需要仓库允许 GITHUB_TOKEN 写入 contents。
+
+### 持续集成
+
+下列两个检查工作流在推送到 main、codex/** 或向 main 提交 PR 时运行，也支持手动运行。Release and quality 在默认分支每周一 UTC 03:17 复查。
 
 - Windows build and test 在摘要中显示通过、失败、跳过数量及行和分支覆盖率，test-results 提供 TRX 和 Cobertura XML。
 - Release and quality 检查 Python 和 PowerShell 脚本，用 CodeQL 扫描 C# 和 Python，审计 NuGet 直接与传递依赖以及锁定的 Python 包。高危和严重漏洞会使依赖检查失败，中低危只警告。Python 漏洞按 GitHub 安全公告分级，无法匹配等级时提示警告。审计执行出错仍会失败，详细信息见 dependencies 日志。
-- publish 在中文含空格路径验证独立发布文件、启动主窗口并正常关闭。InvoiceDesk-win-x64 是基础版测试包，完整离线 OCR 安装包仍用 scripts/Publish-InvoiceDeskOcr.ps1 生成。
+- Release and quality 中的 publish 在中文含空格路径验证独立发布文件、启动主窗口并正常关闭。InvoiceDesk-win-x64 是该任务的基础版测试包。
 - cpu-ocr 通过 Prepare-LocalOcrModels.ps1 -PaddleOnly 下载并校验 PP-OCRv6 medium 权重，调用生产环境的 Python 工作进程识别两张合成图片，逐项核对英文标题、号码和金额。该检查不覆盖小米模型、GPU 或私有票据。
 
 普通测试使用合成票。Windows build and test 与默认本地命令运行同一套自动化测试，私有样本、实模和交互式 WPF 验证默认跳过。在有桌面会话的 Windows 环境，可设置 INVOICE_GUI_TEST=1，再运行测试，验证 WPF 历史设置、暂停、继续、原件预览、复核、改名，以及两套界面的分类编辑和筛选。可另设 INVOICE_GUI_CAPTURE 为当前工作区之外或 artifacts 下的 PNG 路径，保存合成票界面截图。

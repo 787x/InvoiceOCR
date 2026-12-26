@@ -30,7 +30,7 @@
 | 组件 | 固定版本 |
 | --- | --- |
 | llama.cpp | `b10568`，Windows 官方构建提交 `873e5d8e39feb34a376e0efd01bf3f665dfffeb5`，CUDA 12.4 x64 |
-| 默认 Q4_K_M | prithivMLmods 修订 `7bbfa072e0f3d70ac722e26fbccef5b9f64b7121`，配合 xzl01 `v1.0.0` F16 投影器 |
+| 默认 Q4_K_M（[项目镜像](https://github.com/787x/InvoiceOCR/releases/tag/models-xiaomi-ocr-0-v1)） | prithivMLmods 修订 `7bbfa072e0f3d70ac722e26fbccef5b9f64b7121`，配合 xzl01 `v1.0.0` F16 投影器 |
 | Q8_0 及同源 Q4_K_M 对照 | richardyoung 修订 `a0cb6d2813d1bf778f06d22bb7a78e35bc4287b8`，配合同一修订的 F16 投影器 |
 | PP-OCRv6 medium 检测和识别 | PaddlePaddle 官方 ONNX，检测 `61323801669c338b7891481ec7bac61ce31b576a`，识别 `50c7eacafc52fa7bcf4194e8cd08e46f8558504b` |
 | PP-OCRv6 small 检测和识别 | PaddlePaddle 官方 ONNX，检测 `28fe5895c24fd108c19eb3e8479f4ab385fbfc62`，识别 `b8f84f0b80c529de40b4fbb3544b84fa7233a513` |
@@ -40,7 +40,7 @@ PP-OCRv6 工作进程直接复用官方检测、裁剪、识别、字典和解�
 
 Xiaomi 模型使用 Qwen3.5 多模态 GGUF、匹配的视觉投影器和 llama.cpp 图像预处理。KIE 提示词和 JSON 协议在 `src/Invoice.Core/Ocr/invoice-kie.txt`。模型按票面中文标签返回金额和其他字段，解析到原有业务字段后继续独立核验。自定义内容会与内置协议一起提交，可在设置中预览。默认使用 GGUF 的 Jinja 模板，发送单图和单条用户消息，并用 JSON Schema 约束响应。C# 验证生成是否正常结束，并独立检查 JSON、字段类型、字段证据及业务约束。PP-OCRv6 的文本框坐标为处理后图像的像素坐标，原点在左上。关联记录含输出尺寸、原件尺寸、EXIF 方向、追加旋转及 PDF 页框和旋转。Xiaomi 的 KIE 返回文本证据。全页复核读不到票头而关键字段已有证据时，PP-OCRv6 会对原页上方局部降低亮色印章干扰，再单独读取票头。仍需两边确认一致的票种与单票条件。主引擎在大写栏重复小写金额时，只在复核引擎读到的中文大写与两边小写金额精确一致的情况下完成金额核对。
 
-[llama.cpp b10568](https://github.com/ggml-org/llama.cpp/releases/tag/b10568) · [Xiaomi-OCR-0](https://github.com/xiaomi-research/Xiaomi-OCR-0) · [prithivMLmods 权重](https://huggingface.co/prithivMLmods/Xiaomi-OCR-0-GGUF/tree/7bbfa072e0f3d70ac722e26fbccef5b9f64b7121) · [xzl01 F16 投影器](https://github.com/xzl01/Xiaomi-OCR-0-GGUF/releases/tag/v1.0.0) · [richardyoung 量化](https://huggingface.co/richardyoung/Xiaomi-OCR-0-GGUF/tree/a0cb6d2813d1bf778f06d22bb7a78e35bc4287b8) · [PaddleOCR 文档](https://www.paddleocr.ai/latest/en/version3.x/algorithm/PP-OCRv6/PP-OCRv6.html)
+[llama.cpp b10568](https://github.com/ggml-org/llama.cpp/releases/tag/b10568) · [Xiaomi-OCR-0](https://github.com/xiaomi-research/Xiaomi-OCR-0) · [prithivMLmods 权重](https://huggingface.co/prithivMLmods/Xiaomi-OCR-0-GGUF) · [xzl01 F16 投影器](https://github.com/xzl01/Xiaomi-OCR-0-GGUF/releases/tag/v1.0.0) · [richardyoung 量化](https://huggingface.co/richardyoung/Xiaomi-OCR-0-GGUF/tree/a0cb6d2813d1bf778f06d22bb7a78e35bc4287b8) · [PaddleOCR 文档](https://www.paddleocr.ai/latest/en/version3.x/algorithm/PP-OCRv6/PP-OCRv6.html)
 
 ## 消费分类
 

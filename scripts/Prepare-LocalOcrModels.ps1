@@ -5,10 +5,14 @@ param(
     [ValidateSet('medium','small')][string]$Variant = 'medium',
     [string]$ExistingXiaomiQ4,
     [switch]$MatchedGguf,
+    [switch]$WithoutXiaomi,
     [switch]$PaddleOnly
 )
 
 $ErrorActionPreference = 'Stop'
+if ($WithoutXiaomi -and ($ExistingXiaomiQ4 -or $MatchedGguf -or $PSBoundParameters.ContainsKey('Quantization'))) {
+    throw 'WithoutXiaomi cannot be combined with Xiaomi model options.'
+}
 $Root = [IO.Path]::GetFullPath($Directory)
 $null = New-Item -ItemType Directory -Force -Path $Root
 function Get-VerifiedFile([string]$Url, [string]$Path, [string]$Sha) {
@@ -102,10 +106,25 @@ $null = New-Item -ItemType Directory -Force -Path $licenseDir
 Get-VerifiedFile 'https://raw.githubusercontent.com/ggml-org/llama.cpp/873e5d8e39feb34a376e0efd01bf3f665dfffeb5/LICENSE' (Join-Path $licenseDir 'llama-LICENSE.txt') '94f29bbed6a22c35b992c5c6ebf0e7c92f13b836b90f36f461c9cf2f0f1d010d'
 Get-VerifiedFile 'https://raw.githubusercontent.com/PaddlePaddle/PaddleX/v3.7.0/LICENSE' (Join-Path $licenseDir 'ocr-APACHE-2.0.txt') 'accc36c817ac5ede473d05732e14afc11cb6e55ef5919bc826b653f631165043'
 
+$settings = @{
+    Server = Join-Path $llama 'llama-server.exe'
+    Python = $interpreter
+    Detection = Join-Path $Root "PP-OCRv6_${Variant}_det_onnx"
+    Recognition = Join-Path $Root "PP-OCRv6_${Variant}_rec_onnx"
+    Variant = $Variant
+}
+if ($WithoutXiaomi) {
+    $manifest = Join-Path $Root "ocr-without-xiaomi-$Variant.json"
+    $settings | ConvertTo-Json | Set-Content -LiteralPath $manifest -Encoding utf8
+    Write-Output $manifest
+    return
+}
+
 if ($ExistingXiaomiQ4 -and ($MatchedGguf -or $Quantization -ne 'Q4_K_M')) {
     throw 'ExistingXiaomiQ4 requires the default Q4_K_M family.'
 }
 if ($Quantization -eq 'Q4_K_M' -and !$MatchedGguf) {
+    $mirror = 'https://github.com/787x/InvoiceOCR/releases/download/models-xiaomi-ocr-0-v1'
     $sha = '1e497ff06b91a3d822c543066df3e9ef69c62c5423be09d739dfa1db55630d3a'
     if ($ExistingXiaomiQ4) {
         $weight = [IO.Path]::GetFullPath($ExistingXiaomiQ4)
@@ -114,10 +133,10 @@ if ($Quantization -eq 'Q4_K_M' -and !$MatchedGguf) {
         }
     } else {
         $weight = Join-Path $Root 'Xiaomi-OCR-0.Q4_K_M.gguf'
-        Get-VerifiedFile 'https://huggingface.co/prithivMLmods/Xiaomi-OCR-0-GGUF/resolve/7bbfa072e0f3d70ac722e26fbccef5b9f64b7121/Xiaomi-OCR-0.Q4_K_M.gguf' $weight $sha
+        Get-VerifiedFile "$mirror/Xiaomi-OCR-0.Q4_K_M.gguf" $weight $sha
     }
     $projector = Join-Path $Root 'mmproj-f16.gguf'
-    Get-VerifiedFile 'https://github.com/xzl01/Xiaomi-OCR-0-GGUF/releases/download/v1.0.0/mmproj-f16.gguf' $projector '037e6a655ff168a5decb51c16dc819c06b7e19684441e98f00cb732c2ac61084'
+    Get-VerifiedFile "$mirror/mmproj-f16.gguf" $projector '037e6a655ff168a5decb51c16dc819c06b7e19684441e98f00cb732c2ac61084'
 } else {
     $xiaomi = 'https://huggingface.co/richardyoung/Xiaomi-OCR-0-GGUF/resolve/a0cb6d2813d1bf778f06d22bb7a78e35bc4287b8'
     $weights = @{
@@ -130,15 +149,8 @@ if ($Quantization -eq 'Q4_K_M' -and !$MatchedGguf) {
     Get-VerifiedFile "$xiaomi/mmproj-Xiaomi-OCR-0-F16.gguf" $projector 'cd6a69a6fd4c36dbc5ca56bd1a5b9cfca3deb2043e645e95b8491e2fc0f29659'
 }
 
-$settings = @{
-    Server = Join-Path $llama 'llama-server.exe'
-    Model = $weight
-    Projector = $projector
-    Python = $interpreter
-    Detection = Join-Path $Root "PP-OCRv6_${Variant}_det_onnx"
-    Recognition = Join-Path $Root "PP-OCRv6_${Variant}_rec_onnx"
-    Variant = $Variant
-}
+$settings.Model = $weight
+$settings.Projector = $projector
 $suffix = if ($MatchedGguf -and $Quantization -eq 'Q4_K_M') { '-matched' } else { '' }
 $manifest = Join-Path $Root "ocr-$Quantization-$Variant$suffix.json"
 $settings | ConvertTo-Json | Set-Content -LiteralPath $manifest -Encoding utf8
