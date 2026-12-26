@@ -31,8 +31,10 @@ jobs:
         if: always()
         run: |
           $trx = Get-ChildItem reports -Filter *.trx | Select-Object -First 1
-          $counts = ([xml](Get-Content $trx.FullName -Raw)).TestRun.ResultSummary.Counters
-          "Tests: $($counts.passed) passed, $($counts.failed) failed, $($counts.notExecuted) skipped" >> $env:GITHUB_STEP_SUMMARY
+          $run = ([xml](Get-Content $trx.FullName -Raw)).TestRun
+          $counts = $run.ResultSummary.Counters
+          $skipped = @($run.Results.UnitTestResult | Where-Object outcome -eq 'NotExecuted').Count
+          "Tests: $($counts.passed) passed, $($counts.failed) failed, $skipped skipped" >> $env:GITHUB_STEP_SUMMARY
           $file = Get-ChildItem reports -Recurse -Filter coverage.cobertura.xml | Select-Object -First 1
           if (!$file -or [int]$counts.executed -eq 0) { throw 'Missing test or coverage report' }
           $coverage = ([xml](Get-Content $file.FullName -Raw)).coverage
