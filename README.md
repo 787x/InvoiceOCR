@@ -68,7 +68,7 @@ dotnet publish src/Invoice.App -c Release -r win-x64 --self-contained true -p:Re
 GitHub Actions 在推送到 main、codex/** 或向 main 提交 PR 时运行。两个工作流也支持手动运行。Release and quality 在默认分支每周一 UTC 03:17 复查。
 
 - Windows build and test 在摘要中显示通过、失败、跳过数量及行和分支覆盖率，test-results 提供 TRX 和 Cobertura XML。
-- Release and quality 检查 Python 和 PowerShell 脚本，用 CodeQL 扫描 C# 和 Python，审计 NuGet 直接与传递依赖以及锁定的 Python 包。依赖审计发现已知漏洞时会失败，详细信息见 dependencies 日志。
+- Release and quality 检查 Python 和 PowerShell 脚本，用 CodeQL 扫描 C# 和 Python，审计 NuGet 直接与传递依赖以及锁定的 Python 包。高危和严重漏洞会使依赖检查失败，中低危只警告。Python 漏洞按 GitHub 安全公告分级，无法匹配等级时提示警告。审计执行出错仍会失败，详细信息见 dependencies 日志。
 - publish 在中文含空格路径验证独立发布文件、启动主窗口并正常关闭。InvoiceDesk-win-x64 是基础版测试包，完整离线 OCR 安装包仍用 scripts/Publish-InvoiceDeskOcr.ps1 生成。
 - cpu-ocr 通过 Prepare-LocalOcrModels.ps1 -PaddleOnly 下载并校验 PP-OCRv6 medium 权重，调用生产环境的 Python 工作进程识别两张合成图片，逐项核对英文标题、号码和金额。该检查不覆盖小米模型、GPU 或私有票据。
 
