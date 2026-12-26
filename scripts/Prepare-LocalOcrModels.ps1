@@ -123,17 +123,18 @@ if ($WithoutXiaomi) {
 if ($ExistingXiaomiQ4 -and ($MatchedGguf -or $Quantization -ne 'Q4_K_M')) {
     throw 'ExistingXiaomiQ4 requires the default Q4_K_M family.'
 }
-if ($Quantization -eq 'Q4_K_M' -and !$MatchedGguf) {
-    $sha = '1e497ff06b91a3d822c543066df3e9ef69c62c5423be09d739dfa1db55630d3a'
-    if ($ExistingXiaomiQ4) {
-        $weight = [IO.Path]::GetFullPath($ExistingXiaomiQ4)
-        if ((Get-FileHash -LiteralPath $weight).Hash -ne $sha) {
-            throw 'The existing Q4 weight does not match the pinned prithivMLmods conversion.'
-        }
-    } else {
-        $weight = Join-Path $Root 'Xiaomi-OCR-0.Q4_K_M.gguf'
-        Get-VerifiedFile 'https://huggingface.co/prithivMLmods/Xiaomi-OCR-0-GGUF/resolve/7bbfa072e0f3d70ac722e26fbccef5b9f64b7121/Xiaomi-OCR-0.Q4_K_M.gguf' $weight $sha
+# The original upstream revision is gone. Keep verified local copies usable.
+$legacySha = '1e497ff06b91a3d822c543066df3e9ef69c62c5423be09d739dfa1db55630d3a'
+$legacyFile = Join-Path $Root 'Xiaomi-OCR-0.Q4_K_M.gguf'
+if ($ExistingXiaomiQ4) {
+    $legacyFile = [IO.Path]::GetFullPath($ExistingXiaomiQ4)
+    if ((Get-FileHash -LiteralPath $legacyFile).Hash -ne $legacySha) {
+        throw 'The existing Q4 weight does not match the pinned prithivMLmods conversion.'
     }
+}
+if ($ExistingXiaomiQ4 -or ($Quantization -eq 'Q4_K_M' -and !$MatchedGguf -and
+    (Test-Path -LiteralPath $legacyFile -PathType Leaf) -and (Get-FileHash -LiteralPath $legacyFile).Hash -eq $legacySha)) {
+    $weight = $legacyFile
     $projector = Join-Path $Root 'mmproj-f16.gguf'
     Get-VerifiedFile 'https://github.com/xzl01/Xiaomi-OCR-0-GGUF/releases/download/v1.0.0/mmproj-f16.gguf' $projector '037e6a655ff168a5decb51c16dc819c06b7e19684441e98f00cb732c2ac61084'
 } else {
