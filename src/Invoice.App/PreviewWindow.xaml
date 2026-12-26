@@ -17,7 +17,7 @@
                             <Button Content="上一页" Click="OnPreviousPage" IsEnabled="{Binding HasPreviousPage, ElementName=OriginalPreview}"/>
                             <TextBlock Text="{Binding PageLabel, ElementName=OriginalPreview}" MinWidth="52" TextAlignment="Center" VerticalAlignment="Center" Margin="4,0,10,6"/>
                             <Button Content="下一页" Click="OnNextPage" IsEnabled="{Binding HasNextPage, ElementName=OriginalPreview}"/>
-                            <Button Content="另存当前页…" Click="OnSavePage" IsEnabled="{Binding HasMultiplePages, ElementName=OriginalPreview}"/>
+                            <Button Content="另存当前页…" Click="OnSavePage" IsEnabled="{Binding CanSavePage, ElementName=OriginalPreview}"/>
                         </WrapPanel>
                     </local:InvoicePreviewControl.PageTools>
                 </local:InvoicePreviewControl>

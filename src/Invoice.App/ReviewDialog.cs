@@ -239,20 +239,40 @@ internal sealed class ReviewDialog : FormDialog
         DockPanel.SetDock(sourcePage, Dock.Top);
         pane.Children.Add(sourcePage);
         pane.Children.Add(preview);
-        Loaded += async (_, _) =>
+        var reader = new PreviewReader(pdf);
+        var previous = new Button { Content = "上一页" };
+        var next = new Button { Content = "下一页" };
+        var label = new TextBlock { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(5) };
+        var tools = new WrapPanel { Children = { previous, label, next }, Visibility = Visibility.Collapsed };
+        preview.PageTools = tools;
+        preview.PropertyChanged += (_, _) =>
         {
-            int page = row.Locations is { Length: > 0 } locations ? locations.Min(location => location.Page) - 1 : 0;
-            var render = new PreviewReader(pdf).ForPage(row, page, row.Automatic?.Local?.Image?.ExtraRotation ?? 0);
-            if (await preview.OpenPage(render, page) is not { } original) return;
+            tools.Visibility = preview.HasMultiplePages ? Visibility.Visible : Visibility.Collapsed;
+            previous.IsEnabled = preview.HasPreviousPage;
+            next.IsEnabled = preview.HasNextPage;
+            label.Text = preview.PageLabel;
+        };
+        previous.Click += async (_, _) => await LoadPage(preview.PageIndex - 1);
+        next.Click += async (_, _) => await LoadPage(preview.PageIndex + 1);
+        Loaded += async (_, _) => await LoadPage(row.Locations is { Length: > 0 } locations
+            ? locations.Min(location => location.Page) - 1 : 0);
+
+        async Task LoadPage(int page)
+        {
+            canReviewOriginal = false;
+            sourcePage.Text = row.Locations is { Length: > 0 } ? $"本票来源页：{row.SourcePages}" : "";
+            if (await preview.OpenInvoicePage(reader, row, page) is not { } original) return;
             if (original.IsPartial)
             {
                 sourcePage.Text = "此原件仅预览首帧，无法完成复核。";
                 return;
             }
-            canReviewOriginal = original.Count == 1 || row.Locations is { Length: > 0 } &&
-                (!row.CloudPageProblem || row.Locations.Select(location => location.Page).Distinct().Count() == 1);
-            if (original.Count > 1) sourcePage.Text = $"当前来源页 {preview.PageLabel}。完整原件可在结果详情中查看。";
-        };
+            bool onSource = row.Locations?.Any(location => location.Page == preview.PageIndex + 1) == true;
+            canReviewOriginal = original.Count == 1 || onSource &&
+                (!row.CloudPageProblem || row.Locations!.Select(location => location.Page).Distinct().Count() == 1);
+            if (original.Count > 1 && !onSource)
+                sourcePage.Text += row.Locations is { Length: > 0 } ? "（请回到来源页保存复核）" : "尚未确认本票来源页。";
+        }
         Closed += (_, _) => preview.ClearPage();
         return pane;
     }

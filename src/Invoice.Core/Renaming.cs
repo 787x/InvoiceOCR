@@ -160,12 +160,33 @@ public sealed class Renaming(Store store, IInvoiceSplitter? splitter = null, Bat
 
     public void Undo(Job job, long? onlyRow = null)
     {
-        foreach (var file in store.DerivedFiles().Where(f => f.JobId == job.Id && (onlyRow is null || f.RowId == onlyRow)))
+        foreach (var file in store.DerivedFiles())
         {
+            var references = file.ReferencingJobs ?? [];
+            if (file.JobId != job.Id)
+            {
+                if (references.Contains(job.Id) && (onlyRow is null || Related(file, store.GetRow(onlyRow.Value))))
+                    store.SaveDerived(file with { ReferencingJobs = references.Where(id => id != job.Id).ToArray() });
+                continue;
+            }
+            if (onlyRow is not null && file.RowId != onlyRow) continue;
             var row = store.GetRow(file.RowId);
-            if (store.Jobs().Where(other => other.Id != job.Id && other.Finished &&
-                (file.ReferencingJobs ?? []).Contains(other.Id)).Any(other => store.Rows(other.Id).GroupBy(r => r.SourceId)
-                    .Any(group => group.Any(candidate => References(file, candidate, other, group))))) continue;
+            // Transfer cleanup responsibility so the last task can undo in either order.
+            var successor = references.Select(store.GetJob)
+                .SelectMany(other => store.Rows(other.Id).GroupBy(r => r.SourceId)
+                    .SelectMany(group => group.Where(candidate => StillUses(file, candidate, other, group))))
+                .FirstOrDefault();
+            if (successor is not null)
+            {
+                store.Atomic(() =>
+                {
+                    store.SaveDerived(file with { JobId = successor.JobId, RowId = successor.Id,
+                        ReferencingJobs = references.Where(id => id != successor.JobId).ToArray() });
+                    store.SaveRow(row with { Move = MoveState.Undone, FileMessage = "已撤销，其他任务仍在使用独立发票副本。" });
+                    store.InvalidateExport(job.Id);
+                });
+                continue;
+            }
             try
             {
                 DeleteGenerated(file);
@@ -179,6 +200,7 @@ public sealed class Renaming(Store store, IInvoiceSplitter? splitter = null, Bat
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or Win32Exception) { Failure(row, ex.Message); }
         }
+        var pendingUndo = new List<(InvoiceRow Row, MoveJournal Move)>();
         foreach (var row in store.Rows(job.Id).Where(r => !r.RecoveryProtected && r.Move != MoveState.Pending &&
             (onlyRow is null || r.Id == onlyRow)))
         {
@@ -189,8 +211,11 @@ public sealed class Renaming(Store store, IInvoiceSplitter? splitter = null, Bat
                 if (move.State == MoveState.Undone) history.TryPop(out _);
             }
             if (history.TryPeek(out var last) && SamePath(last.To, row.CurrentPath))
-                Apply(row, last.From, last.Hash, true, last.Identity);
+                pendingUndo.Add((row, last));
         }
+        // A later rename can occupy a path released by an earlier one.
+        foreach (var (row, move) in pendingUndo.OrderByDescending(entry => entry.Move.Id))
+            Apply(row, move.From, move.Hash, true, move.Identity);
     }
 
     private static bool FullPdfPages(InvoiceRow row, IEnumerable<InvoiceRow> siblings) =>
@@ -272,12 +297,16 @@ public sealed class Renaming(Store store, IInvoiceSplitter? splitter = null, Bat
             .Where(entry => entry.Source is not null).Select(entry => (entry.File, Source: entry.Source!)).ToArray();
         if (candidates.Length == 0) return [];
         // Historical jobs can still reference the very same physical output.
-        var others = store.Jobs().Where(other => other.Id != job.Id && other.Finished)
+        var others = store.Jobs().Where(other => other.Id != job.Id)
             .Select(other => (Job: other, Sources: store.Rows(other.Id).ToLookup(row => row.SourceId))).ToArray();
         return candidates.Where(entry => !scope[entry.Source.Id].Any(row => References(entry.File, row, job, scope[entry.Source.Id])) &&
             !others.Any(other => (entry.File.JobId == other.Job.Id || (entry.File.ReferencingJobs ?? []).Contains(other.Job.Id)) &&
-                other.Sources.Any(group => group.Any(row => References(entry.File, row, other.Job, group))))).ToArray();
+                other.Sources.Any(group => group.Any(row => StillUses(entry.File, row, other.Job, group))))).ToArray();
     }
+
+    // BeginScan resets validation before the first file is read. Pausing is not a release.
+    private bool StillUses(DerivedInvoiceFile file, InvoiceRow row, Job job, IEnumerable<InvoiceRow> siblings) =>
+        job.Finished ? References(file, row, job, siblings) : Related(file, row);
 
     private bool References(DerivedInvoiceFile file, InvoiceRow row, Job job, IEnumerable<InvoiceRow> siblings)
     {
@@ -446,7 +475,7 @@ public sealed class Renaming(Store store, IInvoiceSplitter? splitter = null, Bat
             var current = store.GetRow(row.Id);
             store.SaveRow(current with { Move = state, FileMessage = note,
                 CurrentPath = success ? move.To : move.From });
-            store.RequireRescanAfterMove(move, recovered);
+            store.RequireRescanAfterMove(move, recovered, success);
         });
     }
 
@@ -481,6 +510,12 @@ internal sealed class LockedFile : IDisposable
         Identity = identity;
     }
 
+    private static string? FileId(FileInformation info) => info.IndexHigh == 0 && info.IndexLow == 0
+        ? null : $"{info.Volume:X8}:{info.IndexHigh:X8}{info.IndexLow:X8}";
+
+    internal static string? TryIdentity(SafeFileHandle handle) =>
+        GetFileInformationByHandle(handle, out var info) ? FileId(info) : null;
+
     public static LockedFile Open(string path, bool rename)
     {
         var handle = CreateFileW(Extended(path), 0x80000000 | (rename ? 0x10000u : 0u), 1, 0, 3, 0x00200000, 0);
@@ -488,9 +523,9 @@ internal sealed class LockedFile : IDisposable
         {
             if (handle.IsInvalid || !GetFileInformationByHandle(handle, out var info))
                 throw new Win32Exception(Marshal.GetLastWin32Error());
-            if ((info.Attributes & (uint)FileAttributes.ReparsePoint) != 0 || info.IndexHigh == 0 && info.IndexLow == 0)
+            if ((info.Attributes & (uint)FileAttributes.ReparsePoint) != 0 || FileId(info) is not { } identity)
                 throw new IOException("文件系统无法提供安全移动所需的文件标识，或源文件是重解析点。");
-            return new LockedFile(handle, $"{info.Volume:X8}:{info.IndexHigh:X8}{info.IndexLow:X8}");
+            return new LockedFile(handle, identity);
         }
         catch { handle.Dispose(); throw; }
     }

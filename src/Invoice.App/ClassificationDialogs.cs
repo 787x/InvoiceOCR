@@ -32,10 +32,6 @@ internal sealed class ClassificationSettingsDialog : FormDialog
         var excluded = Field("排除项目（可留空）", "");
         excluded.ToolTip = "填写完整项目名称，用顿号、逗号或换行分隔。命中时排除此类别。";
         var fallback = Toggle("设为兜底分类", false);
-        name.MaxLength = 32;
-        description.MaxLength = 96;
-        keywords.MaxLength = 180;
-        excluded.MaxLength = 180;
         foreach (var input in new[] { name, description, keywords, excluded })
         {
             input.AcceptsReturn = true;
@@ -53,7 +49,6 @@ internal sealed class ClassificationSettingsDialog : FormDialog
         };
         AddButton("新增", () =>
         {
-            if (categories.Count >= 20) { Error("最多可配置 20 个分类。"); return; }
             Remember();
             categories.Add(new(""));
             Refresh(categories.Count - 1);

@@ -42,15 +42,41 @@ public sealed class PreviewTests
         Assert.Equal(new Point(), view.Bounds.Location);
         view.Pan(new Vector(-10000, -10000));
         CloseTo(new Point(600, 400), view.Bounds.BottomRight);
+        view.Scroll(anchor, 1200);
+        Assert.True(view.Zoom > 10);
+        view.Scroll(anchor, -3600);
+        Assert.True(view.Zoom is > 0 and < .5);
+        double zoom = view.Zoom;
         view.Scroll(anchor, int.MaxValue);
-        Assert.Equal(10, view.Zoom);
         view.Scroll(anchor, int.MinValue);
-        Assert.Equal(.5, view.Zoom);
+        Assert.Equal(zoom, view.Zoom);
         CloseTo(new Point(.5, .5), RelativePoint(view.Bounds, new Point(300, 200)));
         view.Fit();
         Assert.Equal(1, view.Zoom);
         Assert.Equal(fitted, view.Bounds);
     }
+
+    [Fact]
+    public Task FailedPageKeepsNavigationAndClearsThePreviousImage() =>
+        WithLoadedPreview(async (preview, _) =>
+        {
+            using var folder = new TestFolder();
+            string path = folder.Write("pages.pdf", PdfFixture.Invoice(pages: 3));
+            var row = new InvoiceRow(1, 1, path, path, null, null, null, ValidationState.Pending, "",
+                MoveState.None, ExportState.None, "");
+            var reader = new PreviewReader(new Pdfium());
+            Assert.NotNull(await preview.OpenInvoicePage(reader, row, 0));
+            using (File.Open(path, FileMode.Open, FileAccess.Read, FileShare.None))
+                Assert.Null(await preview.OpenInvoicePage(reader, row, 1));
+            Assert.Null(preview.Source);
+            Assert.True(preview.HasPreviousPage && preview.HasNextPage);
+            Assert.Equal("2 / 3", preview.PageLabel);
+            Assert.NotNull(await preview.OpenInvoicePage(reader, row, 2));
+            Assert.Equal("3 / 3", preview.PageLabel);
+            Assert.False(preview.HasNextPage);
+            Assert.Null(await preview.OpenInvoicePage(reader, row with { CurrentPath = path + ".missing" }, 0));
+            Assert.False(preview.HasMultiplePages);
+        });
 
     [Fact]
     public void ResizeRecomputesFitAndPreservesTheViewedPointWhenZoomed()

@@ -5,6 +5,194 @@ namespace Invoice.Tests;
 
 public class WorkflowTests
 {
+    [Theory]
+    [InlineData("01abc.pdf", true, false, false)]
+    [InlineData("zabc.pdf", true, false, false)]
+    [InlineData("abc.pdf", false, true, false)]
+    [InlineData("abc.pdf", false, false, true)]
+    [InlineData("abc.pdf", true, true, true)]
+    public void JournaledMoveKeepsReviewedSourceAcrossRescansAndUndo(string name, bool reuse, bool changeCase, bool locked)
+    {
+        using var folder = new TestFolder();
+        var path = folder.Write(name, PdfFixture.Invoice(1));
+        var previous = reuse ? folder.Write("68.90.pdf", PdfFixture.Invoice(2)) : null;
+        using var store = new Store(folder.Database);
+        var batch = new Batch(store, new NativeRecognizer(new Pdfium()));
+        var job = Run(folder, store, batch);
+        var row = store.Rows(job.Id).Single(r => r.CurrentPath == path);
+        batch.CompleteReview(job, row.Id, row.Fields with
+            { NetAmount = null, TaxAmount = null, TotalAmount = 88m, UpperTotal = null }, "核对", categoryChoice: "住宿");
+        if (previous is not null) File.Move(previous, Path.Combine(folder.Root, "移出.pdf"));
+        if (locked)
+        {
+            using var handle = File.Open(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+            batch.Run(job, null, default);
+            batch.Run(job, null, default);
+            Assert.Null(store.GetRow(row.Id).Hash);
+        }
+        if (changeCase) File.Move(path, Path.Combine(folder.Files, "ABC.PDF"));
+        var other = Run(folder, store, batch);
+        var service = new Renaming(store);
+        service.Execute(other, service.Plan(other));
+        Assert.False(File.Exists(path));
+        for (int i = 0; i < 3; i++)
+        {
+            if (i == 2) service.Undo(other);
+            job = batch.Run(job, null, default).Job;
+            var rows = store.Rows(job.Id);
+            Assert.Equal(reuse ? 2 : 1, rows.Count);
+            Assert.Equal(row.Id, Assert.Single(rows, r => r.IsQualified).Id);
+            Assert.All(rows.Where(r => r.Id != row.Id), r => Assert.Equal(ValidationState.Stale, r.Validation));
+            var report = Path.Combine(folder.Root, $"核对{i}.xlsx");
+            new ExcelExport(store, batch).Save(job, report);
+            using var book = new XLWorkbook(report);
+            var sheet = book.Worksheet("合格发票");
+            Assert.Equal(88, sheet.Cell("C2").GetDouble());
+            Assert.Equal("住宿", sheet.Cell("D2").GetString());
+        }
+    }
+
+    [Fact]
+    public void LegacyPathCollisionUsesUniqueContentMatchAndRetiresMissingRow()
+    {
+        using var folder = new TestFolder();
+        var original = folder.Write("01.pdf", PdfFixture.Invoice(1));
+        var destination = folder.Write("68.90.pdf", PdfFixture.Invoice(2));
+        using var store = new Store(folder.Database);
+        var batch = new Batch(store, new NativeRecognizer(new Pdfium()));
+        var job = Run(folder, store, batch);
+        var reviewed = store.Rows(job.Id).Single(r => r.CurrentPath == original);
+        batch.CompleteReview(job, reviewed.Id, reviewed.Fields, "已核对", categoryChoice: "住宿");
+        File.Move(destination, Path.Combine(folder.Root, "移出.pdf"));
+        File.Move(original, destination);
+        // Older databases can already have two source records at the same path.
+        foreach (var row in store.Rows(job.Id))
+            store.SaveRow(row with { CurrentPath = destination, FileIdentity = null });
+        job = batch.Run(job, null, default).Job;
+        batch.CheckCurrent(job);
+        var rows = store.Rows(job.Id);
+        var current = Assert.Single(rows, r => r.IsQualified);
+        Assert.Equal(reviewed.Id, current.Id);
+        Assert.Equal("住宿", current.Category);
+        Assert.Equal("已核对", current.Review?.Note);
+        Assert.Single(rows, r => r.Validation == ValidationState.Stale);
+    }
+
+    [Fact]
+    public void JournaledMoveDoesNotTransferReviewToReplacementWithIdenticalBytes()
+    {
+        using var folder = new TestFolder();
+        var bytes = PdfFixture.Invoice(1);
+        var path = folder.Write("原件.pdf", bytes);
+        using var store = new Store(folder.Database);
+        var batch = new Batch(store, new NativeRecognizer(new Pdfium()));
+        var job = Run(folder, store, batch);
+        var row = Assert.Single(store.Rows(job.Id));
+        batch.CompleteReview(job, row.Id, row.Fields, "原件", categoryChoice: "住宿");
+        File.Move(path, Path.Combine(folder.Root, "移出.pdf"));
+        File.WriteAllBytes(path, bytes);
+        var other = Run(folder, store, batch);
+        var service = new Renaming(store);
+        service.Execute(other, service.Plan(other));
+        batch.Run(job, null, default);
+        var current = Assert.Single(store.Rows(job.Id), r => r.IsQualified);
+        Assert.NotEqual(row.Id, current.Id);
+        Assert.Null(current.Review);
+        Assert.NotEqual("住宿", current.Category);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ReviewAndCategoryFollowJournaledMoveOrRestoredContents(bool move)
+    {
+        using var folder = new TestFolder();
+        var bytes = PdfFixture.Invoice(1);
+        string path = folder.Write("原件.pdf", bytes);
+        using var store = new Store(folder.Database);
+        var batch = new Batch(store, new NativeRecognizer(new Pdfium()));
+        var job = Run(folder, store, batch);
+        var row = Assert.Single(store.Rows(job.Id));
+        batch.CompleteReview(job, row.Id, row.Fields with
+            { NetAmount = null, TaxAmount = null, TotalAmount = 88m, UpperTotal = null }, "核对", categoryChoice: "住宿");
+        if (move)
+        {
+            var other = Run(folder, store, batch);
+            var rename = new Renaming(store);
+            rename.Execute(other, rename.Plan(other));
+            Assert.False(File.Exists(path));
+        }
+        else
+        {
+            File.WriteAllBytes(path, PdfFixture.Invoice(2));
+            batch.Run(job, null, default);
+            Assert.Null(store.GetRow(row.Id).Review);
+            Assert.NotEqual("住宿", store.GetRow(row.Id).Category);
+            File.WriteAllBytes(path, bytes);
+        }
+        job = batch.Run(job, null, default).Job;
+        Assert.Equal(row.Id, Assert.Single(store.Rows(job.Id), r => r.IsQualified).Id);
+        var report = Path.Combine(folder.Root, "恢复.xlsx");
+        new ExcelExport(store, batch).Save(job, report);
+        using var book = new XLWorkbook(report);
+        Assert.Equal(88, book.Worksheet("合格发票").Cell("C2").GetDouble());
+        Assert.Equal("住宿", book.Worksheet("合格发票").Cell("D2").GetString());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void CaseOnlyRenamePreservesReviewOnlyForUnchangedContent(bool replace)
+    {
+        using var folder = new TestFolder();
+        using var store = new Store(folder.Database);
+        var path = folder.Write("abc.pdf", PdfFixture.Invoice(1));
+        var batch = new Batch(store, new NativeRecognizer(new Pdfium()));
+        var job = batch.Run(store.AddJob(folder.Files, new("", false, false, "")), null, default).Job;
+        var row = Assert.Single(store.Rows(job.Id));
+        batch.CompleteReview(job, row.Id, row.Fields with
+            { NetAmount = null, TaxAmount = null, TotalAmount = 88m, UpperTotal = null }, "核对", categoryChoice: "住宿");
+        var renamed = Path.Combine(folder.Files, "ABC.PDF");
+        File.Move(path, renamed);
+        if (replace) File.WriteAllBytes(renamed, PdfFixture.Invoice(2));
+        job = batch.Run(job, null, default).Job;
+        var current = Assert.Single(store.Rows(job.Id));
+        Assert.Equal(row.Id, current.Id);
+        Assert.Equal(renamed, current.CurrentPath);
+        Assert.Equal(!replace, current.Review is not null);
+        var report = Path.Combine(folder.Root, "report.xlsx");
+        new ExcelExport(store, batch).Save(job, report);
+        using var book = new XLWorkbook(report);
+        var sheet = book.Worksheet("合格发票");
+        Assert.Equal(replace ? 68.9 : 88, sheet.Cell("C2").GetDouble(), 2);
+        Assert.Equal(replace ? "待分类" : "住宿", sheet.Cell("D2").GetString());
+    }
+
+    [Fact]
+    public void UndoReleasesReusedOriginalNameBeforeRestoringEarlierInvoice()
+    {
+        using var folder = new TestFolder();
+        using var store = new Store(folder.Database);
+        var first = PdfFixture.Invoice(1, total: "10.00", net: "9.00", tax: "1.00");
+        var second = PdfFixture.Invoice(2);
+        string original = folder.Write("68.90.pdf", first);
+        var batch = new Batch(store, new NativeRecognizer(new Pdfium()));
+        var job = batch.Run(store.AddJob(folder.Files, new("", false, false, "")), null, default).Job;
+        var renaming = new Renaming(store);
+        renaming.Execute(job, renaming.Plan(job));
+        Assert.False(File.Exists(original));
+
+        string added = folder.Write("新票.pdf", second);
+        job = batch.Run(job, null, default).Job;
+        renaming.Execute(job, renaming.Plan(job));
+        Assert.Equal(second, File.ReadAllBytes(original));
+        renaming.Undo(job);
+
+        Assert.Equal(first, File.ReadAllBytes(original));
+        Assert.Equal(second, File.ReadAllBytes(added));
+        Assert.All(store.Rows(job.Id), row => Assert.Equal(row.OriginalPath, row.CurrentPath));
+    }
+
     [Fact]
     public void MixedFolderExportsTypedCellsAndRenamesOnlyEligibleFiles()
     {

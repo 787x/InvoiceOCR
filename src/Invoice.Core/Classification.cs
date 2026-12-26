@@ -47,8 +47,8 @@ public record ClassificationSettings(bool Enabled, ClassificationMode Mode, Invo
 
     public ClassificationSettings Validate()
     {
-        if (!Enum.IsDefined(Mode) || Categories is null || Categories.Length is < 1 or > 20)
-            throw new ArgumentException("请配置 1 至 20 个分类，并选择有效的分类方式。");
+        if (!Enum.IsDefined(Mode) || Categories is null || Categories.Length == 0)
+            throw new ArgumentException("请至少配置一个分类，并选择有效的分类方式。");
         var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { Pending, "总计", "全部分类" };
         var normalized = new List<InvoiceCategory>();
         foreach (var category in Categories)
@@ -57,17 +57,13 @@ public record ClassificationSettings(bool Enabled, ClassificationMode Mode, Invo
             string description = (category.Description ?? "").Trim();
             string keywords = (category.Keywords ?? "").Trim();
             string excluded = (category.ExcludedItems ?? "").Trim();
-            if (name.Length is < 1 or > 32 || name.Count(c => c == '\n') > 2 || description.Length > 96 || keywords.Length > 180 ||
-                excluded.Length > 180 || new[] { name, description, keywords, excluded }.Any(value =>
+            if (name.Length == 0 || new[] { name, description, keywords, excluded }.Any(value =>
                     value.Any(c => char.IsControl(c) && c is not ('\n' or '\r' or '\t') || c is '\uFFFE' or '\uFFFF')))
-                throw new ArgumentException("分类名称需为 1 至 32 字且最多三行。说明最多 96 字，关键词和排除项目各最多 180 字。请移除不可见控制字符。");
+                throw new ArgumentException("分类名称不能为空。请移除不可见控制字符。");
             if (!names.Add(Normalize.Width(name).Normalize()))
                 throw new ArgumentException($"分类名称「{name}」重复或为系统保留名称。");
             normalized.Add(new(name, description, keywords, category.IsFallback, excluded));
         }
-        if (normalized.Sum(x => x.Name.Length + x.Description.Length) > 420 ||
-            normalized.Sum(x => x.Keywords.Length + x.ExcludedItems.Length) > 1400)
-            throw new ArgumentException("所有分类的名称和说明合计最多 420 字，关键词及排除项目合计最多 1400 字。");
         if (normalized.Count(x => x.Fallback) > 1)
             throw new ArgumentException("最多可设置一个兜底分类。");
         return this with { Categories = [.. normalized] };
@@ -80,7 +76,7 @@ public record ClassificationSettings(bool Enabled, ClassificationMode Mode, Invo
         .Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
 
     internal static string[] Terms(string text) => SplitTerms(text)
-        .Select(Normalize.Compact).Where(x => x.Length >= 2).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        .Select(Normalize.Compact).Where(x => x.Length > 0).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
 }
 
 public record CategoryEvidence(string[] Items, string? Seller = null, bool CompleteItems = false,
@@ -258,24 +254,33 @@ internal static class InvoiceClassification
         foreach (var item in evidence.Items)
         {
             var terms = ItemTerms(item).ToArray();
-            var eligible = keywords.Where(c => !terms.Any(term => !term.Tax && c.Excluded.Contains(term.Text))).ToArray();
+            var eligible = keywords.Where(c => !HasExcludedItem(c.Excluded, terms)).ToArray();
             yield return terms.Select(term => new ObservedTerm(term.Text, term.Tax,
                 eligible.Where(c => c.Terms.Contains(term.Text)).Select(c => c.Category).ToArray())).ToArray();
         }
     }
 
+    private static bool HasExcludedItem(HashSet<string> excluded, IEnumerable<(string Text, bool Tax)> terms) =>
+        excluded.Count != 0 && terms.Any(term => !term.Tax && excluded.Contains(term.Text));
+
+    internal static bool HasExcludedItem(InvoiceCategory category, IEnumerable<string> items) =>
+        HasExcludedItem(ClassificationSettings.Terms(category.ExcludedItems).ToHashSet(StringComparer.OrdinalIgnoreCase),
+            items.SelectMany(ItemTerms));
+
     private static IEnumerable<(string Text, bool Tax)> ItemTerms(string text)
     {
         // A leading *tax abbreviation* has its own boundaries. The remaining item name
         // must match in full, except where the invoice explicitly separates several items.
-        string item = Normalize.Compact(text);
-        int secondStar = item.StartsWith('*') ? item.IndexOf('*', 1) : -1;
-        if (secondStar > 1 && secondStar < item.Length - 1)
+        foreach (var item in ClassificationSettings.Terms(text))
         {
-            yield return (item[1..secondStar], true);
-            item = item[(secondStar + 1)..];
+            int secondStar = item.StartsWith('*') ? item.IndexOf('*', 1) : -1;
+            if (secondStar > 1 && secondStar < item.Length - 1)
+            {
+                yield return (item[1..secondStar], true);
+                yield return (item[(secondStar + 1)..], false);
+            }
+            else yield return (item, false);
         }
-        foreach (var term in ClassificationSettings.Terms(item)) yield return (term, false);
     }
 
     internal static ClassificationResult VerifyPrediction(InvoiceRow row, ClassificationSettings settings,
@@ -291,7 +296,7 @@ internal static class InvoiceClassification
         if (evidence.ConfirmedEmpty)
             return Reject("已确认项目栏为空，缺少消费分类依据。");
 
-        var quoteParts = ClassificationSettings.Terms(quote);
+        var quoteParts = ClassificationSettings.Terms(prediction.Evidence!);
         bool itemQuote = evidence.Items.Any(MatchesQuote) ||
             quoteParts.Length > 1 && quoteParts.All(part => evidence.Items.Any(text =>
                 Normalize.Compact(text).Contains(part, StringComparison.OrdinalIgnoreCase)));
@@ -314,9 +319,7 @@ internal static class InvoiceClassification
         }
 
         var observed = ObservedItemNames(evidence);
-        var excluded = ClassificationSettings.Terms(category.ExcludedItems).ToHashSet(StringComparer.OrdinalIgnoreCase);
-        if (excluded.Contains(quote) || observed.Any(excluded.Contains) ||
-            (prediction.ItemEvidence ?? []).Any(citation => excluded.Contains(Normalize.Compact(citation))))
+        if (HasExcludedItem(category, evidence.Items.Append(prediction.Evidence!).Concat(prediction.ItemEvidence ?? [])))
             return Reject("商品或服务属于该类别明确排除的项目。");
         if (observed.Length > 1 || observed.Length == 1 && !itemQuote)
         {

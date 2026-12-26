@@ -53,7 +53,7 @@ public sealed class OcrImageTests
     }
 
     [Fact]
-    public void SeparatePageExportUsesTheOriginalHashAndCannotOverwrite()
+    public void SeparatePageExportRequiresExplicitOverwriteAndHonorsPageRotation()
     {
         using var folder = new TestFolder();
         var input = PdfFixture.Invoice(pages: 2);
@@ -65,6 +65,13 @@ public sealed class OcrImageTests
         var page = new OcrImageReader(new Pdfium(), 0).Read(File.ReadAllBytes(target), false, 2560, default);
         Assert.Equal(1, page.PageCount);
         Assert.Throws<IOException>(() => PreviewWindow.SavePage(row, 1, target, default));
+        var rotated = row with { Locations = [new(2, Rotation: 90)] };
+        PreviewWindow.SavePage(rotated, 1, target, default, overwrite: true);
+        var saved = new OcrImageReader(new Pdfium(), 0).Read(File.ReadAllBytes(target), false, 2560, default);
+        var preview = new PreviewReader(new Pdfium()).ForPage(rotated, 1)(2560, default).Image;
+        Assert.Equal((page.Height, page.Width), (saved.Width, saved.Height));
+        Assert.Equal((preview.PixelWidth, preview.PixelHeight), (saved.Width, saved.Height));
+        Assert.Throws<IOException>(() => PreviewWindow.SavePage(row, 1, source, default, overwrite: true));
         Assert.Throws<IOException>(() => PreviewWindow.SavePage(row with { Hash = "changed" }, 1,
             Path.Combine(folder.Root, "different.png"), default));
         Assert.Equal(input, File.ReadAllBytes(source));

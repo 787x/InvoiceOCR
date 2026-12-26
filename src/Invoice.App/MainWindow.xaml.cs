@@ -349,7 +349,7 @@ public partial class MainWindow : Window
     }
 
     private Task<PreviewBitmap?> Preview(InvoiceRow row, int index, TimeSpan selectionDelay = default) =>
-        classic!.OriginalPreview.OpenPage(new PreviewReader(pdf).ForPage(row, index), index, selectionDelay);
+        classic!.OriginalPreview.OpenInvoicePage(new PreviewReader(pdf), row, index, selectionDelay);
 
     private static int FirstSourcePage(InvoiceRow row) => row.Locations is { Length: > 0 } pages ? pages.Min(p => p.Page) - 1 : 0;
 
@@ -477,15 +477,14 @@ public partial class MainWindow : Window
         if (dialog.ShowDialog(this) != true) return;
         await Operation("正在核对文件并导出工作簿…", async () =>
         {
-            await WithStore(store =>
+            var notice = await WithStore(store =>
             {
                 using var ocr = OpenOcr();
                 var batch = new Batch(store, new NativeRecognizer(pdf), ocr, OpenCloud());
-                new ExcelExport(store, batch).Save(job, dialog.FileName);
-                return true;
+                return new ExcelExport(store, batch).Save(job, dialog.FileName);
             });
             await Reload(job.Id);
-            view.Status($"已导出  {dialog.FileName}");
+            view.Status($"已导出  {dialog.FileName}  {notice}".TrimEnd());
         });
     }
 

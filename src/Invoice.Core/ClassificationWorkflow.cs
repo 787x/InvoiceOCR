@@ -142,10 +142,18 @@ public sealed class ClassificationWorkflow(Store store, IInvoiceRecognizer recog
         store.SaveExport(new(jobId, "", DateTimeOffset.Now, "应用分类设置", string.Join("、", settings.Choices)));
     });
 
+    private static bool HasExcludedCloudItem(ClassificationSettings settings, ClassificationResult result)
+    {
+        var category = settings.Categories.FirstOrDefault(c => c.Name == result.Category);
+        return category is not null && InvoiceClassification.HasExcludedItem(category,
+            (result.ItemEvidence ?? [result.Evidence ?? ""]).Concat(result.Observation?.Items ?? []));
+    }
+
     internal static InvoiceRow RevalidateStored(InvoiceRow row, ClassificationSettings settings, CategoryEvidence? evidence = null)
     {
         if (row.CurrentClassification is { Source: ClassificationSource.Cloud } cloudResult)
             return cloudResult.Configuration != settings.Fingerprint || row.HasUnresolvedMultipleRisk ||
+                HasExcludedCloudItem(settings, cloudResult) ||
                 cloudResult.SourceScope is { } scope && scope != CloudScope(row, cloudResult.Observation ?? new([])) ||
                 cloudResult.SourceScope is null && row.Review is not null &&
                     InvoiceRules.Identity(row.Fields) != InvoiceRules.Identity(row.Automatic?.Fields ?? new())
@@ -209,11 +217,12 @@ public sealed class ClassificationWorkflow(Store store, IInvoiceRecognizer recog
         if (canCloud && !refreshModel && row.SuggestedClassification is { } suggestion && Accept(suggestion) is { } inline)
             return inline;
         if (canCloud && !refreshModel && row.CurrentClassification is { Source: ClassificationSource.Cloud, NeedsSelection: false, Category: not null } cached &&
-            cached.Configuration == settings.Fingerprint && cached.SourceScope == scope)
+            cached.Configuration == settings.Fingerprint && cached.SourceScope == scope && !HasExcludedCloudItem(settings, cached))
             return cached;
         string? key = canCloud && cloud?.Available == true
             ? InvoiceClassification.Digest(new { cloud.Version, settings.Fingerprint, scope }) : null;
-        if (!refreshModel && key is not null && store.CachedClassification(row.Hash!, key) is { } stored) return stored;
+        if (!refreshModel && key is not null && store.CachedClassification(row.Hash!, key) is { } stored &&
+            !HasExcludedCloudItem(settings, stored)) return stored;
         if (!cloudFirst)
         {
             result = Predict(row, snapshot, pdf, settings, onModel, token, refreshModel, previous);
@@ -240,9 +249,7 @@ public sealed class ClassificationWorkflow(Store store, IInvoiceRecognizer recog
             if (prediction.Configuration != settings.Fingerprint || prediction.Category is null) return null;
             var category = settings.Categories.FirstOrDefault(c => c.Name == prediction.Category);
             if (category is null) return null;
-            var terms = ClassificationSettings.Terms(category.ExcludedItems);
-            var items = prediction.Items.Concat(result.Observation?.Items ?? []).ToArray();
-            if (items.Any(item => terms.Any(term => Normalize.Compact(item).Contains(term, StringComparison.OrdinalIgnoreCase)))) return null;
+            if (InvoiceClassification.HasExcludedItem(category, prediction.Items.Concat(result.Observation?.Items ?? []))) return null;
             return result with { Category = category.Name, Source = ClassificationSource.Cloud, ModelVersion = prediction.ModelVersion,
                 Evidence = string.Join("；", prediction.Items), ItemEvidence = prediction.Items,
                 NeedsSelection = false, Failure = null, Support = ClassificationSupport.ImageOnly, SourceScope = scope };
@@ -286,7 +293,7 @@ public sealed class ClassificationWorkflow(Store store, IInvoiceRecognizer recog
 
         if (settings.Mode == ClassificationMode.RulesFirst)
         {
-            string ruleKey = InvoiceClassification.Digest(new { config, evidenceVersion, InvoiceClassification.Version });
+            string ruleKey = InvoiceClassification.Digest(new { config, evidenceVersion, InvoiceClassification.Version, TermRules = 3 });
             if (store.CachedClassification(hash, ruleKey) is { } cached) return cached;
             if (InvoiceClassification.Match(settings, evidence) is { } match)
             {

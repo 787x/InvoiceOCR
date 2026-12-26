@@ -18,9 +18,14 @@ internal delegate PreviewBitmap RenderPreview(int maxEdge, CancellationToken tok
 
 internal sealed class PreviewReader(IPdfPageRenderer renderer)
 {
-    public RenderPreview ForPage(InvoiceRow row, int index, int? fallbackRotation = null) => ForPage(row.CurrentPath, index,
+    internal static int PageRotation(InvoiceRow row, int index) =>
         row.Locations?.FirstOrDefault(location => location.Page == index + 1)?.Rotation ??
-        row.Automatic?.OcrRotation ?? fallbackRotation);
+        row.Automatic?.OcrRotation ??
+        row.Automatic?.Local?.Pages?.FirstOrDefault(page => page.Page == index + 1)?.Result.Local?.Image?.ExtraRotation ??
+        row.Automatic?.Local?.Image?.ExtraRotation ?? 0;
+
+    public RenderPreview ForPage(InvoiceRow row, int index) =>
+        ForPage(row.CurrentPath, index, PageRotation(row, index));
 
     public RenderPreview ForPage(string path, int index, int? rotation)
     {
