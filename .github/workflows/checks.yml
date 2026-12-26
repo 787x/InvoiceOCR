@@ -1,0 +1,92 @@
+name: Release and quality
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main, 'codex/**']
+  schedule:
+    - cron: '17 3 * * 1'
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1
+        with:
+          dotnet-version: '10.0.x'
+      - run: ./scripts/Test-Publish.ps1
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: InvoiceDesk-win-x64
+          path: ${{ runner.temp }}/InvoiceDesk 测试包/
+          if-no-files-found: error
+
+  scripts:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      - name: Python syntax and lint
+        run: |
+          python -m pip install ruff
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -m compileall -q scripts src/Invoice.App/Ocr
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -m ruff check scripts src/Invoice.App/Ocr
+      - name: PowerShell analysis
+        run: |
+          Install-Module PSScriptAnalyzer -Repository PSGallery -Scope CurrentUser -Force
+          Invoke-ScriptAnalyzer -Path scripts -Recurse -Severity Error -EnableExit
+
+  cpu-ocr:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      - run: python -m pip install uv
+      - run: ./scripts/Prepare-LocalOcrModels.ps1 -Directory "$env:RUNNER_TEMP/ocr" -PaddleOnly
+      - run: '& "$env:RUNNER_TEMP/ocr/.venv/Scripts/python.exe" -I -B scripts/check_cpu_ocr.py "$env:RUNNER_TEMP/ocr"'
+
+  dependencies:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1
+        with:
+          dotnet-version: '10.0.x'
+      - name: Audit direct and transitive NuGet packages
+        run: dotnet restore InvoiceDesk.slnx --locked-mode -p:NuGetAuditMode=all -warnaserror:NU1900,NU1901,NU1902,NU1903,NU1904,NU1905
+      - name: Audit pinned Python packages
+        if: always()
+        run: |
+          python -m pip install pip-audit
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -m pip_audit --no-deps --disable-pip -r scripts/requirements-ocr-win-x64.txt
+
+  codeql:
+    permissions:
+      contents: read
+      security-events: write
+      actions: read
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [csharp, python]
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1
+        with:
+          dotnet-version: '10.0.x'
+      - uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: ${{ matrix.language == 'csharp' && 'manual' || 'none' }}
+      - if: matrix.language == 'csharp'
+        run: dotnet build InvoiceDesk.slnx -c Release -p:RestoreLockedMode=true
+      - uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c
+        with:
+          category: '/language:${{ matrix.language }}'

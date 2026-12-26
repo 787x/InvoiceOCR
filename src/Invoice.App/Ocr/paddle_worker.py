@@ -112,7 +112,8 @@ if __name__ == "__main__":
             from inspect import signature
             if "CPUExecutionProvider" not in onnxruntime.get_available_providers():
                 raise RuntimeError("ONNX Runtime CPUExecutionProvider is unavailable")
-            send({"Python": sys.version.split()[0], "ONNX Runtime": onnxruntime.__version__,
+            send({"OpenCV": cv2.__version__, "NumPy": numpy.__version__, "psutil": psutil.__version__,
+                  "Python": sys.version.split()[0], "ONNX Runtime": onnxruntime.__version__,
                   "Providers": onnxruntime.get_available_providers(), "PaddleOCR": str(signature(PaddleOCR))})
         else:
             main()
