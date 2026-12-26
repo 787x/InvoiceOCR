@@ -30,8 +30,8 @@
 | 组件 | 固定版本 |
 | --- | --- |
 | llama.cpp | `b10568`，Windows 官方构建提交 `873e5d8e39feb34a376e0efd01bf3f665dfffeb5`，CUDA 12.4 x64 |
-| 旧版 Q4_K_M（仅限已校验的本地缓存或显式指定的已有权重） | prithivMLmods 修订 `7bbfa072e0f3d70ac722e26fbccef5b9f64b7121`，配合 xzl01 `v1.0.0` F16 投影器 |
-| 全新构建默认 Q4_K_M 及可选 Q8_0 | richardyoung 修订 `a0cb6d2813d1bf778f06d22bb7a78e35bc4287b8`，配合同一修订的 F16 投影器 |
+| 默认 Q4_K_M（[项目镜像](https://github.com/787x/InvoiceOCR/releases/tag/models-xiaomi-ocr-0-v1)） | prithivMLmods 修订 `7bbfa072e0f3d70ac722e26fbccef5b9f64b7121`，配合 xzl01 `v1.0.0` F16 投影器 |
+| Q8_0 及同源 Q4_K_M 对照 | richardyoung 修订 `a0cb6d2813d1bf778f06d22bb7a78e35bc4287b8`，配合同一修订的 F16 投影器 |
 | PP-OCRv6 medium 检测和识别 | PaddlePaddle 官方 ONNX，检测 `61323801669c338b7891481ec7bac61ce31b576a`，识别 `50c7eacafc52fa7bcf4194e8cd08e46f8558504b` |
 | PP-OCRv6 small 检测和识别 | PaddlePaddle 官方 ONNX，检测 `28fe5895c24fd108c19eb3e8479f4ab385fbfc62`，识别 `b8f84f0b80c529de40b4fbb3544b84fa7233a513` |
 | OCR 工作进程 | Python 3.12.14 x64、PaddleOCR 3.7.0、PaddleX 3.7.0、ONNX Runtime 1.26.0 CPU |
