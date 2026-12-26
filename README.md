@@ -65,7 +65,14 @@ dotnet test InvoiceDesk.slnx -c Release --no-build
 dotnet publish src/Invoice.App -c Release -r win-x64 --self-contained true -p:RestoreLockedMode=true -o artifacts/win-x64
 ~~~
 
-普通测试使用合成票。Windows GitHub Actions 与默认本地命令运行同一套自动化测试，私有样本、实模和交互式 WPF 验证默认跳过。在有桌面会话的 Windows 环境，可设置 INVOICE_GUI_TEST=1，再运行测试，验证 WPF 历史设置、暂停、继续、原件预览、复核、改名，以及两套界面的分类编辑和筛选。可另设 INVOICE_GUI_CAPTURE 为当前工作区之外或 artifacts 下的 PNG 路径，保存合成票界面截图。
+GitHub Actions 在推送到 main、codex/** 或向 main 提交 PR 时运行。两个工作流也支持手动运行。Release and quality 在默认分支每周一 UTC 03:17 复查。
+
+- Windows build and test 在摘要中显示通过、失败、跳过数量及行和分支覆盖率，test-results 提供 TRX 和 Cobertura XML。
+- Release and quality 检查 Python 和 PowerShell 脚本，用 CodeQL 扫描 C# 和 Python，审计 NuGet 直接与传递依赖以及锁定的 Python 包。依赖审计发现已知漏洞时会失败，详细信息见 dependencies 日志。
+- publish 在中文含空格路径验证独立发布文件、启动主窗口并正常关闭。InvoiceDesk-win-x64 是基础版测试包，完整离线 OCR 安装包仍用 scripts/Publish-InvoiceDeskOcr.ps1 生成。
+- cpu-ocr 通过 Prepare-LocalOcrModels.ps1 -PaddleOnly 下载并校验 PP-OCRv6 medium 权重，调用生产环境的 Python 工作进程识别两张合成图片，逐项核对英文标题、号码和金额。该检查不覆盖小米模型、GPU 或私有票据。
+
+普通测试使用合成票。Windows build and test 与默认本地命令运行同一套自动化测试，私有样本、实模和交互式 WPF 验证默认跳过。在有桌面会话的 Windows 环境，可设置 INVOICE_GUI_TEST=1，再运行测试，验证 WPF 历史设置、暂停、继续、原件预览、复核、改名，以及两套界面的分类编辑和筛选。可另设 INVOICE_GUI_CAPTURE 为当前工作区之外或 artifacts 下的 PNG 路径，保存合成票界面截图。
 
 真实样本测试通过 INVOICE_SAMPLE_MANIFEST 指向私有的 JSON 清单。清单含 Target 和 Files。每个样本提供相对于清单的 Path、Number、Date、Total、Buyer、Net、Tax 和 Acceptance，其中两张验收票设 Acceptance=true。测试使用临时副本完成改名和导出。真实 PDF、清单、数据库和发布产物均不得加入版本库。
 

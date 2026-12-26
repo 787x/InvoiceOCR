@@ -34,8 +34,10 @@ jobs:
           $counts = ([xml](Get-Content $trx.FullName -Raw)).TestRun.ResultSummary.Counters
           "Tests: $($counts.passed) passed, $($counts.failed) failed, $($counts.notExecuted) skipped" >> $env:GITHUB_STEP_SUMMARY
           $file = Get-ChildItem reports -Recurse -Filter coverage.cobertura.xml | Select-Object -First 1
-          if (!$file -or !$counts.executed) { throw 'Missing test or coverage report' }
+          if (!$file -or [int]$counts.executed -eq 0) { throw 'Missing test or coverage report' }
           $coverage = ([xml](Get-Content $file.FullName -Raw)).coverage
+          if ([int]$coverage.'lines-valid' -eq 0) { throw 'Empty coverage report' }
+          "Coverage: lines $(([double]$coverage.'line-rate').ToString('P2')), branches $(([double]$coverage.'branch-rate').ToString('P2'))" >> $env:GITHUB_STEP_SUMMARY
           "Lines: $($coverage.'lines-covered') / $($coverage.'lines-valid'), branches: $($coverage.'branches-covered') / $($coverage.'branches-valid')" >> $env:GITHUB_STEP_SUMMARY
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
