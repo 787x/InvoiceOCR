@@ -71,7 +71,7 @@ dotnet publish src/Invoice.App -c Release -r win-x64 --self-contained true -p:Re
 
 ### GitHub Actions 三版本构建
 
-推送到 `main` 或在 **Actions → Build Windows packages → Run workflow** 手动运行时，三个 Windows x64 任务并行生成 ZIP。可从工作流运行页面的 Artifacts 下载。若下载的是 GitHub 打包的外层 ZIP，解压后再解压里面的应用包。
+创建或重新打开面向 `main` 的 PR、向该 PR 推送新提交、推送到 `main` 或在 **Actions → Build Windows packages → Run workflow** 手动运行时，三个 Windows x64 任务并行生成 ZIP。验收时可从 PR 的 Checks 进入对应的工作流运行页面，在 Artifacts 下载。若下载的是 GitHub 打包的外层 ZIP，解压后再解压里面的应用包。PR 构建不会发布到 Releases。
 
 | 文件 | 内置组件 |
 | --- | --- |
