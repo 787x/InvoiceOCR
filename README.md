@@ -4,7 +4,9 @@
 
 ## 启动与使用
 
-将发布目录复制到目标电脑，双击 **InvoiceDesk.exe**。目录自带 .NET 10、WPF、PDFium、SQLite 和 WebP 解码组件。运行需要受 .NET 10 支持的 Windows x64 桌面版本。处理扫描件和图片时可配置云端模型，也可使用带离线 OCR 组件和默认模型的完整版。在 **设置 → 本地 OCR 设置** 可选择模型来源、查看运行组件并测试单引擎或双引擎。应用默认将设备资源交给推理框架与驱动管理。 [微软 .NET 的 Windows 支持清单](https://learn.microsoft.com/en-us/dotnet/core/install/windows) · [本地 OCR 安装、离线部署和 MX150 验证](docs/local-ocr.md)
+运行对应版本的 `InvoiceDesk-版本-Setup.exe`，按中文向导选择安装位置和桌面快捷方式，也可从开始菜单启动。默认安装到当前用户目录，无需管理员权限。同一版本系列可直接覆盖升级，三个系列默认分目录安装，共用当前用户的数据。通过 Windows 设置卸载会保留 `%LOCALAPPDATA%\InvoiceDesk` 下的数据库和设置。
+
+使用便携版时，完整解压 ZIP 后双击 **InvoiceDesk.exe**。目录自带 .NET 10、WPF、PDFium、SQLite 和 WebP 解码组件。运行需要受 .NET 10 支持的 Windows x64 桌面版本。处理扫描件和图片时可配置云端模型，也可使用带离线 OCR 组件和默认模型的完整版。在 **设置 → 本地 OCR 设置** 可选择模型来源、查看运行组件并测试单引擎或双引擎。应用默认将设备资源交给推理框架与驱动管理。 [微软 .NET 的 Windows 支持清单](https://learn.microsoft.com/en-us/dotnet/core/install/windows) · [本地 OCR 安装、离线部署和 MX150 验证](docs/local-ocr.md)
 
 1. 点击 **选择文件夹**，再点击 **开始整理**。目标购买方税号选填。多个税号用逗号或换行分隔，也可在主页展开 **勾选常用购方税号**。留空时，票面购买方税号缺失或未知也可整理。设置目标税号后，票面明确无税号会记录税号异常，尚未识别的税号可自动云端复核。需要处理子文件夹时勾选对应选项。
 2. 有可用的云端模型时，任务会先自动处理识别争议和多票问题。任务结束后，可在结果列表集中查看剩余异常、继续复核或导出已合格的发票。未配置云端模型时，应用仍可自动打开可处理的人工复核项目。
@@ -71,15 +73,24 @@ dotnet publish src/Invoice.App -c Release -r win-x64 --self-contained true -p:Re
 
 ### GitHub Actions 三版本构建
 
-创建或重新打开面向 `main` 的 PR、向该 PR 推送新提交、推送到 `main` 或在 **Actions → Build Windows packages → Run workflow** 手动运行时，三个 Windows x64 任务并行生成 ZIP。验收时可从 PR 的 Checks 进入对应的工作流运行页面，在 Artifacts 下载。若下载的是 GitHub 打包的外层 ZIP，解压后再解压里面的应用包。PR 构建不会发布到 Releases。
+创建或重新打开面向 `main` 的 PR、向该 PR 推送新提交、推送到 `main` 或在 **Actions → Build Windows packages → Run workflow** 手动运行时，三个 Windows x64 任务分别生成离线安装程序和便携 ZIP。验收时可从 PR 的 Checks 进入对应的工作流运行页面，在 Artifacts 下载。若下载的是 GitHub 打包的外层 ZIP，解压外层后选择运行安装程序或解压里面的便携包。PR 构建不会发布到 Releases。
 
-| 文件 | 内置组件 |
-| --- | --- |
-| `InvoiceDesk-win-x64-lite.zip` | 原生 PDF 和云端识别 |
-| `InvoiceDesk-win-x64-standard.zip` | 增加 PP-OCRv6、Python、llama.cpp 和 CUDA 运行组件 |
-| `InvoiceDesk-win-x64-full.zip` | 在标准版基础上增加 Xiaomi-OCR-0 Q4_K_M 和视觉投影器 |
+| 离线安装版 | 便携版 | 内置组件 |
+| --- | --- | --- |
+| `InvoiceDesk-lite-Setup.exe` | `InvoiceDesk-win-x64-lite.zip` | 原生 PDF 和云端识别 |
+| `InvoiceDesk-standard-Setup.exe` | `InvoiceDesk-win-x64-standard.zip` | 增加 PP-OCRv6、Python、llama.cpp 和 CUDA 运行组件 |
+| `InvoiceDesk-full-Setup.exe` | `InvoiceDesk-win-x64-full.zip` | 在标准版基础上增加 Xiaomi-OCR-0 Q4_K_M 和视觉投影器 |
 
-只有推送 `v*` 标签（例如 `v1.2.0`）会自动创建 GitHub Release。三个包均须通过主窗口启动和关闭检查，标准版、完整版还会用随包的 PP-OCRv6 识别两张合成票。标签构建同时运行 Windows 自动化测试。全部通过后，工作流校验 ZIP，发布三个版本、SHA256SUMS.txt 和自动生成的更新说明。若 ZIP 达到 2 GiB，会按 2000 MiB 分卷，下载同一版本全部分卷后用 7-Zip 打开 `.zip.001` 解压。发布任务需要仓库允许 GITHUB_TOKEN 写入 contents。
+本地构建使用 PowerShell 7 和 Inno Setup 6.5+。将下列命令中的目录和系列替换为实际发布目录及对应的 `lite`、`standard` 或 `full`。使用新的输出目录，避免覆盖已有 ZIP。
+
+```powershell
+./scripts/Package-InvoiceDesk.ps1 -Edition lite -PublishedDirectory ./artifacts/lite -Destination ./artifacts/packages-local
+./scripts/New-Installer.ps1 -Edition lite -PublishedDirectory ./artifacts/lite -Destination ./artifacts/packages-local -Version v1.0.0
+```
+
+安装向导使用 [Inno Setup 简体中文翻译](https://github.com/jrsoftware/issrc/blob/main/Files/Languages/ChineseSimplified.isl)，随仓库保存以供离线编译。
+
+只有推送 `v*` 标签（例如 `v1.2.0`）会自动创建 GitHub Release。每次构建均验证安装、覆盖安装和卸载。发布目录和安装目录均须通过主窗口启动和关闭检查，标准版、完整版还会用随包的 PP-OCRv6 识别两张合成票。标签构建同时运行 Windows 自动化测试。全部通过后，工作流校验 ZIP，发布三套安装版和便携版、SHA256SUMS.txt 和自动生成的更新说明。若 ZIP 达到 2 GiB，会按 2000 MiB 分卷，下载同一版本全部分卷后用 7-Zip 打开 `.zip.001` 解压。发布任务需要仓库允许 GITHUB_TOKEN 写入 contents。
 
 发布页顶部的中文选版说明由 [Release 模板](.github/release-template.md) 生成。修改固定文案时请保留花括号内的占位符。[生成脚本](scripts/release_notes.py) 根据当前标签、仓库地址和实际上传文件生成版本号、下载链接及文件大小，分卷时列出各卷链接并显示总大小。模型资源使用独立标签。GitHub 自动生成的更新日志会追加在中文说明之后。
 
