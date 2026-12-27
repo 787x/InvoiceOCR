@@ -26,6 +26,11 @@ jobs:
       - name: Install uv
         if: matrix.edition != 'lite'
         run: python -m pip install uv
+      - name: Ensure Inno Setup is available
+        run: |
+          if (!(Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup --yes --no-progress
+          }
       - name: Publish and verify package
         env:
           EDITION: ${{ matrix.edition }}
@@ -38,10 +43,15 @@ jobs:
             ./scripts/Publish-InvoiceDeskOcr.ps1 -OutputDirectory $folder -ComponentCache "$env:RUNNER_TEMP/ocr" -WithoutXiaomi:($env:EDITION -eq 'standard')
           }
           ./scripts/Package-InvoiceDesk.ps1 -Edition $env:EDITION -PublishedDirectory $folder -Destination packages
+          $version = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { "build-$env:GITHUB_RUN_NUMBER" }
+          $setup = ./scripts/New-Installer.ps1 -Edition $env:EDITION -PublishedDirectory $folder -Destination packages -Version $version
+          ./scripts/Test-Installer.ps1 -Installer $setup.FullName -Edition $env:EDITION
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: InvoiceDesk-win-x64-${{ matrix.edition }}
-          path: packages/*.zip
+          path: |
+            packages/*.zip
+            packages/*-Setup.exe
           compression-level: 0
           if-no-files-found: error
 
@@ -64,7 +74,7 @@ jobs:
           pattern: InvoiceDesk-win-x64-*
           merge-multiple: true
           path: packages
-      - name: Publish verified archives
+      - name: Publish verified packages
         working-directory: packages
         env:
           GH_TOKEN: ${{ github.token }}
@@ -73,6 +83,9 @@ jobs:
           assets=()
           for edition in lite standard full; do
             zip="InvoiceDesk-win-x64-$edition.zip"
+            setup="InvoiceDesk-$edition-Setup.exe"
+            test -s "$setup"
+            assets+=("$setup")
             unzip -tq "$zip"
             if (( $(stat -c %s "$zip") >= 2147483648 )); then
               split -b 2000M -d -a 3 --numeric-suffixes=1 "$zip" "$zip."
